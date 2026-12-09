@@ -161,15 +161,12 @@ class AudioInAndDebugRouteRbacTest {
         val store = MilocoStore.openInMemory()
         try {
             val engine = MilocoEngine.createWithMock(store)
-            val toolResults = CopyOnWriteArrayList<String>()
             var step = 0
             val probeBackend = object : InferenceBackend {
                 override val backendName: String = "probe-ambient-rbac"
                 override val supportsVision: Boolean = false
                 override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
                     step += 1
-                    request.messages.filter { it.role == com.miloco.core.domain.ChatRole.TOOL }
-                        .forEach { toolResults.add(it.content) }
                     return when (step) {
                         1 -> ChatCompletionResponse(
                             modelUsed = backendName,
@@ -192,13 +189,14 @@ class AudioInAndDebugRouteRbacTest {
                 }
             }
             val harness = ButlerHarness(engine = engine, llmBackend = probeBackend)
-            harness.askButler(
+            val episode = harness.askButler(
                 userRequest = "把大门锁打开并记住一条家规",
                 callerRole = MemberRole.ADMIN,
                 inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                 sourceRoomId = "living_room",
             )
-            assertTrue(toolResults.size >= 4, "Expected all 4 tool denials recorded, got $toolResults")
+            val toolResults = episode.stepTraces.first().toolCalls.map { it.resultText }
+            assertEquals(4, toolResults.size, "Expected all 4 tool denials recorded, got $toolResults")
             assertTrue(toolResults.all { "RBAC_DENIED" in it }, "All high-risk tools (including IRREVERSIBLE door lock) MUST return RBAC_DENIED on AMBIENT_AUDIO, got: $toolResults")
             assertTrue(engine.overview().pendingApprovals.isEmpty(), "AMBIENT_AUDIO unlock attempts must NOT queue adult PendingApproval cards!")
         } finally {

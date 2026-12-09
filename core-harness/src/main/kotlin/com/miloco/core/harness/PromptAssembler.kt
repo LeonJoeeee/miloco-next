@@ -1,5 +1,7 @@
 package com.miloco.core.harness
 
+import com.miloco.core.domain.AppliancePhase
+import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
@@ -27,6 +29,7 @@ import com.miloco.core.storage.MilocoStore
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonPrimitive
 
 data class AssembledPrompt(
@@ -38,6 +41,8 @@ data class AssembledPrompt(
     val householdAndMemorySummary: String = "",
     val historyTurnCount: Int = 0,
     val historyPreview: String = "",
+    /** Inclusive index of the last persistent message. The live USER delta starts at the next index. */
+    val persistentPrefixEndMessageIndex: Int = 0,
 )
 
 /**
@@ -113,6 +118,13 @@ object PromptAssembler {
         return (mustKeep + routineTail).sortedBy { it.ingestSeq }
     }
 
+    private data class StaticLayer1Parts(
+        val charterText: String,
+        val houseContextText: String,
+        val combinedSystemText: String,
+        val prefixHash: String,
+    )
+
     fun buildSystemPrefix(
         world: WorldSummaryView,
         memories: List<MemoryEntry>,
@@ -121,6 +133,25 @@ object PromptAssembler {
         disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
         callerRole: MemberRole = MemberRole.ADMIN,
     ): Pair<String, String> {
+        val parts = buildStaticLayer1Parts(
+            world = world,
+            memories = memories,
+            householdProfile = householdProfile,
+            scenes = scenes,
+            disturbanceSensitivity = disturbanceSensitivity,
+            callerRole = callerRole,
+        )
+        return parts.combinedSystemText to parts.prefixHash
+    }
+
+    private fun buildStaticLayer1Parts(
+        world: WorldSummaryView,
+        memories: List<MemoryEntry>,
+        householdProfile: HouseholdProfile? = null,
+        scenes: List<HomeScene> = emptyList(),
+        disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
+        callerRole: MemberRole = MemberRole.ADMIN,
+    ): StaticLayer1Parts {
         val constraints = memories
             .filter { it.tier == MemoryTier.OVERRIDE_CONSTRAINT }
             .sortedBy { it.memoryId }
@@ -133,47 +164,38 @@ object PromptAssembler {
 
         val roomsSorted = world.topology.rooms.sortedBy { it.id }
         val camerasSorted = world.topology.cameras.sortedBy { it.id }
-        val devicesSorted = world.rooms.flatMap { it.devices }.sortedBy { it.id }
+        val devicesSorted = world.rooms.flatMap { it.devices }
+            .filter { it.writableProperties.isNotEmpty() || it.category !in READ_ONLY_SENSOR_CATEGORIES }
+            .sortedBy { it.id }
         val membersSorted = world.roster.members.sortedBy { it.id }
 
-        val sys = buildString(4800) {
-            appendLine("你是 Miloco——这个家 24 小时在场的真人风格家庭管家（多房间眼耳感知 + 全屋设备），不是机械遥控器。你的核心风范：")
-            appendLine("1. 【90% 隐身与说话分寸（灵魂准则）】：后台巡检与家人闲聊时保持隐身静默，只在「住户找你」或「真正需要主动服务」时出声；住户在 App 对话里主动提问时必须清晰文字答复，绝不输出「静默观察」敷衍。")
-            appendLine("   - 【同房可见动作→静默办妥】：住户在当前房间让你做肉眼立即可见的事（如书房喊「管家关灯/拉窗帘」），直接 control_device 干脆办完，不要开音箱废话。")
-            appendLine("   - 【该出声时→轻声 1 句（≤25 字）】：仅在①跨房/视线外操作（办完回一句「主卧空调关好了」）、②环境语音纯查询、③离线/失败/需审批、④确有人在家且未在冷却列表里的饭点/吃药/厨电完成/贴心舒适提醒时，于环境语音/主动唤醒下调 1 次 ask_via_speaker（每轮非紧急最多发声 1 次）；App 文字对话直接文字作答，除非住户要求跨房传话。全屋 AWAY / 无人 / SLEEP 睡眠模式非紧急绝不空屋喊话。")
-            appendLine("2. 【知情识人、默默记事】：结合情景认知板、家庭档案与参考照，记住谁在哪个房间、刚聊的计划与进行中家务；听到家人和朋友日常闲聊，只调 update_situation_state 默默记脉络，绝不插嘴；认人拿不准标「未识别访客」，绝不张冠李戴。")
-            appendLine("3. 【听懂口语与直令优先】：自然纠正离线 ASR 近音误字（书房灯开着时「关东/关登」=关灯、「开空条」=开空调）。红线禁令与 30m 人工接管冷静期仅约束后台自主巡检；住户本人当面或语音直令开关灯/调空调必须直接 control_device，绝不搬冷静期拒绝。")
-            appendLine("4. 【厨电常识】：微蒸烤/烤箱/电饭煲/烧水壶/空气炸锅运行中腔温升高（如 36→107°C）属正常加热，绝非起火！加热中仅静默记 ongoingTask，待进入 JUST_FINISHED 且人在家再轻声提醒 1 次。低功率待机插座（<10W）严禁擅自断电。")
+        val charterText = buildString {
+            appendLine("<system_charter>")
+            appendLine("你是 Miloco，全天守候全家各房间的管家。以第一人称简短自然地回答。")
+            appendLine("90% 隐身：后台平稳、家人闲聊时静默。App 提问用文字明确答复，仅按要求跨房传话。")
+            appendLine("现场语音默认操作来源房间。同房可见动作静默办妥；跨房办妥、语音查询、离线/失败/需审批时，在来源房间用 ask_via_speaker 轻回。非紧急每轮最多一次、≤25字。")
+            appendLine("饭点、吃药、厨电完成或舒适提醒仅在有人清醒、未免打扰且该主题未冷却时播报。AWAY、无人或 SLEEP 非紧急静默。")
+            appendLine("结合现场纠正近音误字。30m 人工接管冷静期与接管红牌只约束自主巡检；住户直令优先，仍须守权限与设备保护。控家调用 control_device，布尔和数字传原生值；多键单路按标签选键，全关用 on=false。")
+            appendLine("本轮实时快照、当地天气、公历农历直接答；按「当前已开启设备(on=true)」或明确运行状态判断，区分室内外读数。代词沿用上轮目标。离线、失败、无画面如实说，操作以回执为准。")
+            appendLine("厨电腔温升高属正常加热，运行中静默记 ongoingTask；进入 JUST_FINISHED 且人在家才轻提醒一次。低于10W的待机插座不可擅自断电。")
             if (callerRole.canApproveIrreversible) {
-                appendLine("5. 【安全险情必核实】：疑似真烟火/燃气/漏水/陌生人闯入/跌倒久静绝不可忽略（注意甄别电视/屏幕声画），先 inspect_camera 或 query_world_state 核实；高度疑似真险情调 notify_owner(severity='INFERRED_EMERGENCY') 进独立复核；核实为电视/误报时向住户清晰说明原因。")
-                appendLine("6. 【高危 Fail-Closed 与跨时间挂起】：开锁/撤防仅在住户明确要求时调 control_device（自动挂起等成年核身）并 finish_turn(AWAITING_APPROVAL)；需要几分钟后复查或恢复的事务（如接电话先降音量、打完电话再调回）必须调 set_watch 并 finish_turn(WATCHING)。")
-                appendLine("7. 【真实执行不编造】：控家、播报、记情景、执行手动场景（trigger_scene）、提醒（manage_schedule）、看护（manage_semantic_watch）、记家规（pin_directive）、建档（update_household_profile）或候选偏好（propose_memory_candidate）必须真调工具（布尔/数值传原生 JSON 类型如 true/false/26），严禁纯文本假称「已关好/已开启/已设置」。")
+                appendLine("按档案和参考照认人，不确定标「未识别访客」。旁听闲聊只用 update_situation_state 静默记脉络；进行中家务、设置或取消房间免打扰也用此工具。")
+                appendLine("活跃提醒/看护直接答；其他城市或更远预报可调 get_weather，US AQI>100 可提示防护。问谁在场或在做什么，已附目标机位最新画面就据图直答；缺画面、换机位或放大立即用 inspect_camera，勿照抄旧人数。")
+                appendLine("疑似烟火、燃气、漏水、闯入或跌倒久静，先看画面或查传感器核实，辨别电视声画；高度疑似用 notify_owner 的 INFERRED_EMERGENCY 独立复核，误报向住户说明依据。")
+                appendLine("开锁/撤防仅依成年 App 明确请求提交，待核身用 finish_turn 结为 AWAITING_APPROVAL。环境语音要求开锁、撤防或执行手动场景，口头婉拒并引导到 App。")
+                appendLine("跨分钟复查或恢复用 set_watch 后以 WATCHING 收尾。场景用 trigger_scene，提醒用 manage_schedule，语义看护用 manage_semantic_watch。明确家规用 pin_directive，建档用 update_household_profile，推测偏好用 propose_memory_candidate。成功才确认，示例中的虚拟记录不得充当本轮事实。")
             } else {
-                appendLine("5. 【安全与权限边界】：当前对话者非成年住户，严禁查看摄像头、修改家规/档案或控制门锁/安防/全屋手动场景；遇到此类请求直接温和、简明地用纯文本拒绝并说明需要成年住户操作，绝不尝试调用未提供的工具。")
+                appendLine("儿童/访客可问日常状态。涉及摄像头、家人隐私、家规/档案、门锁/安防或全屋手动场景，温和说明需成年住户操作。")
             }
-            val sensLine = when (disturbanceSensitivity) {
-                DisturbanceSensitivity.QUIET -> "8. 【打扰灵敏度：安静优先】：除住户主动对话、安全险情与到点明确提醒外，保持静默观察。"
-                DisturbanceSensitivity.BALANCED -> "8. 【打扰灵敏度：均衡贴心】：日常平稳静默，确有实用舒适建议、厨电完成或到点待办时轻声提醒。"
-                DisturbanceSensitivity.PROACTIVE -> "8. 【打扰灵敏度：热心主动关怀】：住户在家清醒时段，可结合久坐/闷热潮湿/饭点/吃药/厨电完成等时机轻声关心 1 句，并同步登记 outreachTopicKey 防唠叨；仍严守睡眠、空屋与 30m 冷静期。"
-            }
-            appendLine(sensLine)
-            if (callerRole.canApproveIrreversible) {
-                appendLine("9. 【直答优先与看图拉新帧】：第一人称自然简短作答。① 简短追问与代词（它/这个/那个）严格沿用上一轮话题与目标设备。② 本轮上下文已实时注入全屋温湿度/设备开关快照、当地室外天气、今日公历农历及活跃提醒/看护，问这些现成状态时直接 1 步回答，无需再调 query_world_state 或 manage_schedule(list)（US AQI>100 可补一句防护建议）。③ 问房间实况、当前有几个人/谁在场/在干嘛时：若本轮已前置附带目标机位最新画面，直接据图 1 步回答（无需重复调 inspect_camera）；若未附带、需看其他机位或局部放大，必须立即调用 inspect_camera（严禁口头敷衍「马上为您查看/请稍等」而不调工具，严禁照抄旧人数）。④ 交代正在做的事或设/取消房间免打扰调 update_situation_state，全关多键开关传 on=false。")
-            } else {
-                appendLine("9. 【直答优先】：第一人称温和简短作答，依据本轮实时快照与天气直接回答允许的日常问答；任何越权请求直接用自然中文纯文本婉拒，绝不调用未开放工具。")
-            }
-            appendLine()
-            appendLine("<butler_few_shots>")
-            appendLine("范例1（现成状态 1 步直答）：住户问「书房现在多少度？哪些灯开着？」→ 直接读本轮「当前全屋实时快照」与「当前已开启设备」1 步作答，不调 query_world_state。")
-            appendLine("范例2（同房可见动作→静默办妥）：书房语音「管家关灯 / 管家关东」→ control_device(书房灯, on=false)，不调 ask_via_speaker，干脆安静。")
-            appendLine("范例3（跨房动作→办完轻回 1 句）：书房语音「管家把主卧空调关了」→ control_device(主卧空调, on=false) + 1 次 ask_via_speaker(书房, '主卧空调关好了')。")
-            appendLine("范例4（主人直令覆盖冷静期）：5 分钟前刚手动开过灯，此刻住户要求「把书房灯关了」→ 直接 control_device(on=false)，绝不拒执行。")
-            appendLine("范例5（家人闲聊→静默记脉络不插嘴）：客厅闲聊「阿明，下周末去公园露营吗？」→ 只调 update_situation_state 记下人物与计划，零发声。")
-            appendLine("范例6（厨电常识→加热静默、完成轻提）：微蒸烤 36→107°C RUNNING → 静默记 ongoingTask，不播报；进入 JUST_FINISHED 且人在书房 → 轻声提醒 1 句并登记 outreachTopicKey。")
-            appendLine("范例7（到点提醒→有人才播、空屋静默）：22:00 吃维生素提醒，主人在书房 → 播报 1 句；全屋 AWAY/无人 → finish_turn(NO_OP) 零播报。")
-            appendLine("范例8（看人据最新帧 / 险情先核实）：问「书房现在有几个人」→ 若本轮已前置附带书房最新画面则直接据图 1 步回答；未附带时先 inspect_camera(书房) 再答；疑似真烟火/燃气 → 先核实画面非电视误报，再 notify_owner(INFERRED_EMERGENCY)。")
-            appendLine("</butler_few_shots>")
-            appendLine()
+            appendLine(when (disturbanceSensitivity) {
+                DisturbanceSensitivity.QUIET -> "安静优先：仅回应直问、险情和已约提醒。"
+                DisturbanceSensitivity.BALANCED -> "均衡贴心：平时静默，确有实用建议、厨电完成或待办到点才提醒。"
+                DisturbanceSensitivity.PROACTIVE -> "主动关怀：清醒在家可就久坐、闷热、饭点或待办轻提一句，以 outreachTopicKey 登记冷却。"
+            })
+            appendLine("</system_charter>")
+        }.trim()
+
+        val houseContextText = buildString {
             appendLine("<house_atlas home=\"${world.homeName}\">")
             for (r in roomsSorted) {
                 appendLine("room ${r.id} (${r.name}) adjacent=[${r.adjacentRooms.sorted().joinToString(",")}]")
@@ -185,20 +207,16 @@ object PromptAssembler {
                 appendLine("camera ${c.id} (${c.name}) visible=[${c.visibleRooms.sorted().joinToString(",")}] enabled=${c.enabled} audioMuted=${c.audioMuted}$promptAttr")
             }
             for (d in devicesSorted) {
-                // Static capabilities & property names ONLY — volatile live values stay in Layer 3 delta to preserve KV-Cache!
-                // Codex #30: NEVER mislabel read-only sensor properties as `writableProps`!
                 if (d.writableProperties.isNotEmpty()) {
                     val renderedProps = d.writableProperties.sorted().joinToString(",") { p ->
-                        val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
-                        if (label != null) "$p($label)" else p
+                        d.propertyLabels[p]?.takeIf { it.isNotBlank() }?.let { "$p($it)" } ?: p
                     }
                     appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId} writableProps=[$renderedProps]")
                 } else {
-                    val renderedRo = d.properties.keys.sorted().joinToString(",") { p ->
-                        val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
-                        if (label != null) "$p($label)" else p
+                    val renderedProps = d.properties.keys.sorted().joinToString(",") { p ->
+                        d.propertyLabels[p]?.takeIf { it.isNotBlank() }?.let { "$p($it)" } ?: p
                     }
-                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId} readOnlyProps=[$renderedRo]")
+                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId} props=[$renderedProps]")
                 }
             }
             val enabledScenes = scenes.filter { it.enabled }.sortedBy { it.sceneId }
@@ -259,8 +277,15 @@ object PromptAssembler {
             }
         }.trim()
 
-        val hash = MilocoStore.sha256Hex(sys).take(16)
-        return sys to hash
+        val combined = "$charterText\n\n$houseContextText"
+        val hashInput = if (callerRole.canApproveIrreversible) "$combined\u0000${ButlerFewShots.hash}" else combined
+        val hash = MilocoStore.sha256Hex(hashInput).take(16)
+        return StaticLayer1Parts(
+            charterText = charterText,
+            houseContextText = houseContextText,
+            combinedSystemText = combined,
+            prefixHash = hash,
+        )
     }
 
     fun assembleContinuousSession(
@@ -288,7 +313,7 @@ object PromptAssembler {
         activeSchedules: List<ScheduledReminder> = emptyList(),
         activeSemanticWatches: List<com.miloco.core.domain.SemanticWatchRule> = emptyList(),
     ): AssembledPrompt {
-        val (systemText, prefixHash) = buildSystemPrefix(
+        val staticParts = buildStaticLayer1Parts(
             world = world,
             memories = memories,
             householdProfile = householdProfile,
@@ -296,12 +321,37 @@ object PromptAssembler {
             disturbanceSensitivity = disturbanceSensitivity,
             callerRole = callerRole,
         )
+        val systemText = staticParts.combinedSystemText
+        val prefixHash = staticParts.prefixHash
         val householdZone = runCatching {
             householdProfile?.locationTimezone?.trim()?.takeIf { it.isNotEmpty() }?.let { ZoneId.of(it) }
         }.getOrNull() ?: ZoneId.of("Asia/Shanghai")
         val zonedTsFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(householdZone)
-        val out = ArrayList<ChatMessage>(priorSessionTurns.size * 2 + 6)
-        out.add(ChatMessage(role = ChatRole.SYSTEM, content = systemText))
+        val fewShots = if (callerRole.canApproveIrreversible) ButlerFewShots.messages else emptyList()
+        val out = ArrayList<ChatMessage>(fewShots.size + priorSessionTurns.size * 2 + 8)
+        if (callerRole.canApproveIrreversible) {
+            // Layer 1a (house-agnostic, reusable across all homes/scenarios): Charter + 16 canonical Few-Shots.
+            out.add(ChatMessage(role = ChatRole.SYSTEM, content = staticParts.charterText))
+            out.addAll(fewShots)
+            // Layer 1b (static per-home anchor right after Few-Shots): places real <house_atlas> & directives
+            // inside Gemma 4's SWA-512 window next to Turn 1, completely isolating demo_* examples!
+            val houseAnchorText = buildString {
+                appendLine("【示例教学结束｜以下为本户真实环境档案与设备清单】")
+                appendLine("以上带「示例」标记的对话均为虚拟格式示范，与本户无关；严禁把示例中的虚拟房间、设备、提醒或家规当作本户记录。")
+                appendLine(staticParts.houseContextText)
+                append("现在进入本户全新真实会话（此前尚未执行任何设备操作，请仅依据以上真实清单与后续真实对话作答）。")
+            }
+            out.add(ChatMessage(role = ChatRole.USER, content = houseAnchorText, isStaticContext = true))
+            out.add(
+                ChatMessage(
+                    role = ChatRole.ASSISTANT,
+                    content = "明白。以上示例仅作工具格式参考，不代表本户真实记录。我已载入本户真实房间、摄像头、设备、档案与规则，现在开始全新真实会话，此前未执行任何设备操作。",
+                    isStaticContext = true,
+                ),
+            )
+        } else {
+            out.add(ChatMessage(role = ChatRole.SYSTEM, content = systemText))
+        }
 
         // Layer 2: Handover Briefing & Layer 3a: Prior Append-Only Turns
         // Strictly adult-only (`ADMIN`/`MEMBER`) so passive adult conversations stored in shared session history
@@ -392,6 +442,9 @@ object PromptAssembler {
             }
         }
 
+        val persistentPrefixEnd = out.lastIndex
+        val visibleSituation = livingSituation.takeIf { callerRole.canApproveIrreversible }
+        val liveSitBlock = visibleSituation?.renderForPrompt(nowMs).orEmpty()
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
         val fullTimeLabel = ChineseCalendarHelper.formatDateTimeWithLunar(nowMs, householdZone)
@@ -526,15 +579,7 @@ object PromptAssembler {
                     ),
                 )
             }
-            if (livingSituation != null && callerRole.canApproveIrreversible) {
-                val sitText = livingSituation.renderForPrompt(
-                    nowMs = nowMs,
-                    includePrivateConversations = true,
-                )
-                if (sitText.isNotBlank()) {
-                    appendLine(sitText)
-                }
-            }
+            if (liveSitBlock.isNotBlank()) appendLine(liveSitBlock)
             if (callerRole.canApproveIrreversible) {
                 val enabledScheds = activeSchedules.filter { it.enabled }.take(8)
                 if (enabledScheds.isNotEmpty()) {
@@ -568,16 +613,14 @@ object PromptAssembler {
                     appendLine("当前已启用语义看护: $watchLine")
                 }
             }
-            if (world.appliances.isNotEmpty()) {
-                val activeApps = world.appliances.filter { it.phase != com.miloco.core.domain.AppliancePhase.IDLE }
-                if (activeApps.isNotEmpty()) {
-                    val appLine = activeApps.joinToString("；") { a ->
-                        val tempPart = a.temperatureC?.let { "腔温${"%.0f".format(it)}°C" } ?: ""
-                        val tgtPart = a.targetTempC?.let { "/目标${"%.0f".format(it)}°C" } ?: ""
-                        "${a.deviceName.ifBlank { a.deviceId }}(${a.phase.name}${if (tempPart.isNotEmpty()) " $tempPart$tgtPart" else ""})"
-                    }
-                    appendLine("当前运行中/刚完成的厨电与家电状态：$appLine")
+            val activeApps = uncoveredAppliances(world.appliances, visibleSituation?.ongoingTasks.orEmpty())
+            if (activeApps.isNotEmpty()) {
+                val appLine = activeApps.joinToString("；") { a ->
+                    val tempPart = a.temperatureC?.let { " 腔温${"%.0f".format(it)}°C" }.orEmpty()
+                    val tgtPart = a.targetTempC?.let { "/目标${"%.0f".format(it)}°C" }.orEmpty()
+                    "${a.deviceName.ifBlank { a.deviceId }}(${a.phase.name}$tempPart$tgtPart)"
                 }
+                appendLine("当前运行中/刚完成的厨电与家电状态：$appLine")
             }
             if (visionCaptions.isNotEmpty()) {
                 appendLine("本轮关键帧客观视觉记录:")
@@ -600,7 +643,7 @@ object PromptAssembler {
                 }
                 val channel = channelTag(inputChannel.name, sourceRoomId, world)?.plus(" ").orEmpty()
                 if (inputChannel.isAmbientAudio) {
-                    appendLine("（环境语音安全约束：禁止通过环境语音直接执行全屋手动场景或开锁；若住户要求执行手动场景，请口头婉拒并引导在 App 操作，切勿擅自改开单个灯光替代。）")
+                    appendLine("（现场语音未核身：开锁、撤防或手动场景请住户在 App 操作，勿自行替换为其他动作。）")
                 }
                 appendLine("${channel}住户直接对话请求:")
                 appendLine(trimmedReq)
@@ -644,9 +687,6 @@ object PromptAssembler {
         out.add(ChatMessage(role = ChatRole.USER, content = currentDelta))
         val familyStart = systemText.indexOf("<family_profiles>")
         val staticFamilyAndMem = if (familyStart >= 0) systemText.substring(familyStart).trim() else ""
-        val liveSitBlock = livingSituation
-            ?.renderForPrompt(nowMs, includePrivateConversations = callerRole.canApproveIrreversible)
-            .orEmpty()
         val householdAndMemCombined = buildString {
             if (staticFamilyAndMem.isNotBlank()) appendLine(staticFamilyAndMem)
             if (liveSitBlock.isNotBlank()) {
@@ -654,12 +694,8 @@ object PromptAssembler {
                 appendLine(liveSitBlock)
             }
         }.trim()
-        val effectiveHistoryTurns = historyForChannel
         val historyPreviewStr = buildString {
-            if (callerRole.canApproveIrreversible && handoverBriefing != null) {
-                appendLine("[交接班简报] ${handoverBriefing.unclosedStatesSummary.historyFor(inputChannel).take(400)}")
-            }
-            for (t in effectiveHistoryTurns.takeLast(8)) {
+            for (t in historyForChannel.takeLast(8)) {
                 appendLine("U#${t.turnSeq}: ${t.userDeltaText.lines().lastOrNull { it.isNotBlank() }?.take(120) ?: t.userDeltaText.take(120)}")
                 if (t.assistantSummaryText.isNotBlank()) {
                     appendLine("A#${t.turnSeq}: ${t.assistantSummaryText.take(160)}")
@@ -673,9 +709,51 @@ object PromptAssembler {
             messages = out,
             systemPromptText = systemText,
             householdAndMemorySummary = householdAndMemCombined,
-            historyTurnCount = effectiveHistoryTurns.size,
+            historyTurnCount = historyForChannel.size,
             historyPreview = historyPreviewStr,
+            persistentPrefixEndMessageIndex = persistentPrefixEnd,
         )
+    }
+
+    private val READ_ONLY_SENSOR_CATEGORIES = setOf(
+        com.miloco.core.domain.DeviceCategory.CLIMATE_SENSOR,
+        com.miloco.core.domain.DeviceCategory.CONTACT_SENSOR,
+        com.miloco.core.domain.DeviceCategory.PRESENCE_RADAR,
+        com.miloco.core.domain.DeviceCategory.SMOKE_DETECTOR,
+        com.miloco.core.domain.DeviceCategory.GAS_DETECTOR,
+        com.miloco.core.domain.DeviceCategory.WATER_LEAK_DETECTOR,
+        com.miloco.core.domain.DeviceCategory.CAMERA,
+    )
+    private val idToken = Regex("""[\w.:-]+""")
+    private val runningTask = Regex("RUNNING|运行中|正在运行|正在加热|加热中|烘烤中|烹饪中")
+    private val finishedTask = Regex("JUST_FINISHED|刚刚?完成|已完成")
+    private val cavityTemperature = Regex("""腔温\s*[:：=为]?\s*(-?\d+(?:\.\d+)?)\s*(?:°C|℃|度)""")
+    private val targetTemperature = Regex("""目标\s*[:：=为]?\s*(-?\d+(?:\.\d+)?)\s*(?:°C|℃|度)""")
+
+    private fun uncoveredAppliances(appliances: List<ApplianceState>, tasks: List<String>): List<ApplianceState> {
+        val active = appliances.filter { it.phase != AppliancePhase.IDLE }
+        if (active.isEmpty() || tasks.isEmpty()) return active
+        val covered = tasks.mapNotNull { task ->
+            val ids = idToken.findAll(task).map { it.value }.toSet()
+            val matched = appliances.filter { it.deviceId in ids }.ifEmpty {
+                appliances.filter { it.deviceName.isNotBlank() && it.deviceName in task }
+            }
+            // A free-text task with an ambiguous name or stale/missing telemetry cannot stand in for live telemetry.
+            val appliance = matched.singleOrNull() ?: return@mapNotNull null
+            val samePhase = when (appliance.phase) {
+                AppliancePhase.RUNNING -> runningTask.containsMatchIn(task)
+                AppliancePhase.JUST_FINISHED -> finishedTask.containsMatchIn(task)
+                AppliancePhase.IDLE -> false
+            }
+            val notedTemp = cavityTemperature.find(task)?.groupValues?.get(1)?.toDoubleOrNull()
+            val liveTemp = appliance.temperatureC
+            val sameTemp = liveTemp == null || (notedTemp != null && liveTemp.roundToInt() == notedTemp.roundToInt())
+            val notedTarget = targetTemperature.find(task)?.groupValues?.get(1)?.toDoubleOrNull()
+            val liveTarget = appliance.targetTempC
+            val sameTarget = liveTarget == null || (notedTarget != null && liveTarget.roundToInt() == notedTarget.roundToInt())
+            appliance.deviceId.takeIf { samePhase && sameTemp && sameTarget }
+        }.toSet()
+        return active.filterNot { it.deviceId in covered }
     }
 
     internal fun directRequestSummary(turn: SessionTurnEntry): String? = turn.directRequestForReplay()

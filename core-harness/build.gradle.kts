@@ -37,6 +37,9 @@ tasks.withType<Test>().configureEach {
     listOf(
         "miloco.test.model.dir",
         "miloco.test.samples.dir",
+        "miloco.test.wav.dir",
+        "miloco.test.audio.wav",
+        "miloco.test.control.wav",
         "miloco.test.accel",
         "miloco.e2e100.enabled",
         "miloco.e2e100.effort",

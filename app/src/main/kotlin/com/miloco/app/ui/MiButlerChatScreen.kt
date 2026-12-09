@@ -907,6 +907,7 @@ private fun InlineEngineeringContextCard(episode: EpisodeRecord) {
                                         color = if (tc.succeeded) MiColors.Brand else MiColors.Danger,
                                     )
                                 }
+                                st.rawModelOutput?.let { RawModelOutput(it) }
                             }
                         }
                     }

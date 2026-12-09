@@ -1276,6 +1276,7 @@ class SupervisorIsolatedInferenceClient(
                     totalTokens = realPromptTokens + compTokens,
                 ),
                 reasoningContent = extractedThink,
+                rawOutput = normalizedText,
             )
         } else if (unconfiguredChatFallback != null) {
             unconfiguredChatFallback.complete(request)
@@ -1609,11 +1610,17 @@ class SupervisorIsolatedInferenceClient(
         private fun compactLocalGemma4SystemPrompt(rawSys: String): String {
             if (rawSys.length <= 1_400) return rawSys
             val sb = StringBuilder(1_050)
-            sb.appendLine("你是 Miloco 本地家庭管家，用自然简短的第一人称中文回复住户：")
-            sb.appendLine("1. 严格依据「当前全屋实时快照」区分室内各房间温湿度与「室外天气」，绝不混淆或编造数据。")
-            sb.appendLine("2. 仅「当前已开启设备(on=true)」或明确运行中的家电算开启；温湿度计等传感器、离线与未标 on=true 的厨电不算开启。")
-            sb.appendLine("3. 纯状态查询或近期天气直接答，不调 query_world_state/finish_turn；查其他城市或更远预报可调 get_weather；控设备/查画面/设提醒/记家规须真实调工具。")
-            sb.appendLine("4. 若发现疑似烟火/燃气/漏水/闯入/跌倒险情，先调 inspect_camera 核实，高度疑似须调 notify_owner(severity='INFERRED_EMERGENCY')，严禁静默忽略。")
+            val charter = extractXmlBlock(rawSys, "system_charter", maxChars = 2_200)
+            if (charter != null) {
+                // Preserve the caller's actual permissions, speech policy and actuation rules on small devices.
+                sb.appendLine(charter)
+            } else {
+                sb.appendLine("你是 Miloco 本地家庭管家，用自然简短的第一人称中文回复住户：")
+                sb.appendLine("1. 严格依据「当前全屋实时快照」区分室内各房间温湿度与「室外天气」，绝不混淆或编造数据。")
+                sb.appendLine("2. 仅「当前已开启设备(on=true)」或明确运行中的家电算开启；温湿度计等传感器、离线与未标 on=true 的厨电不算开启。")
+                sb.appendLine("3. 纯状态查询或近期天气直接答，不调 query_world_state/finish_turn；查其他城市或更远预报可调 get_weather；控设备/查画面/设提醒/记家规须真实调工具。")
+                sb.appendLine("4. 若发现疑似烟火/燃气/漏水/闯入/跌倒险情，先调 inspect_camera 核实，高度疑似须调 notify_owner(severity='INFERRED_EMERGENCY')，严禁静默忽略。")
+            }
 
             val cameraLines = rawSys.lineSequence()
                 .map { it.trim() }
@@ -1629,7 +1636,8 @@ class SupervisorIsolatedInferenceClient(
             extractXmlBlock(rawSys, "pinned_directives", skipIfContains = "暂无住户显式置顶交代", maxChars = 180)?.let { sb.appendLine(it) }
             extractXmlBlock(rawSys, "taboos_and_lessons", skipIfContains = "暂无人工接管红线禁令", maxChars = 180)?.let { sb.appendLine(it) }
             extractXmlBlock(rawSys, "established_routines", skipIfContains = "暂无已确认日常默契", maxChars = 140)?.let { sb.appendLine(it) }
-            return sb.toString().trim().take(1_150)
+            val compact = sb.toString().trim()
+            return if (charter != null) compact else compact.take(1_150)
         }
 
         private fun compactPriorUserTurnForGemma4(raw: String): String {
@@ -1839,8 +1847,20 @@ class SupervisorIsolatedInferenceClient(
 
             val largeContext = maxContextTokens >= 32_768
             val enableThinking = request.reasoningEffort.lowercase() !in setOf("low", "none", "disabled")
-            val rawSysText = request.messages.filter { it.role == ChatRole.SYSTEM }
-                .joinToString("\n\n") { cleanText(it.content) }
+            val rawSysText = buildString {
+                val baseSys = request.messages.filter { it.role == ChatRole.SYSTEM }
+                    .joinToString("\n\n") { cleanText(it.content) }
+                append(baseSys)
+                if (!largeContext) {
+                    val staticAnchorText = request.messages
+                        .filter { it.isStaticContext && it.role == ChatRole.USER }
+                        .joinToString("\n\n") { cleanText(it.content) }
+                    if (staticAnchorText.isNotBlank()) {
+                        if (isNotEmpty()) append("\n\n")
+                        append(staticAnchorText)
+                    }
+                }
+            }
             val sysText = if (largeContext) {
                 val trimmed = rawSysText.trim()
                 if (trimmed.length > 1_400 && !trimmed.contains("当前已开启设备(on=true)")) {
@@ -1861,34 +1881,39 @@ class SupervisorIsolatedInferenceClient(
             }
             append("<turn|>\n")
 
-            val allNonSystem = request.messages.filter { it.role != ChatRole.SYSTEM }
+            val (staticPrefix, historyAndTurn) = request.messages
+                .filter { it.role != ChatRole.SYSTEM }
+                .partition { it.isFewShot || it.isStaticContext }
             val nonSystemTail = if (largeContext) {
-                // Append-Only history preserves byte-identical Prefix KV-Cache across turns!
-                // Account for the already-rendered system + 16 tool declarations at a conservative ~1.4 chars/token
-                // so even the 32K fallback ladder step never triggers C++ middle-truncation.
-                val sysAndToolsEstTokens = (length * 5) / 7 + 64
-                val remainingTokens = (maxContextTokens - sysAndToolsEstTokens - 2_048).coerceAtLeast(2_048)
+                // Reserve the complete static Layer-1 prefix (Few-Shots + House Context Anchor) before budgeting the tail.
+                val staticPrefixChars = staticPrefix.sumOf { m ->
+                    m.content.length + m.toolName.orEmpty().length + 64 +
+                        m.toolCalls.sumOf { it.name.length + it.argumentsJson.length + 48 }
+                }
+                val prefixEstTokens = ((length + staticPrefixChars) * 5) / 7 + 64
+                val remainingTokens = (maxContextTokens - prefixEstTokens - 2_048).coerceAtLeast(2_048)
                 val maxHistoryChars = (remainingTokens * 7) / 5
                 var accChars = 0
-                val keptRev = ArrayList<com.miloco.core.domain.ChatMessage>(allNonSystem.size)
-                for (i in allNonSystem.indices.reversed()) {
-                    val m = allNonSystem[i]
+                val keptRev = ArrayList<com.miloco.core.domain.ChatMessage>(historyAndTurn.size)
+                for (i in historyAndTurn.indices.reversed()) {
+                    val m = historyAndTurn[i]
                     val est = m.content.length + m.toolCalls.sumOf { it.argumentsJson.length + 32 } + 24
                     if (keptRev.isNotEmpty() && accChars + est > maxHistoryChars) break
                     keptRev.add(m)
                     accChars += est
                 }
-                keptRev.asReversed()
+                staticPrefix + keptRev.asReversed()
             } else {
-                val lastUserGlobalIdx = allNonSystem.indexOfLast { it.role == ChatRole.USER }
+                // Compact 4K mode omits Few-Shots and folds static house context into SYSTEM above.
+                val lastUserGlobalIdx = historyAndTurn.indexOfLast { it.role == ChatRole.USER }
                 if (lastUserGlobalIdx >= 0) {
-                    val prior = allNonSystem.subList(0, lastUserGlobalIdx).takeLast(2)
-                    val current = allNonSystem.subList(lastUserGlobalIdx, allNonSystem.size).let { slice ->
+                    val prior = historyAndTurn.subList(0, lastUserGlobalIdx).takeLast(2)
+                    val current = historyAndTurn.subList(lastUserGlobalIdx, historyAndTurn.size).let { slice ->
                         if (slice.size > 9) listOf(slice.first()) + slice.takeLast(8) else slice
                     }
                     prior + current
                 } else {
-                    allNonSystem.takeLast(4)
+                    historyAndTurn.takeLast(4)
                 }
             }
             // Render messages matching Google's official Gemma 4 E4B Jinja chat template:
@@ -1916,12 +1941,13 @@ class SupervisorIsolatedInferenceClient(
                             compactPriorUserTurnForGemma4(safeContent).take(120)
                         }
                         append("<|turn>user\n")
+                        append(rendered)
                         if (idx == lastUserIdx && lastUserMediaMarkerCount > 0) {
                             repeat(lastUserMediaMarkerCount) {
-                                append(MTMD_MEDIA_MARKER).append('\n')
+                                append('\n').append(MTMD_MEDIA_MARKER)
                             }
                         }
-                        append(rendered).append("<turn|>\n")
+                        append("<turn|>\n")
                         endedWithToolResponse = false
                         idx += 1
                     }
@@ -2022,9 +2048,16 @@ class SupervisorIsolatedInferenceClient(
         }
 
         fun formatChatMlPromptWithTools(request: ChatCompletionRequest): String = buildString {
-            val sysText = request.messages.filter { it.role == ChatRole.SYSTEM }
-                .joinToString("\n\n") { it.content }
-                .take(4_500)
+            val sysText = buildString {
+                val base = request.messages.filter { it.role == ChatRole.SYSTEM }.joinToString("\n\n") { it.content }
+                append(base)
+                val anchor = request.messages.filter { it.isStaticContext && it.role == ChatRole.USER }
+                    .joinToString("\n\n") { it.content }
+                if (anchor.isNotBlank()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(anchor)
+                }
+            }.take(4_500)
             append("<|im_start|>system\n")
             append(sysText)
             if (request.tools.isNotEmpty()) {
@@ -2049,7 +2082,7 @@ class SupervisorIsolatedInferenceClient(
             }
             append("<|im_end|>\n")
 
-            val nonSystemTail = request.messages.filter { it.role != ChatRole.SYSTEM }.takeLast(8)
+            val nonSystemTail = request.messages.filter { it.role != ChatRole.SYSTEM && !it.isFewShot && !it.isStaticContext }.takeLast(8)
             val lastUserIdx = nonSystemTail.indexOfLast { it.role == ChatRole.USER }
             for ((idx, m) in nonSystemTail.withIndex()) {
                 when (m.role) {

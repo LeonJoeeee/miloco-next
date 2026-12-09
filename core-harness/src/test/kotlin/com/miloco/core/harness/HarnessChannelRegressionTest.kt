@@ -105,7 +105,7 @@ class HarnessChannelRegressionTest {
             assertTrue(ambientRequest.messages.any { "[手机App文字]" in it.content && "打开玄关门锁" in it.content })
             assertTrue(ambientRequest.messages.any { it.content == "WEATHER_OK: 晴" })
             assertTrue(ambientRequest.messages.any { "客厅主灯开启" in it.content })
-            assertTrue(ambientRequest.messages.none {
+            assertTrue(ambientRequest.messages.filterNot { it.isFewShot }.none {
                 "核身卡片" in it.content || "QUEUED_FOR_ADULT_APPROVAL" in it.content || "已转交成年住户" in it.content
             })
             assertTrue(ambientRequest.messages.flatMap { it.toolCalls }.none { it.id == "legacy_approval" })

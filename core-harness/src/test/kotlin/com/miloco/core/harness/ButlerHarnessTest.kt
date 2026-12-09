@@ -5,6 +5,7 @@ import com.miloco.core.domain.CameraSource
 import com.miloco.core.domain.CameraSpec
 import com.miloco.core.domain.ChatCompletionRequest
 import com.miloco.core.domain.ChatCompletionResponse
+import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
 import com.miloco.core.domain.ChatToolCall
 import com.miloco.core.domain.CommandActor
@@ -81,8 +82,11 @@ class ButlerHarnessTest {
         )
         val ep1 = harness.runWakeTurn(WakeReason.ManualTick, nowMs = t0 + 1_000L)
         assertEquals(TurnDecision.NO_OP, ep1.decision)
-        // Verify static SYSTEM block contains zero volatile live temperature numbers (e.g. 23.5) so KV-Cache stays 100% stable!
-        val sysContent = seenRequests.first().messages.first().content
+        // Verify static Layer-1 block (SYSTEM + static house anchor) contains <house_atlas> & <pinned_directives>
+        // and ZERO volatile live temperature numbers (e.g. 23.5) so KV-Cache stays 100% stable!
+        val sysContent = seenRequests.first().messages
+            .filter { it.role == ChatRole.SYSTEM || it.isStaticContext }
+            .joinToString("\n") { it.content }
         assertTrue("<house_atlas" in sysContent && "<pinned_directives>" in sysContent)
         assertTrue("23.5" !in sysContent, "volatile live sensor readings must NOT pollute static SYSTEM prefix")
 
@@ -374,7 +378,9 @@ class ButlerHarnessTest {
             override val backendName: String = "profile-inspector"
             override val supportsVision: Boolean = false
             override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
-                capturedSystemPrompt = request.messages.first { it.role == ChatRole.SYSTEM }.content
+                capturedSystemPrompt = request.messages
+                    .filter { it.role == ChatRole.SYSTEM || it.isStaticContext }
+                    .joinToString("\n") { it.content }
                 return ChatCompletionResponse(
                     modelUsed = backendName,
                     content = "好的，我记住了书房三开开关映射与禁断电清单。",
@@ -2182,13 +2188,13 @@ class ButlerHarnessTest {
         val spokenCalls = ArrayList<Pair<String, String>>()
         // 1. Same-room visible VOICE_CAMERA light-off -> executes control_device WITHOUT calling ask_via_speaker -> 0 TTS!
         var stepA = 0
-        var seenSystemPrompt = ""
+        var seenPrefix = emptyList<ChatMessage>()
         val silentActionBackend = object : InferenceBackend {
             override val backendName: String = "gpt-6.1-terra"
             override val supportsVision: Boolean = true
             override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
                 stepA += 1
-                seenSystemPrompt = request.messages.firstOrNull { it.role == ChatRole.SYSTEM }?.content.orEmpty()
+                seenPrefix = request.messages.takeWhile { it.role == ChatRole.SYSTEM || it.isFewShot }
                 return if (stepA == 1) {
                     ChatCompletionResponse(
                         modelUsed = "gpt-6.1-terra",
@@ -2221,7 +2227,8 @@ class ButlerHarnessTest {
             sourceRoomId = "living_room",
             nowMs = t0 + 2_000L,
         )
-        assertTrue(seenSystemPrompt.contains("<butler_few_shots>"), "Layer-1 prompt must embed static <butler_few_shots>")
+        assertEquals(ChatRole.SYSTEM, seenPrefix.first().role)
+        assertTrue(seenPrefix.any { it.role == ChatRole.ASSISTANT && it.toolCalls.any { call -> call.name == "control_device" } })
         assertTrue(epSilent.actionsTaken.any { it.contains("light_living.on=false") })
         assertEquals(0, spokenCalls.size, "Same-room visible light-off without ask_via_speaker MUST execute SILENTLY (0 TTS calls)")
 

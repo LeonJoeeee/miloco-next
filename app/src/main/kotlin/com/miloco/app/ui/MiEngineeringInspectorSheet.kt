@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -577,6 +578,7 @@ fun MiEngineeringInspectorSheet(
                                                                                 color = if (tc.succeeded) MiColors.Brand else MiColors.Danger,
                                                                             )
                                                                         }
+                                                                        st.rawModelOutput?.let { RawModelOutput(it) }
                                                                     }
                                                                 }
                                                             }
@@ -1370,6 +1372,35 @@ fun FastQaTraceCard(
                 }
                 if (trace.note.isNotBlank()) {
                     Text(trace.note, fontSize = 12.sp, color = MiColors.TextSecondary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RawModelOutput(output: String) {
+    var expanded by remember(output) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text("模型原始输出（Raw Output）", fontSize = 12.sp, color = MiColors.Brand)
+            MiVectorIcon(
+                glyph = if (expanded) MiIconGlyph.CHEVRON_UP else MiIconGlyph.CHEVRON_DOWN,
+                tint = MiColors.Brand,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded) {
+            Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp), color = MiColors.CardSoft) {
+                SelectionContainer {
+                    Text(
+                        text = output.ifEmpty { "（空输出）" },
+                        modifier = Modifier.padding(10.dp),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiColors.TextPrimary,
+                    )
                 }
             }
         }

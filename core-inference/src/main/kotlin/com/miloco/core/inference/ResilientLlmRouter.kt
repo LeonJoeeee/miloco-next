@@ -781,7 +781,8 @@ class ResilientLlmRouter(
                 ?: error("Missing choices[0] in gateway response: ${rawBody.take(240)}")
             val finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull ?: "stop"
             val msg = choice["message"]?.jsonObject ?: buildJsonObject {}
-            val rawContent = msg["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val rawText = msg["content"]?.jsonPrimitive?.contentOrNull
+            val rawContent = rawText.orEmpty()
             val fieldReasoning = msg["reasoning_content"]?.jsonPrimitive?.contentOrNull
                 ?.trim()?.takeIf { it.isNotEmpty() }
                 ?: msg["reasoning"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -824,6 +825,7 @@ class ResilientLlmRouter(
                 ),
                 fallbackTriggered = fallbackTriggered,
                 reasoningContent = combinedReasoning,
+                rawOutput = rawText,
             )
         }
     }

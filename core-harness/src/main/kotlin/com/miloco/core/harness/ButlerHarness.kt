@@ -2341,19 +2341,17 @@ class ButlerHarness(
             emptyList()
         }
 
+        val canAttachAudioDirectlyToLlm = llmBackend.supportsAudio &&
+            (llmBackend.isLocalOnDevice || world.egressPolicy.canSendAudioAsr)
         val effectiveDirectPrompt = when {
-            inputChannel.isAmbientAudio && audioAttachment != null && !directUserRequest.isNullOrBlank() -> {
-                val trimmed = directUserRequest.trim()
-                if (trimmed.startsWith("【来自")) {
-                    trimmed
-                } else {
-                    val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
-                    "【来自${roomLabel}的现场原声指令（请直接聆听上方原始语音理解住户原话；若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；同房可见动作静默执行，查询/跨房/提醒调用 ask_via_speaker 在${roomLabel}简短口语回复）】"
-                }
-            }
             inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank() -> {
                 val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
-                "【来自${roomLabel}的现场语音指令（若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；控设备必须调用 control_device，同房可见动作静默执行，查询/跨房/提醒调用 ask_via_speaker 在${roomLabel}简短口语回复）】\n${directUserRequest.trim()}"
+                val request = directUserRequest.trim()
+                when {
+                    audioAttachment == null || !canAttachAudioDirectlyToLlm -> "【来自${roomLabel}的现场语音指令】\n$request"
+                    request.startsWith("【来自") -> request
+                    else -> "【来自${roomLabel}的现场原声指令】请听本轮语音，按住户原话处理。"
+                }
             }
             !directUserRequest.isNullOrBlank() -> expandSlashCommandIfNeeded(
                 rawPrompt = directUserRequest,
@@ -2400,8 +2398,6 @@ class ButlerHarness(
         val isLocalBackend = llmBackend.prefersLocalInference
         val canAttachImagesDirectlyToLlm = llmBackend.supportsVision &&
             (llmBackend.isLocalOnDevice || world.egressPolicy.canSendKeyframes)
-        val canAttachAudioDirectlyToLlm = llmBackend.supportsAudio &&
-            (llmBackend.isLocalOnDevice || world.egressPolicy.canSendAudioAsr)
         // Bind capture-time local-only restrictions so flipping cloud egress ON mid-turn (or while queued!)
         // can NEVER upload frames/audio that were captured/admitted strictly for on-device execution!
         var forceNoCloudKeyframesForTurn = capturedLocalOnlyImage
@@ -2688,9 +2684,9 @@ class ButlerHarness(
                     add("audio:${audioAttachment.format}(${audioAttachment.durationMs}ms)")
                 }
             }
-            val totalChars = assembled.systemPromptText.length +
-                assembled.historyPreview.length +
-                assembled.currentTurnUserDelta.length
+            val totalChars = assembled.messages.sumOf { message ->
+                message.content.length + message.toolCalls.sumOf { it.name.length + it.argumentsJson.length }
+            }
             return com.miloco.core.domain.TurnContextBreakdown(
                 systemPrompt = assembled.systemPromptText.take(10_000),
                 toolDeclarations = initialStepTools.map { it.name },
@@ -2714,9 +2710,11 @@ class ButlerHarness(
 
         val totalStepsCap = maxAgentSteps.coerceAtLeast(3)
         var currentStepStartMs = turnRealStartMs
+        var currentStepRawOutput: String? = null
         try {
         for (step in 1..totalStepsCap) {
             stepsUsed = step
+            currentStepRawOutput = null
             currentStepStartMs = System.currentTimeMillis()
             val isFinalizerStep = (step == totalStepsCap)
             val stepTools = when {
@@ -2840,6 +2838,7 @@ class ButlerHarness(
                 }
             }
             val llmStepElapsedMs = (System.currentTimeMillis() - llmStepStartMs).coerceAtLeast(1L)
+            currentStepRawOutput = resp.rawOutput?.take(4_000)
             lastModelUsed = resp.modelUsed
             totalPromptTokens += resp.usage.promptTokens
             totalCachedTokens += resp.usage.cachedPromptTokens
@@ -2889,6 +2888,7 @@ class ButlerHarness(
                         reasoningContent = resp.reasoningContent?.take(2_400),
                         assistantContent = resp.content.take(2_000),
                         toolCalls = emptyList(),
+                        rawModelOutput = currentStepRawOutput,
                     ),
                 )
                 val rawProse = resp.content.trim()
@@ -3171,6 +3171,7 @@ class ButlerHarness(
                     reasoningContent = resp.reasoningContent?.take(2_400),
                     assistantContent = resp.content.take(2_000),
                     toolCalls = stepToolTraces,
+                    rawModelOutput = currentStepRawOutput,
                 ),
             )
             // Deliver live / ROI-cropped JPEG attachments directly to multimodal LLMs right after tool outputs
@@ -3218,6 +3219,7 @@ class ButlerHarness(
                         llmLatencyMs = (System.currentTimeMillis() - currentStepStartMs).coerceAtLeast(1L),
                         finishReason = "error",
                         assistantContent = "ERROR: $errMsg",
+                        rawModelOutput = currentStepRawOutput.takeIf { stepTraces.lastOrNull()?.stepIndex != stepsUsed },
                     ),
                 )
                 val failedRecord = EpisodeRecord(
@@ -5502,7 +5504,7 @@ class ButlerHarness(
         val FULL_BUTLER_TOOLS = listOf(
             ChatToolSpec(
                 name = "inspect_camera",
-                description = "查看已启用摄像头的最新画面（问房间实况/当前几个人/谁在场时必调；单轮最多 2 次，roiRect=[x,y,w,h] 可局部放大）。",
+                description = "查看已启用机位的最新画面。本轮缺少目标画面、需换机位或局部放大时调用（单轮最多 2 次，roiRect=[x,y,w,h]）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(

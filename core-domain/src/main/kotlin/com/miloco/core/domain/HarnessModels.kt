@@ -1,6 +1,7 @@
 package com.miloco.core.domain
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 
 @Serializable
@@ -42,6 +43,10 @@ data class ChatMessage(
     val toolName: String? = null,
     val images: List<ChatImageAttachment> = emptyList(),
     val audio: ChatAudioAttachment? = null,
+    /** Assembly metadata for local prompt budgeting. Never inferred from resident-supplied text. */
+    @Transient val isFewShot: Boolean = false,
+    /** Static Layer-1b house context anchor placed after Few-Shots (pinned in KV cache, never evicted). */
+    @Transient val isStaticContext: Boolean = false,
 )
 
 @Serializable
@@ -91,6 +96,7 @@ data class ChatCompletionResponse(
     val fallbackTriggered: Boolean = false,
     /** Optional reasoning/thinking trace (`reasoning_content` / `<think>`) for Engineering Detail mode. */
     val reasoningContent: String? = null,
+    val rawOutput: String? = null,
 )
 
 @Serializable
@@ -135,6 +141,7 @@ data class HarnessStepTrace(
     val reasoningContent: String? = null,
     val assistantContent: String = "",
     val toolCalls: List<ToolCallTrace> = emptyList(),
+    val rawModelOutput: String? = null,
 )
 
 @Serializable

@@ -697,6 +697,7 @@ class UnifiedLocalChatBackend(
                 totalTokens = realPromptTokens + compTokens,
             ),
             reasoningContent = extractedThink,
+            rawOutput = normalizedRaw,
         )
     }
 }

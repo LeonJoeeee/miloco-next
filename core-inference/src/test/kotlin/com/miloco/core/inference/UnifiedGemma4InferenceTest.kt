@@ -501,6 +501,7 @@ class UnifiedGemma4InferenceTest {
             )
             val mmResp = client.complete(mmReq)
             assertTrue("两位住户" in mmResp.content, "Expected multimodal reply, got=${mmResp.content}")
+            assertEquals("书房画面里有两位住户，已听到语音并处理完毕。", mmResp.rawOutput)
             assertEquals(1, fakeHook.capturedMmImages)
             assertEquals(fakePcm.size, fakeHook.capturedMmAudioBytes)
             val sentPrompt = fakeHook.capturedMmPrompt.orEmpty()
