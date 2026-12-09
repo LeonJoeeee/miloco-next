@@ -1,5 +1,6 @@
-# Miloco v4 最终架构与 1:1 米家 Web UI 设计方案（Linux 首发 · 四端兼容）
+# [历史归档] Miloco v4 最终架构与 1:1 米家 Web UI 设计方案（Linux 首发 · 四端兼容）
 
+> **[历史归档说明]**：本文档为 v4 阶段设计快照，其中部分早期方案（如摄像头隐私遮罩等）已被后续版本移除或重构。当前有效需求、架构与真实状态请以 `docs/requirements.md`、`docs/architecture.md` 与 `README.md` 为准。
 > 状态：经 Codex CLI (`gpt-6.2-astra`) 与独立对抗子代理双重评审并完成两关法收敛定稿  
 > 适用范围：纯 Kotlin/JVM 统一内核（兼容 Linux / macOS / Windows / Android；明确放弃 iOS 服务端），优先部署于 Linux 无头宿主 `:server-host` + 1:1 米家移动优先 Web UI（PWA），同时保持 `:app` Android 构建零回归。
 

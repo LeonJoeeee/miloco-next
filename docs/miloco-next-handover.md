@@ -1,5 +1,6 @@
-# Miloco Next 交付说明：与 Miloco 2.0 的核心差异、架构升级、减法清单与试用指南
+# [历史归档] Miloco Next 交付说明：与 Miloco 2.0 的核心差异、架构升级、减法清单与试用指南
 
+> **[历史归档说明]**：本文档为 `v6.0.0` 阶段历史交付说明（含已删除的隐私遮罩描述与早期评测口径），仅供历史对照；当前真实状态、需求与架构边界请以 `README.md`、`docs/requirements.md` 与 `docs/architecture.md` 为准。
 > **适用对象**：Miloco 交互/产品设计团队、Miloco 核心开发者社区  
 > **当前版本**：`v6.0.0`（Apache-2.0 洁净室开源原型）  
 > **开源仓库**：`https://github.com/LeonJoeeee/miloco-next`
