@@ -563,13 +563,61 @@ fun MiButlerChatScreen(
             }
         }
 
-        // 3. Flat Tonal Floating Pill Composer (28dp radius, 48dp Send target, zero ambiguous ambient-mic switch)
-        Box(
+        // 3. Flat Tonal Floating Pill Composer (28dp radius, 48dp Send target, inline slash command picker)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (!butlerThinking && draftInput.trimStart().startsWith("/")) {
+                val query = draftInput.trim().lowercase()
+                val slashOptions = listOf(
+                    Triple("/clear", "清空上下文", "清除活跃对话历史，保留长期记忆"),
+                    Triple("/compact", "压缩历史", "将旧轮次压缩为交接摘要省 Token"),
+                    Triple("/init", "家庭建档", "初始化或补充家庭成员与习惯"),
+                ).filter { (cmd, _, _) -> query == "/" || cmd.startsWith(query) }
+                if (slashOptions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        slashOptions.forEach { (cmd, title, _) ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MiColors.CardSoft,
+                                border = androidx.compose.foundation.BorderStroke(0.8.dp, MiColors.Hairline),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        onDraftChange("")
+                                        onSendMessage(cmd, null)
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = cmd,
+                                        fontSize = 13.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MiColors.Brand,
+                                    )
+                                    Text(
+                                        text = title,
+                                        fontSize = 12.sp,
+                                        color = MiColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             val composerBg = MiColors.CardSoft
             val canSend = !butlerThinking && draftInput.isNotBlank()
             Surface(
@@ -596,7 +644,7 @@ fun MiButlerChatScreen(
                     ) {
                         if (draftInput.isEmpty()) {
                             Text(
-                                text = "向管家发消息",
+                                text = "向管家发消息（输入 / 可快捷清空或压缩）",
                                 fontSize = 16.sp,
                                 lineHeight = 24.sp,
                                 color = MiColors.TextMuted,

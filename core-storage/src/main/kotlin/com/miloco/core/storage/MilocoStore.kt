@@ -1309,6 +1309,23 @@ class MilocoStore private constructor(
         }
     }
 
+    /**
+     * Clears only the live conversation context (`session_turns` + `handover_briefing`) for `/clear`,
+     * leaving long-term `HouseholdProfile`, `memories`, `scheduled_reminders`, `semantic_watches`, and
+     * historical `episodes` audit logs completely intact.
+     */
+    suspend fun clearLiveSessionContext(): Int = dbMutex.withLock {
+        var cleared = 0
+        inTransaction {
+            connection.prepare("SELECT COUNT(*) FROM session_turns").use { stmt ->
+                if (stmt.step()) cleared = stmt.getLong(0).toInt()
+            }
+            connection.execSQL("DELETE FROM session_turns;")
+            connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
+        }
+        cleared
+    }
+
     suspend fun saveHandoverBriefing(briefing: HandoverBriefing) {
         setKv("handover_briefing", briefing)
     }

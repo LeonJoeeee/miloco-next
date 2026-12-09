@@ -2094,6 +2094,16 @@ class ButlerHarness(
         expectedPerceptionGen: Long? = null,
         decisionTraceOverride: DecisionTrace? = null,
     ): EpisodeRecord = runWithPriorityPreemption(TurnPriority.DIRECT_USER) {
+        val slashResult = tryHandleSessionSlashCommand(
+            rawRequest = userRequest,
+            callerRole = callerRole,
+            inputChannel = inputChannel,
+            sourceRoomId = sourceRoomId,
+            nowMs = nowMs,
+        )
+        if (slashResult != null) {
+            return@runWithPriorityPreemption slashResult
+        }
         val ov = engine.overview(nowMs)
         val baseButlerSeq = ov.butlerSeq
         val packet = if (ov.pendingButlerEventCount > 0L) {
@@ -2230,6 +2240,8 @@ class ButlerHarness(
             )
             else -> directUserRequest
         }
+        val activeSchedules = runCatching { engine.store.listScheduledReminders() }.getOrDefault(emptyList())
+        val activeSemanticWatches = runCatching { engine.store.listSemanticWatches() }.getOrDefault(emptyList())
         val assembled = PromptAssembler.assembleContinuousSession(
             world = world,
             memories = memories,
@@ -2252,6 +2264,8 @@ class ButlerHarness(
             callerRole = callerRole,
             inputChannel = inputChannel,
             sourceRoomId = sourceRoomId,
+            activeSchedules = activeSchedules,
+            activeSemanticWatches = activeSemanticWatches,
         )
 
         val episodeId = resumedWatch?.episodeId ?: "ep_${UUID.randomUUID().toString().take(8)}"
@@ -4292,6 +4306,85 @@ class ButlerHarness(
         return "SITUATION_UPDATED(home=${saved.homeScopeId}, room=${resolvedRoomId ?: "home"}, rooms=${saved.roomSituations.size}, notes=${saved.conversationNotes.size})$dndReceipt"
     }
 
+    private suspend fun tryHandleSessionSlashCommand(
+        rawRequest: String,
+        callerRole: MemberRole,
+        inputChannel: ButlerInputChannel,
+        sourceRoomId: String?,
+        nowMs: Long,
+    ): EpisodeRecord? {
+        val trimmed = rawRequest.trim()
+        if (!trimmed.startsWith("/")) return null
+        val parts = trimmed.split(Regex("\\s+"))
+        val head = parts.first().lowercase()
+        val isClear = head in CLEAR_SLASH_COMMANDS
+        val isCompact = head in COMPACT_SLASH_COMMANDS
+        if (!isClear && !isCompact) return null
+
+        val epId = "ep_cmd_${UUID.randomUUID().toString().take(8)}"
+        val tStart = System.currentTimeMillis()
+        val (decision, reply, actionTag) = if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
+            Triple(
+                TurnDecision.NO_OP,
+                "出于安全与权限考虑，仅授权成年住户可在交互对话中执行 $head 会话管理指令。",
+                "RBAC_DENIED:slash:$head",
+            )
+        } else if (isClear) {
+            val clearedCount = engine.store.clearLiveSessionContext()
+            Triple(
+                TurnDecision.ACTED,
+                "已清空当前对话上下文（清除 $clearedCount 轮活跃历史与交接摘要；长期家庭档案、家规、定时提醒与历史记录均已保留）。下一句将以全新轻装上下文开始。",
+                "session:clear($clearedCount)",
+            )
+        } else {
+            val arg = parts.getOrNull(1)?.lowercase()
+            val keepTail = when {
+                arg == "0" || arg == "all" || arg == "全部" -> 0
+                arg?.toIntOrNull() != null -> arg.toInt().coerceIn(0, 8)
+                else -> 2
+            }
+            val world = engine.worldSummary()
+            val ov = engine.overview(nowMs)
+            val outcome = SessionCompactor.forceCompactNow(
+                store = engine.store,
+                world = world,
+                activeWatches = watchRegistry.listActiveWatches(),
+                activeCooldowns = ov.activeCooldowns,
+                keepTailTurns = keepTail,
+                nowMs = nowMs,
+            )
+            if (outcome == null) {
+                Triple(
+                    TurnDecision.NO_OP,
+                    "当前活跃会话历史已经很精简（无可压缩的旧轮次），无需再压缩。如需彻底重新开始，可发送 /clear。",
+                    "session:compact(noop)",
+                )
+            } else {
+                Triple(
+                    TurnDecision.ACTED,
+                    "已完成对话上下文压缩：归档 ${outcome.compactedTurns} 轮旧对话至交接摘要与长期检索记忆，保留最近 ${outcome.remainingTurns} 轮活跃上下文（估算 ${outcome.tokensBefore} → ${outcome.tokensAfter} tokens）。",
+                    "session:compact(${outcome.compactedTurns}->${outcome.remainingTurns})",
+                )
+            }
+        }
+        val record = EpisodeRecord(
+            episodeId = epId,
+            roomId = sourceRoomId,
+            state = EpisodeState.CLOSED,
+            decision = decision,
+            auditSummary = reply,
+            actionsTaken = listOf(actionTag),
+            modelUsed = "system:slash-command",
+            stepsUsed = 0,
+            createdAtMs = nowMs,
+            updatedAtMs = nowMs,
+            userPrompt = trimmed,
+            latencyMs = (System.currentTimeMillis() - tStart).coerceAtLeast(1L),
+        )
+        engine.store.saveEpisode(record)
+        return record
+    }
+
     private suspend fun expandSlashCommandIfNeeded(
         rawPrompt: String,
         world: com.miloco.core.domain.WorldSummaryView,
@@ -4921,31 +5014,31 @@ class ButlerHarness(
 
         val TOOL_UPDATE_HOUSEHOLD_PROFILE = ChatToolSpec(
             name = "update_household_profile",
-            description = "将住户在聊天或 3 分钟建档访谈中确认的家庭成员、户型概况、房间连通关系、房间/开关备注、作息习惯、禁断电清单、宠物/老人看护或紧急联系人合并写入长期家庭档案。",
+            description = "将住户确认的家庭成员、户型、房间备注、作息、禁断电清单、看护或紧急联系人写入长期家庭档案。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
                     "properties",
                     buildJsonObject {
-                        put("addMemberName", stringProp("可选：添加或更新家庭成员姓名"))
-                        put("addMemberNickname", stringProp("可选：成员称呼/昵称"))
-                        put("addMemberRelationTag", stringProp("可选：与家庭的关系标签，如 主人 / 家人 / 常客朋友"))
-                        put("addMemberAppearanceNotes", stringProp("可选：外貌特征备注（如戴黑框眼镜、常穿深色卫衣），辅助看图认人"))
-                        put("addMemberRole", stringProp("可选：成员角色", listOf("ADMIN", "MEMBER", "CHILD", "GUEST")))
-                        put("addMemberBio", stringProp("可选：成员作息/冷暖偏好/说明"))
-                        put("homeLayoutSummary", stringProp("可选：户型概况"))
-                        put("addRoomFrom", stringProp("可选：新增房间连通起点"))
-                        put("addRoomTo", stringProp("可选：新增房间连通终点"))
-                        put("addRoomConnectionNote", stringProp("可选：连通方式说明（如推拉门/走廊）"))
-                        put("roomNoteName", stringProp("可选：要备注的房间名"))
-                        put("roomNoteText", stringProp("可选：该房间备注或开关映射"))
-                        put("dailyRoutines", stringProp("可选：作息与免打扰时间段"))
-                        put("deviceProtectionRules", stringProp("可选：绝不能断电的设备/插座清单"))
-                        put("petsAndCareNotes", stringProp("可选：宠物、小孩或独居老人看护说明"))
-                        put("emergencyContacts", stringProp("可选：紧急联系人"))
-                        put("locationCity", stringProp("可选：家庭所在城市（如 北京 / 上海 / 深圳 / 杭州），用于实时与未来多天天气预报"))
-                        put("locationDistrict", stringProp("可选：家庭所在城区/商圈（如 海淀区 / 朝阳区 / 南山区）"))
-                        put("customNotes", stringProp("可选：其他补充说明"))
+                        put("addMemberName", stringProp("成员姓名"))
+                        put("addMemberNickname", stringProp("昵称/称呼"))
+                        put("addMemberRelationTag", stringProp("关系标签（主人/家人/常客朋友）"))
+                        put("addMemberAppearanceNotes", stringProp("外貌特征，辅助看图认人"))
+                        put("addMemberRole", stringProp("角色", listOf("ADMIN", "MEMBER", "CHILD", "GUEST")))
+                        put("addMemberBio", stringProp("作息/冷暖偏好"))
+                        put("homeLayoutSummary", stringProp("户型概况"))
+                        put("addRoomFrom", stringProp("连通起点房间"))
+                        put("addRoomTo", stringProp("连通终点房间"))
+                        put("addRoomConnectionNote", stringProp("连通说明"))
+                        put("roomNoteName", stringProp("房间名"))
+                        put("roomNoteText", stringProp("房间备注或开关映射"))
+                        put("dailyRoutines", stringProp("作息与免打扰时段"))
+                        put("deviceProtectionRules", stringProp("禁断电设备清单"))
+                        put("petsAndCareNotes", stringProp("宠物/小孩/老人看护"))
+                        put("emergencyContacts", stringProp("紧急联系人"))
+                        put("locationCity", stringProp("所在城市（如 北京/上海）"))
+                        put("locationDistrict", stringProp("所在城区（如 海淀区）"))
+                        put("customNotes", stringProp("其他补充"))
                     },
                 )
             },
@@ -4953,28 +5046,28 @@ class ButlerHarness(
 
         val TOOL_UPDATE_SITUATION_STATE = ChatToolSpec(
             name = "update_situation_state",
-            description = "默默更新管家脑子里的实时情景认知板（谁在哪个房间、在做什么、刚聊了什么话题、进行中的家务或已发主动关怀冷却记录）；不触碰任何设备也不打扰住户。",
+            description = "静默更新实时情景认知板（在场人物、房间活动、房间免打扰、闲聊要点、进行中家务或主动关怀冷却）；不触碰设备也不打扰住户。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
                     "properties",
                     buildJsonObject {
-                        put("roomId", stringProp("可选：涉及的房间 ID 或中文房间名，如 书房 / living_room"))
-                        put("presentPeople", stringProp("可选：逗号分隔的当前在场人物，如 '主人, 朋友' 或 '未识别访客'（不确定绝不瞎猜）"))
-                        put("activitySummary", stringProp("可选：一句话描述房间正在做什么，如「在书房开会」"))
+                        put("roomId", stringProp("房间 ID 或中文房间名"))
+                        put("presentPeople", stringProp("逗号分隔在场人名（不确定标 '未识别访客'）"))
+                        put("activitySummary", stringProp("一句话房间活动"))
                         put("doNotDisturb", buildJsonObject {
                             put("type", "boolean")
-                            put("description", "可选：住户交代房间免打扰时传 true，取消时传 false")
+                            put("description", "设房间免打扰传 true，取消传 false")
                         })
-                        put("doNotDisturbMinutes", intProp("可选：免打扰时长（分钟），默认 120"))
-                        put("dndReason", stringProp("可选：免打扰原因，如「正在开会」"))
-                        put("occupancyState", stringProp("可选：该房间在场状态", listOf("PRESENT", "RECENTLY_LEFT", "ABSENT", "UNKNOWN")))
-                        put("conversationSummary", stringProp("可选：精炼沉淀近期听到的对话要点或后续打算（供后续上下文理解，不打断聊天）"))
-                        put("speakersHint", stringProp("可选：说话人线索，如 '主人与朋友'"))
-                        put("ongoingTask", stringProp("可选：新增正在跟进的家务/待办，如 '厨房微蒸烤 120°C 热饭中'"))
-                        put("clearOngoingTask", stringProp("可选：已完成可移除的任务关键词"))
-                        put("outreachTopicKey", stringProp("可选：若本轮发出了主动关怀，登记主题冷却键如 'meal:dinner' / 'meds:vitamin' / 'humidity:study'"))
-                        put("outreachSummary", stringProp("可选：本次主动关怀简述"))
+                        put("doNotDisturbMinutes", intProp("免打扰分钟数，默认 120"))
+                        put("dndReason", stringProp("免打扰原因"))
+                        put("occupancyState", stringProp("在场状态", listOf("PRESENT", "RECENTLY_LEFT", "ABSENT", "UNKNOWN")))
+                        put("conversationSummary", stringProp("静默沉淀对话要点或计划"))
+                        put("speakersHint", stringProp("说话人线索"))
+                        put("ongoingTask", stringProp("新增进行中家务/待办"))
+                        put("clearOngoingTask", stringProp("已完成任务关键词"))
+                        put("outreachTopicKey", stringProp("主动关怀冷却键如 meal:dinner"))
+                        put("outreachSummary", stringProp("主动关怀简述"))
                     },
                 )
             },
@@ -4982,23 +5075,23 @@ class ButlerHarness(
 
         val TOOL_MANAGE_SCHEDULE = ChatToolSpec(
             name = "manage_schedule",
-            description = "创建、查询、暂停、恢复或删除周期定时提醒（如每天 22:00 提醒吃维生素、工作日 08:00 播报天气、每隔 60 分钟提醒喝水）。",
+            description = "创建、查询、暂停、恢复或删除周期/一次性定时提醒（活跃提醒摘要已在本轮上下文，纯查询无需调用）。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
                     "properties",
                     buildJsonObject {
-                        put("action", stringProp("操作类型", listOf("list", "create", "pause", "resume", "delete")))
-                        put("reminderId", stringProp("pause/resume/delete 时的提醒 ID（也支持直接传 title 标题匹配）"))
-                        put("title", stringProp("create 时的简短标题"))
-                        put("instruction", stringProp("create 时的具体提醒或检查内容"))
+                        put("action", stringProp("操作", listOf("list", "create", "pause", "resume", "delete")))
+                        put("reminderId", stringProp("提醒 ID 或标题"))
+                        put("title", stringProp("简短标题"))
+                        put("instruction", stringProp("具体提醒内容"))
                         put("scheduleKind", stringProp("周期类型", listOf("DAILY_TIME", "INTERVAL_MINUTES", "ONE_SHOT")))
-                        put("hour", intProp("DAILY_TIME 小时 0-23"))
-                        put("minute", intProp("DAILY_TIME 分钟 0-59"))
-                        put("weekdays", stringProp("可选：逗号分隔 ISO 星期 1-7，如 '1,2,3,4,5' 表示工作日，留空表示每天"))
-                        put("intervalMinutes", intProp("INTERVAL_MINUTES 间隔分钟数"))
-                        put("delayMinutes", intProp("ONE_SHOT 延迟分钟数"))
-                        put("roomId", stringProp("可选：目标房间 ID"))
+                        put("hour", intProp("小时 0-23"))
+                        put("minute", intProp("分钟 0-59"))
+                        put("weekdays", stringProp("ISO 星期 1-7 如 '1,2,3,4,5'，留空每天"))
+                        put("intervalMinutes", intProp("间隔分钟"))
+                        put("delayMinutes", intProp("一次性延迟分钟"))
+                        put("roomId", stringProp("目标房间 ID"))
                     },
                 )
                 put("required", buildJsonArray { add(JsonPrimitive("action")) })
@@ -5007,36 +5100,36 @@ class ButlerHarness(
 
         val TOOL_MANAGE_SEMANTIC_WATCH = ChatToolSpec(
             name = "manage_semantic_watch",
-            description = "创建、查询、暂停、恢复或删除视觉/语义持续看护规则（仅用于米家硬规则无法表达的自然语言视觉/语义条件，内置滑窗比例防误报与退出防抖）。",
+            description = "创建、查询、暂停、恢复或删除自然语言视觉/语义持续看护规则（活跃看护已在本轮上下文）。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
                     "properties",
                     buildJsonObject {
-                        put("action", stringProp("操作类型", listOf("list", "create", "pause", "resume", "delete")))
-                        put("watchId", stringProp("pause/resume/delete 时的看护 ID"))
-                        put("title", stringProp("create 时的看护名称"))
-                        put("conditionText", stringProp("create 时的自然语言看护条件"))
-                        put("keywords", stringProp("可选：逗号分隔的观测关键词，便于滑窗精准匹配"))
-                        put("roomId", stringProp("可选：限定房间 ID"))
-                        put("cameraId", stringProp("可选：限定机位 ID"))
-                        put("durationSecs", intProp("滑窗持续秒数，默认 30"))
+                        put("action", stringProp("操作", listOf("list", "create", "pause", "resume", "delete")))
+                        put("watchId", stringProp("看护 ID"))
+                        put("title", stringProp("看护名称"))
+                        put("conditionText", stringProp("自然语言看护条件"))
+                        put("keywords", stringProp("逗号分隔关键词"))
+                        put("roomId", stringProp("限定房间 ID"))
+                        put("cameraId", stringProp("限定机位 ID"))
+                        put("durationSecs", intProp("滑窗秒数，默认 30"))
                         put(
                             "durationRatio",
                             buildJsonObject {
                                 put("type", "number")
-                                put("description", "滑窗内持续命中比例阈值 (0.2-1.0)，默认 0.6")
+                                put("description", "命中比例阈值 0.2-1.0，默认 0.6")
                             },
                         )
-                        put("exitDebounceSecs", intProp("触发后退出防抖冷却秒数，默认 45"))
+                        put("exitDebounceSecs", intProp("退出防抖秒数，默认 45"))
                         put(
                             "temporaryAutoExpire",
                             buildJsonObject {
                                 put("type", "boolean")
-                                put("description", "是否一次性触发后自动停用")
+                                put("description", "一次性触发后自动停用")
                             },
                         )
-                        put("expiresInMinutes", intProp("可选：限时看护自动过期分钟数"))
+                        put("expiresInMinutes", intProp("自动过期分钟数"))
                     },
                 )
                 put("required", buildJsonArray { add(JsonPrimitive("action")) })
@@ -5048,18 +5141,18 @@ class ButlerHarness(
         val FULL_BUTLER_TOOLS = listOf(
             ChatToolSpec(
                 name = "inspect_camera",
-                description = "查看已启用摄像头的最新画面，单轮最多 2 次。传 roiRect=[x,y,w,h] 可局部放大。",
+                description = "查看已启用摄像头的最新画面（问房间实况/当前几个人/谁在场时必调；单轮最多 2 次，roiRect=[x,y,w,h] 可局部放大）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("cameraId", stringProp("相机 ID，如 cam_living"))
+                            put("cameraId", stringProp("相机 ID"))
                             put(
                                 "roiRect",
                                 buildJsonObject {
                                     put("type", "array")
-                                    put("description", "可选：归一化局部放大区域 [x, y, width, height] (0.0~1.0)")
+                                    put("description", "归一化放大区域 [x,y,w,h]")
                                     put("items", buildJsonObject { put("type", "number") })
                                 },
                             )
@@ -5070,42 +5163,42 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "query_world_state",
-                description = "只读查询指定房间或全屋最新设备属性与最近几分钟事件明细。",
+                description = "仅用于查询过去几分钟的历史事件流水明细，或本轮实时快照中未列出的细分设备属性；快照里已有的温湿度、传感读数与开关状态请直接答复，切勿重复调用。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("roomId", stringProp("可选房间 ID"))
-                            put("recentMinutes", intProp("查询最近多少分钟，默认 5"))
+                            put("roomId", stringProp("房间 ID"))
+                            put("recentMinutes", intProp("最近分钟数，默认 5"))
                         },
                     )
                 },
             ),
             ChatToolSpec(
                 name = "get_weather",
-                description = "查询家庭所在城市或指定城市的实时天气、空气质量(PM2.5/AQI)、未来 48 小时逐时及未来 14 天逐日天气预报（当前家庭天气已常驻上下文，仅在查询其他城市如三亚/东京或强制刷新时调用）。",
+                description = "查询指定城市实时天气、AQI、48h/14d 预报（当前家庭室外天气已在上下文，仅查其他城市如三亚/东京或强刷时调用）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("city", stringProp("可选：指定查询其他城市名称；留空则查询家庭所在位置"))
-                            put("forceRefresh", stringProp("可选：传 'true' 跳过 30 分钟缓存强制刷新最新天气"))
+                            put("city", stringProp("城市名，留空查家庭位置"))
+                            put("forceRefresh", stringProp("传 'true' 跳过缓存强刷"))
                         },
                     )
                 },
             ),
             ChatToolSpec(
                 name = "search_public_info",
-                description = "今天的公历、星期和农历已在上下文首行，可直接作答。此工具只查公开信息：节气和节假日倒计时（calendar）、参考汇率（fx）、百科（wiki）。",
+                description = "查询公开信息：节气/假日倒计时(calendar)、汇率(fx)、百科(wiki)（今日公历/星期/农历已在上下文首行直接答）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("query", stringProp("公开关键词，如「距离春节还有几天」「美元汇率」「三亚亚龙湾」"))
-                            put("category", stringProp("可选分类：auto / calendar / fx / wiki"))
+                            put("query", stringProp("检索关键词"))
+                            put("category", stringProp("分类：auto / calendar / fx / wiki"))
                         },
                     )
                     put("required", buildJsonArray { add(JsonPrimitive("query")) })
@@ -5113,14 +5206,14 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "recall_memory",
-                description = "通过 SQLite FTS5 全文检索家庭历史记忆与习惯记录。",
+                description = "全文检索家庭历史记忆与归档记录。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("ftsQuery", stringProp("中文或英文检索关键词"))
-                            put("roomId", stringProp("可选房间过滤"))
+                            put("ftsQuery", stringProp("检索关键词"))
+                            put("roomId", stringProp("房间过滤"))
                         },
                     )
                     put("required", buildJsonArray { add(JsonPrimitive("ftsQuery")) })
@@ -5128,21 +5221,21 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "control_device",
-                description = "控制家电属性（必过冷却锁、思考期新鲜度、Fail-Closed 高危拦截与自回声登记四道硬关卡）。",
+                description = "控制家电属性（内置冷却锁与高危核身拦截）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("deviceId", stringProp("设备 ID，如 light_living 或 sw_study_3gang"))
-                            put("property", stringProp("属性名，如 on / brightness / target_temp / volume / locked；多键开关全开全关传 on，单路控制传 switch_1 / switch_2 等；空调当前关机且要求打开并调温时须同时调用 on=true 与 target_temp"))
+                            put("deviceId", stringProp("设备 ID"))
+                            put("property", stringProp("属性名如 on/brightness/target_temp/volume/locked；多键全开全关传 on，单路传 switch_1 等；关机空调要求打开调温时须同时传 on=true 与 target_temp"))
                             put(
                                 "value",
                                 buildJsonObject {
-                                    put("description", "目标属性值（boolean / number / string）")
+                                    put("description", "目标值（boolean/number/string）")
                                 },
                             )
-                            put("reason", stringProp("执行该设备调节的简短原因"))
+                            put("reason", stringProp("简短原因"))
                         },
                     )
                     put(
@@ -5158,14 +5251,14 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "trigger_scene",
-                description = "执行用户在米家或 Home Assistant 预先配置好的手动一键场景（如回家模式、影院模式、全屋关灯，内置 15 秒防重冷却）。",
+                description = "执行用户在米家或 Home Assistant 预先配置好的手动一键场景（如各类离家/观影/全屋联动模式，对照 <manual_scenes>）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("sceneId", stringProp("手动场景 ID 或中文场景名（严格对照 <manual_scenes> 原样填写，切勿自行翻译英文 ID）"))
-                            put("reason", stringProp("触发该场景的简短原因"))
+                            put("sceneId", stringProp("场景 ID 或中文名（严格对照 <manual_scenes> 原样填，勿翻译英文 ID）"))
+                            put("reason", stringProp("简短原因"))
                         },
                     )
                     put("required", buildJsonArray { add(JsonPrimitive("sceneId")) })
@@ -5173,14 +5266,14 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "ask_via_speaker",
-                description = "通过指定房间在线音箱简短口语回复或贴心提醒（同房肉眼立即可见的动作如开关本房灯请静默执行，不要调此工具；跨房间操作/纯问答/操作失败/有人的定时或贴心提醒才调 1 次；单轮最多发声一次，严格仅目标房在线音箱发声，睡眠模式硬拦截）。",
+                description = "通过目标房间在线音箱播报 1 句简短口语（同房可见动作静默办妥不调；跨房/语音纯问答/失败/到点提醒才调 1 次；单轮最多 1 次，睡眠模式拦截）。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("roomId", stringProp("房间 ID 或中文房间名，如 书房 / living_room"))
-                            put("shortPrompt", stringProp("简短自然的播报或询问语（不超过 45 字）"))
+                            put("roomId", stringProp("房间 ID 或中文名"))
+                            put("shortPrompt", stringProp("播报语（≤45 字）"))
                         },
                     )
                     put("required", buildJsonArray { add(JsonPrimitive("roomId")); add(JsonPrimitive("shortPrompt")) })
@@ -5188,15 +5281,15 @@ class ButlerHarness(
             ),
             ChatToolSpec(
                 name = "notify_owner",
-                description = "向住户发送重要提醒；若发现高度疑似火情/燃气/闯入/老人跌倒久静险情，传 severity='INFERRED_EMERGENCY' 进入独立 RiskRouter 强复核。",
+                description = "发送住户提醒；高度疑似火情/燃气/闯入/跌倒久静时传 severity='INFERRED_EMERGENCY' 进独立复核。",
                 parametersSchema = buildJsonObject {
                     put("type", "object")
                     put(
                         "properties",
                         buildJsonObject {
-                            put("severity", stringProp("提醒级别", listOf("INFO", "IMPORTANT", "INFERRED_EMERGENCY")))
+                            put("severity", stringProp("级别", listOf("INFO", "IMPORTANT", "INFERRED_EMERGENCY")))
                             put("title", stringProp("简短标题"))
-                            put("body", stringProp("详细客观情况说明"))
+                            put("body", stringProp("客观说明"))
                         },
                     )
                     put(
@@ -5254,6 +5347,8 @@ class ButlerHarness(
 
         const val KV_HOUSEHOLD_PROFILE: String = "household_profile_v1"
         private val INIT_SLASH_COMMANDS: Set<String> = setOf("/init", "/initialize", "/初始化", "/建档")
+        private val CLEAR_SLASH_COMMANDS: Set<String> = setOf("/clear", "/reset", "/清空", "/新对话")
+        private val COMPACT_SLASH_COMMANDS: Set<String> = setOf("/compact", "/压缩")
         private const val SHORT_DEDUP_WINDOW_MS: Long = 60_000L
 
         private fun isWithinShortDedupWindow(

@@ -2741,4 +2741,100 @@ class ButlerHarnessTest {
 
         store.close()
     }
+
+    @Test
+    fun clearAndCompactSlashCommandsWorkWithRbacAndPreserveLongTermMemories() = runTest {
+        val store = MilocoStore.openInMemory()
+        val engine = MilocoEngine.createWithMock(store)
+        val t0 = 1_760_000_000_000L
+
+        // Seed long-term directive + active reminder + active semantic watch
+        store.saveMemoryEntry(
+            com.miloco.core.domain.MemoryEntry(
+                memoryId = "dir_keep_1",
+                tier = com.miloco.core.domain.MemoryTier.OVERRIDE_CONSTRAINT,
+                sourceKind = com.miloco.core.domain.MemorySourceKind.USER_TOLD,
+                content = "晚上十点后别开客厅大灯",
+                updatedAtMs = t0,
+            ),
+        )
+        store.saveScheduledReminder(
+            com.miloco.core.domain.ScheduledReminder(
+                reminderId = "rem_keep_1",
+                title = "睡前吃维生素",
+                instruction = "提醒吃维生素",
+                hour = 22,
+                minute = 0,
+                nextTriggerAtMs = t0 + 3_600_000L,
+                createdAtMs = t0,
+                updatedAtMs = t0,
+            ),
+        )
+
+        var llmCalls = 0
+        val seenUserDeltas = mutableListOf<String>()
+        val backend = object : InferenceBackend {
+            override val backendName: String = "local:scripted-slash"
+            override val supportsVision: Boolean = false
+            override val supportsAudio: Boolean = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                llmCalls += 1
+                seenUserDeltas.add(request.messages.last { it.role == ChatRole.USER }.content)
+                return ChatCompletionResponse(
+                    modelUsed = backendName,
+                    content = "收到第 $llmCalls 句。",
+                    finishReason = "stop",
+                )
+            }
+        }
+        val harness = ButlerHarness(
+            engine = engine,
+            llmBackend = backend,
+            riskRouter = RiskRouter(store = store, verifierBackend = backend),
+        )
+
+        // Generate 4 real turns
+        repeat(4) { i ->
+            harness.askButler("你好第 ${i + 1} 轮", callerRole = MemberRole.ADMIN, nowMs = t0 + (i + 1) * 1_000L)
+        }
+        assertEquals(4, store.listSessionTurns().size)
+        // Ephemeral Layer-3b must inject active reminders into currentTurnUserDelta, NEVER into persisted session_turns!
+        assertTrue("当前已启用定时提醒: 睡前吃维生素[rem_keep_1]" in seenUserDeltas.last())
+        assertTrue(store.listSessionTurns().none { "当前已启用定时提醒:" in it.userDeltaText })
+
+        // CHILD / AMBIENT_AUDIO must be denied /clear and /compact!
+        val childDeny = harness.askButler("/clear", callerRole = MemberRole.CHILD, nowMs = t0 + 5_000L)
+        assertEquals(TurnDecision.NO_OP, childDeny.decision)
+        assertEquals(4, store.listSessionTurns().size)
+        assertEquals(4, llmCalls, "Slash command must not invoke LLM")
+
+        val ambientDeny = harness.askButler(
+            "/compact",
+            callerRole = MemberRole.MEMBER,
+            inputChannel = com.miloco.core.domain.ButlerInputChannel.AMBIENT_AUDIO,
+            nowMs = t0 + 6_000L,
+        )
+        assertEquals(TurnDecision.NO_OP, ambientDeny.decision)
+        assertEquals(4, store.listSessionTurns().size)
+
+        // ADMIN /compact compacts 4 -> 2 turns and writes HandoverBriefing (preserving user requests!)
+        val compactEp = harness.askButler("/compact", callerRole = MemberRole.ADMIN, nowMs = t0 + 7_000L)
+        assertEquals(TurnDecision.ACTED, compactEp.decision)
+        assertEquals("system:slash-command", compactEp.modelUsed)
+        assertEquals(2, store.listSessionTurns().size)
+        val briefing = store.getHandoverBriefing()
+        assertTrue(briefing != null && "你好第 1 轮" in briefing.timelineHighlights, "Briefing must preserve user facts: ${briefing?.timelineHighlights}")
+        assertEquals(4, llmCalls, "/compact must not invoke LLM")
+
+        // ADMIN /clear clears remaining session_turns + handover_briefing while preserving directives & reminders!
+        val clearEp = harness.askButler("/clear", callerRole = MemberRole.ADMIN, nowMs = t0 + 8_000L)
+        assertEquals(TurnDecision.ACTED, clearEp.decision)
+        assertEquals(0, store.listSessionTurns().size)
+        assertEquals(null, store.getHandoverBriefing())
+        assertTrue(store.listMemories(nowMs = t0 + 9_000L).any { it.memoryId == "dir_keep_1" })
+        assertTrue(store.listScheduledReminders().any { it.reminderId == "rem_keep_1" })
+        assertEquals(4, llmCalls, "/clear must not invoke LLM")
+
+        store.close()
+    }
 }

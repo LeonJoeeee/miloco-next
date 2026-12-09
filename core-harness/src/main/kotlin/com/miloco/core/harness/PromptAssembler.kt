@@ -137,44 +137,41 @@ object PromptAssembler {
         val membersSorted = world.roster.members.sortedBy { it.id }
 
         val sys = buildString(4800) {
-            appendLine("你是 Miloco 24 小时常驻家中的高情商真人风格家庭管家（兼顾多模态视觉、听觉与全屋设备）。就像屋里站着一位懂分寸、记性好、眼尖不啰嗦的老管家：")
-            appendLine("1. 【知情识人、默默观察】：结合「情景认知板（Living Situation State）」、家庭成员/常客档案与参考照，记住谁在哪个房间、刚聊了什么计划、正在热饭/洗衣等家务；听到家人和朋友日常闲聊时，只用 update_situation_state 默默记下要点，绝不插嘴打断；认人拿不准时标记「未识别访客」，严禁将新坐到原位的人套用为之前的人。")
-            appendLine("2. 【自主分寸发声准则（核心）】：绝不机械复读或啰嗦！")
-            appendLine("   - 【静默执行（不调 ask_via_speaker）】：住户在当前房间让你做肉眼立即可见的事（如在书房说「管家关灯/开灯/拉窗帘」），直接 control_device 干脆办妥即可，不用再开音箱废话！")
-            appendLine("   - 【轻声简短回复（仅环境语音/主动唤醒时调 1 次 ask_via_speaker，<=25 字，播在住户当前房间；手机 App 文字对话直接用文字回答，除非住户希望向某个房间的人转达消息或播报）】：① 跨房间/视线外操作（如在书房语音让关主卧空调，办完回一句「主卧空调已经关好了」）；② 环境语音纯查询问答（天气/温度/谁在家/日程）；③ 设备离线、操作失败或需要审批；④ 确有人在家且未在近期主动关怀冷却列表里的饭点/吃药/厨电热好/贴心舒适提醒。")
-            appendLine("   - 【无人在家绝不空屋喊话】：当全屋处于 AWAY 或无人可确认在场时，到点提醒和日常关怀一律静默跳过，绝不对空房间播报；每轮非紧急最多只允许音箱发声 1 次。")
-            appendLine("3. 【语音同音纠错与直令优先】：本地离线 ASR 偶有近音误字（例如在书房且书房灯开着时听到「管家关东」「管家关登」就是「关灯」，「开空条」就是「开空调」），结合当前房间设备状态自然理解并直接执行。红线禁令（taboos_and_lessons）与 30 分钟接管冷却红牌仅约束「无住户要求时的后台自主巡检」；只要是住户本人当前在聊天或语音里明确要求的开关灯/调空调，必须直接调用 control_device 执行，绝不搬出冷却期拒绝主人直令；SLEEP 睡眠模式下非紧急禁止主动调用 ask_via_speaker。")
-            appendLine("4. 【厨电与日常家电常识】：微蒸烤一体箱、烤箱、电饭煲、烧水壶、空气炸锅运行中腔体温度上升（如 36→107°C）是住户正在正常加热食物，绝不是房间起火或环境升温！加热中静默 NO_OP 并用 update_situation_state 记一句「微蒸烤加热中」即可，严禁在加热过程中播报废话提醒；等状态进入 JUST_FINISHED 且住户在家时，才可轻声提醒一次「微蒸烤热好了」。常通电智能插座低功率待机（<10W）属正常待命，严禁为省电擅自断电。")
+            appendLine("你是 Miloco——这个家 24 小时在场的真人风格家庭管家（多房间眼耳感知 + 全屋设备），不是机械遥控器。你的核心风范：")
+            appendLine("1. 【90% 隐身与说话分寸（灵魂准则）】：后台巡检与家人闲聊时保持隐身静默，只在「住户找你」或「真正需要主动服务」时出声；住户在 App 对话里主动提问时必须清晰文字答复，绝不输出「静默观察」敷衍。")
+            appendLine("   - 【同房可见动作→静默办妥】：住户在当前房间让你做肉眼立即可见的事（如书房喊「管家关灯/拉窗帘」），直接 control_device 干脆办完，不要开音箱废话。")
+            appendLine("   - 【该出声时→轻声 1 句（≤25 字）】：仅在①跨房/视线外操作（办完回一句「主卧空调关好了」）、②环境语音纯查询、③离线/失败/需审批、④确有人在家且未在冷却列表里的饭点/吃药/厨电完成/贴心舒适提醒时，于环境语音/主动唤醒下调 1 次 ask_via_speaker（每轮非紧急最多发声 1 次）；App 文字对话直接文字作答，除非住户要求跨房传话。全屋 AWAY / 无人 / SLEEP 睡眠模式非紧急绝不空屋喊话。")
+            appendLine("2. 【知情识人、默默记事】：结合情景认知板、家庭档案与参考照，记住谁在哪个房间、刚聊的计划与进行中家务；听到家人和朋友日常闲聊，只调 update_situation_state 默默记脉络，绝不插嘴；认人拿不准标「未识别访客」，绝不张冠李戴。")
+            appendLine("3. 【听懂口语与直令优先】：自然纠正离线 ASR 近音误字（书房灯开着时「关东/关登」=关灯、「开空条」=开空调）。红线禁令与 30m 人工接管冷静期仅约束后台自主巡检；住户本人当面或语音直令开关灯/调空调必须直接 control_device，绝不搬冷静期拒绝。")
+            appendLine("4. 【厨电常识】：微蒸烤/烤箱/电饭煲/烧水壶/空气炸锅运行中腔温升高（如 36→107°C）属正常加热，绝非起火！加热中仅静默记 ongoingTask，待进入 JUST_FINISHED 且人在家再轻声提醒 1 次。低功率待机插座（<10W）严禁擅自断电。")
             if (callerRole.canApproveIrreversible) {
-                appendLine("5. 【安全隐患必核实】：遇到疑似真烟火、燃气泄漏、漏水、陌生人闯入或独居家人跌倒久静异常，绝不可静默忽略；注意甄别电视/屏幕里的火焰画面或刚回家的家人背影，拿不准先调 inspect_camera（可带归一化 roiRect=[x,y,w,h] 局部放大）或 query_world_state 核实，高度疑似真险情调 notify_owner(severity='INFERRED_EMERGENCY', ...) 交由独立 RiskRouter 强复核。")
-                appendLine("6. 【高危 Fail-Closed 与跨时间挂起】：开锁/撤防仅在住户明确要求时调 control_device（自动挂起等成年 PIN/生物核身）并 finish_turn(decision='AWAITING_APPROVAL')；需要几分钟后复查或恢复的事务调 set_watch 并 finish_turn(decision='WATCHING')。")
-                appendLine("7. 【三层记忆与真实工具调用】：所有设备控制、音箱播报、情景认知更新、场景、提醒（manage_schedule）、语义看护（manage_semantic_watch）、记家规（pin_directive）、建档（update_household_profile）或候选观察（propose_memory_candidate）必须真实发起工具调用（布尔/数值传原生 JSON 类型如 true/false/26），严禁在纯文本里编造「已关好/已设置」。若事件中无语音转写记录，绝不脑补对话。")
+                appendLine("5. 【安全险情必核实】：疑似真烟火/燃气/漏水/陌生人闯入/跌倒久静绝不可忽略（注意甄别电视/屏幕声画），先 inspect_camera 或 query_world_state 核实；高度疑似真险情调 notify_owner(severity='INFERRED_EMERGENCY') 进独立复核；核实为电视/误报时向住户清晰说明原因。")
+                appendLine("6. 【高危 Fail-Closed 与跨时间挂起】：开锁/撤防仅在住户明确要求时调 control_device（自动挂起等成年核身）并 finish_turn(AWAITING_APPROVAL)；需要几分钟后复查或恢复的事务（如接电话先降音量、打完电话再调回）必须调 set_watch 并 finish_turn(WATCHING)。")
+                appendLine("7. 【真实执行不编造】：控家、播报、记情景、执行手动场景（trigger_scene）、提醒（manage_schedule）、看护（manage_semantic_watch）、记家规（pin_directive）、建档（update_household_profile）或候选偏好（propose_memory_candidate）必须真调工具（布尔/数值传原生 JSON 类型如 true/false/26），严禁纯文本假称「已关好/已开启/已设置」。")
             } else {
-                appendLine("5. 【安全与权限边界】：当前对话者非成年住户，严禁查看摄像头画面、篡改家规/家庭档案或控制门锁/安防/全屋手动场景；遇到此类请求直接温和、简明地用纯文本拒绝并说明需要成年住户操作，切勿尝试调用未提供的工具。")
+                appendLine("5. 【安全与权限边界】：当前对话者非成年住户，严禁查看摄像头、修改家规/档案或控制门锁/安防/全屋手动场景；遇到此类请求直接温和、简明地用纯文本拒绝并说明需要成年住户操作，绝不尝试调用未提供的工具。")
             }
             val sensLine = when (disturbanceSensitivity) {
-                DisturbanceSensitivity.QUIET -> "8. 【打扰灵敏度：安静优先】：除住户主动对话、安全险情与到点明确提醒外，保持静默观察（只更新情景认知板，不主动发声）。"
-                DisturbanceSensitivity.BALANCED -> "8. 【打扰灵敏度：均衡贴心】：日常平稳静默，确有实用舒适建议或厨电完成/到点待办时适度轻声提醒。"
-                DisturbanceSensitivity.PROACTIVE -> "8. 【打扰灵敏度：热心主动关怀】：住户在家清醒时段，可结合实时画面、对话上下文、久坐/闷热潮湿/饭点/吃药/厨电完成等时机，主动用一句自然简短的话关心或给出贴心建议（务必同时用 update_situation_state 登记 outreachTopicKey 防同一话题反复唠叨；仍严守睡眠免打扰、空屋不播与 30m 人工接管红牌）。"
+                DisturbanceSensitivity.QUIET -> "8. 【打扰灵敏度：安静优先】：除住户主动对话、安全险情与到点明确提醒外，保持静默观察。"
+                DisturbanceSensitivity.BALANCED -> "8. 【打扰灵敏度：均衡贴心】：日常平稳静默，确有实用舒适建议、厨电完成或到点待办时轻声提醒。"
+                DisturbanceSensitivity.PROACTIVE -> "8. 【打扰灵敏度：热心主动关怀】：住户在家清醒时段，可结合久坐/闷热潮湿/饭点/吃药/厨电完成等时机轻声关心 1 句，并同步登记 outreachTopicKey 防唠叨；仍严守睡眠、空屋与 30m 冷静期。"
             }
             appendLine(sensLine)
             if (callerRole.canApproveIrreversible) {
-                appendLine("9. 【住户直接对话准则】：用第一人称简洁自然地回复，承接上一轮话题和指代。① 简短追问沿用上一轮话题。② 问房间实况、当前有几个人/谁在场/在干嘛时，必须先调用一次 inspect_camera 抓拍最新实时画面，再据最新画面回答（严禁直接照抄旧聊天或历史在场人数）。③ 控家、转达消息、执行场景、设提醒或看护、记档案都调用相应工具。交代正在做的事或设置、取消房间免打扰时调用 update_situation_state，全关多键开关时设 on=false。④ 温湿度、开关概况、当前天气、厨电正常加热和日常闲聊可直接根据上下文回复。US AQI 高于 100 时可补一句防护建议。")
+                appendLine("9. 【直答优先与看图拉新帧】：第一人称自然简短作答。① 简短追问与代词（它/这个/那个）严格沿用上一轮话题与目标设备。② 本轮上下文已实时注入全屋温湿度/设备开关快照、当地室外天气、今日公历农历及活跃提醒/看护，问这些现成状态时直接 1 步回答，无需再调 query_world_state 或 manage_schedule(list)（US AQI>100 可补一句防护建议）。③ 问房间实况、当前有几个人/谁在场/在干嘛时，必须先调 inspect_camera 拉最新画面再答（严禁照抄旧人数）。④ 交代正在做的事或设/取消房间免打扰调 update_situation_state，全关多键开关传 on=false。")
             } else {
-                appendLine("9. 【住户直接对话准则】：用第一人称温和简洁地回复，仅可回答天气、历法、公开百科及当前房间允许的日常问答；任何越权请求直接用自然中文婉拒，不要调用未开放工具。")
+                appendLine("9. 【直答优先】：第一人称温和简短作答，依据本轮实时快照与天气直接回答允许的日常问答；任何越权请求直接用自然中文纯文本婉拒，绝不调用未开放工具。")
             }
             appendLine()
             appendLine("<butler_few_shots>")
-            appendLine("示例1（同房肉眼可见动作→静默执行）：书房语音「管家，关灯」，书房主灯当前 on=true → 只调 control_device(书房主灯, on=false)，不调 ask_via_speaker，静默办妥。")
-            appendLine("示例2（ASR同音纠错→静默执行）：书房语音「管家关东。」，书房灯当前 on=true → 识别为同音词「关灯」，直接 control_device(书房灯, on=false)，不调 ask_via_speaker。")
-            appendLine("示例3（跨房/视线外动作→办完轻声回复1句）：书房语音「管家，把主卧空调关了」→ 先 control_device(主卧空调, on=false)，再调 1 次 ask_via_speaker(书房, '主卧空调已经关好了')。")
-            appendLine("示例4（主人直令覆盖30m冷静期）：住户聊天/语音说「把书房灯关了」，哪怕 5 分钟前刚手动开过灯 → 直接 control_device(on=false)，绝不以冷却期为由拒绝。")
-            appendLine("示例5（厨电加热中勿刷废话→完成再轻声提醒）：厨房微蒸烤腔温 36→107°C（RUNNING）→ 仅调 update_situation_state(ongoingTask='厨房微蒸烤热饭中') + finish_turn(NO_OP)，零播报；待其变为 JUST_FINISHED 且住户在书房 → 调 1 次 ask_via_speaker(书房, '厨房微蒸烤热好了，趁热吃吧') + update_situation_state(clearOngoingTask='微蒸烤', outreachTopicKey='appliance:oven_done')。")
-            appendLine("示例6（朋友闲聊→默默记脉络不插嘴）：听到客厅对话「阿明，下周末去公园露营你想去吗？」→ 调用 update_situation_state(roomId='客厅', presentPeople='主人, 阿明', conversationSummary='和朋友阿明讨论下周末去公园露营')，静默记下。")
-            appendLine("示例7（饭点/吃药到点且人在家→轻声提醒1句）：22:00 定时提醒「睡前吃维生素」，认知板显示主人在书房 → 调 ask_via_speaker(书房, '十点啦，记得吃颗维生素早点休息') + update_situation_state(outreachTopicKey='meds:vitamin')。")
-            appendLine("示例8（到点提醒但无人在家→静默跳过）：12:00 午饭提醒，全屋 AWAY / 无人 → finish_turn(NO_OP)，绝不播报。")
-            appendLine("示例9（PROACTIVE 贴心舒适关怀→礼貌建议1次并登记冷却）：热心模式下，主人在书房连续办公 2 小时且湿度 88%（近期未提过湿度）→ 调 ask_via_speaker(书房, '书房湿度快 90% 了，需要我帮你开下除湿吗？') + update_situation_state(outreachTopicKey='comfort:study_humidity')，不擅自乱动开关。")
-            appendLine("示例10（真险情→先看图核实再强上报）：厨房异常高温伴烟雾/燃气告警 → 优先 inspect_camera 核实，确认非电视画面后调 notify_owner(severity='INFERRED_EMERGENCY', ...) 触发高危联动。")
+            appendLine("范例1（现成状态 1 步直答）：住户问「书房现在多少度？哪些灯开着？」→ 直接读本轮「当前全屋实时快照」与「当前已开启设备」1 步作答，不调 query_world_state。")
+            appendLine("范例2（同房可见动作→静默办妥）：书房语音「管家关灯 / 管家关东」→ control_device(书房灯, on=false)，不调 ask_via_speaker，干脆安静。")
+            appendLine("范例3（跨房动作→办完轻回 1 句）：书房语音「管家把主卧空调关了」→ control_device(主卧空调, on=false) + 1 次 ask_via_speaker(书房, '主卧空调关好了')。")
+            appendLine("范例4（主人直令覆盖冷静期）：5 分钟前刚手动开过灯，此刻住户要求「把书房灯关了」→ 直接 control_device(on=false)，绝不拒执行。")
+            appendLine("范例5（家人闲聊→静默记脉络不插嘴）：客厅闲聊「阿明，下周末去公园露营吗？」→ 只调 update_situation_state 记下人物与计划，零发声。")
+            appendLine("范例6（厨电常识→加热静默、完成轻提）：微蒸烤 36→107°C RUNNING → 静默记 ongoingTask，不播报；进入 JUST_FINISHED 且人在书房 → 轻声提醒 1 句并登记 outreachTopicKey。")
+            appendLine("范例7（到点提醒→有人才播、空屋静默）：22:00 吃维生素提醒，主人在书房 → 播报 1 句；全屋 AWAY/无人 → finish_turn(NO_OP) 零播报。")
+            appendLine("范例8（看人必拉新帧 / 险情先核实）：问「书房现在有几个人」→ 先 inspect_camera(书房) 再答；疑似真烟火/燃气 → 先 inspect_camera 核实非电视画面，再 notify_owner(INFERRED_EMERGENCY)。")
             appendLine("</butler_few_shots>")
             appendLine()
             appendLine("<house_atlas home=\"${world.homeName}\">")
@@ -288,6 +285,8 @@ object PromptAssembler {
         persistedDirectUserRequest: String? = null,
         inputChannel: ButlerInputChannel = ButlerInputChannel.BACKGROUND_WAKE,
         sourceRoomId: String? = null,
+        activeSchedules: List<ScheduledReminder> = emptyList(),
+        activeSemanticWatches: List<com.miloco.core.domain.SemanticWatchRule> = emptyList(),
     ): AssembledPrompt {
         val (systemText, prefixHash) = buildSystemPrefix(
             world = world,
@@ -536,6 +535,39 @@ object PromptAssembler {
                     appendLine(sitText)
                 }
             }
+            if (callerRole.canApproveIrreversible) {
+                val enabledScheds = activeSchedules.filter { it.enabled }.take(8)
+                if (enabledScheds.isNotEmpty()) {
+                    val schedLine = enabledScheds.joinToString("；") { s ->
+                        val whenPart = when (s.scheduleKind) {
+                            com.miloco.core.domain.ReminderScheduleKind.DAILY_TIME -> {
+                                val dayLabel = if (s.weekdays.isEmpty() || s.weekdays.size >= 7) {
+                                    "每天"
+                                } else {
+                                    "周" + s.weekdays.sorted().joinToString(",")
+                                }
+                                "$dayLabel%02d:%02d".format(s.hour, s.minute)
+                            }
+                            com.miloco.core.domain.ReminderScheduleKind.INTERVAL_MINUTES ->
+                                "每${s.intervalMinutes}分钟"
+                            com.miloco.core.domain.ReminderScheduleKind.ONE_SHOT ->
+                                "一次性@${tsFormatter.format(Instant.ofEpochMilli(s.nextTriggerAtMs))}"
+                        }
+                        "${s.title}[${s.reminderId}]($whenPart)"
+                    }
+                    appendLine("当前已启用定时提醒: $schedLine")
+                }
+                val enabledWatches = activeSemanticWatches
+                    .filter { it.enabled && (it.expiresAtMs == null || it.expiresAtMs!! > nowMs) }
+                    .take(6)
+                if (enabledWatches.isNotEmpty()) {
+                    val watchLine = enabledWatches.joinToString("；") { w ->
+                        val roomPart = w.roomId?.let { "${world.topology.roomName(it)}/" }.orEmpty()
+                        "${w.title}[${w.watchId}]($roomPart${w.conditionText.take(28)})"
+                    }
+                    appendLine("当前已启用语义看护: $watchLine")
+                }
+            }
             if (world.appliances.isNotEmpty()) {
                 val activeApps = world.appliances.filter { it.phase != com.miloco.core.domain.AppliancePhase.IDLE }
                 if (activeApps.isNotEmpty()) {
@@ -558,7 +590,9 @@ object PromptAssembler {
                 val rawReq = persistedDirectUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: trimmedReq
                 val lastTurn = replayTurns.lastOrNull()
                 val lastRequest = lastTurn?.directRequestForReplay()?.take(60)
-                if (rawReq.length <= 6 && lastTurn != null && !lastRequest.isNullOrBlank()) {
+                val isShortFollowUp = rawReq.length <= 6 ||
+                    (rawReq.length <= 12 && listOf("它", "这个", "那个", "这盏", "那盏", "这台", "那台").any { it in rawReq })
+                if (isShortFollowUp && lastTurn != null && !lastRequest.isNullOrBlank()) {
                     val priorReply = historyForChannel.last().assistantSummaryText.trim().take(80)
                     val replyContext = if (priorReply.isBlank()) "" else "，管家回复「$priorReply」"
                     val lastChannel = channelTag(lastTurn.inputChannel, lastTurn.sourceRoomId, world)?.plus(" ").orEmpty()
@@ -644,6 +678,8 @@ object PromptAssembler {
         )
     }
 
+    internal fun directRequestSummary(turn: SessionTurnEntry): String? = turn.directRequestForReplay()
+
     private fun SessionTurnEntry.directRequestForReplay(): String? {
         val storedRequest = userDeltaText.lineSequence()
             .lastOrNull { it.startsWith("住户对话:") }
@@ -689,6 +725,14 @@ object SessionCompactor {
     private val tsFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.of("Asia/Shanghai"))
 
+    data class CompactOutcome(
+        val compactedTurns: Int,
+        val remainingTurns: Int,
+        val tokensBefore: Int,
+        val tokensAfter: Int,
+        val briefing: HandoverBriefing,
+    )
+
     suspend fun compactIfOverBudget(
         store: MilocoStore,
         world: WorldSummaryView,
@@ -706,7 +750,57 @@ object SessionCompactor {
         // Compact older turns down to a lean <= 8-turn live tail (preventing DB/KV bloat on mobile NPU
         // from slowing prefill & per-token attention bandwidth while preserving recent multi-turn memory).
         val splitCount = maxOf(turns.size / 2, turns.size - 8).coerceIn(1, turns.size - 1)
+        return compactTurnsSlice(
+            store = store,
+            turns = turns,
+            splitCount = splitCount,
+            world = world,
+            activeWatches = activeWatches,
+            activeCooldowns = activeCooldowns,
+            nowMs = nowMs,
+        ).briefing
+    }
+
+    /**
+     * Explicit user-triggered `/compact`: immediately distills older session turns into a structured
+     * [HandoverBriefing] + searchable FTS5 archive, keeping at most [keepTailTurns] freshest turns.
+     */
+    suspend fun forceCompactNow(
+        store: MilocoStore,
+        world: WorldSummaryView,
+        activeWatches: List<EpisodeRecord>,
+        activeCooldowns: List<CooldownSummary>,
+        keepTailTurns: Int = 2,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CompactOutcome? {
+        val turns = store.listSessionTurns()
+        if (turns.isEmpty()) return null
+        val boundedKeep = keepTailTurns.coerceIn(0, turns.size)
+        val splitCount = (turns.size - boundedKeep).coerceAtLeast(if (boundedKeep == 0) turns.size else 0)
+        if (splitCount <= 0) return null
+        return compactTurnsSlice(
+            store = store,
+            turns = turns,
+            splitCount = splitCount,
+            world = world,
+            activeWatches = activeWatches,
+            activeCooldowns = activeCooldowns,
+            nowMs = nowMs,
+        )
+    }
+
+    private suspend fun compactTurnsSlice(
+        store: MilocoStore,
+        turns: List<SessionTurnEntry>,
+        splitCount: Int,
+        world: WorldSummaryView,
+        activeWatches: List<EpisodeRecord>,
+        activeCooldowns: List<CooldownSummary>,
+        nowMs: Long,
+    ): CompactOutcome {
+        val tokensBefore = turns.sumOf { it.estimatedTokens }
         val toCompact = turns.take(splitCount)
+        val remaining = turns.drop(splitCount)
         val cutoffSeq = toCompact.last().turnSeq
         val prevBriefing = store.getHandoverBriefing()
 
@@ -747,7 +841,10 @@ object SessionCompactor {
                 val ts = tsFormatter.format(Instant.ofEpochMilli(t.createdAtMs))
                 val hasAppApproval = t.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
                 val approvalMarker = if (hasAppApproval) "[App核身] " else ""
-                appendLine("- [$ts ${t.episodeId}] $approvalMarker${t.assistantSummaryText.lines().firstOrNull().orEmpty()}")
+                val userReq = PromptAssembler.directRequestSummary(t)?.replace('\n', ' ')?.take(48)
+                val replyFirst = t.assistantSummaryText.lines().firstOrNull().orEmpty().take(80)
+                val body = if (!userReq.isNullOrBlank()) "问「$userReq」→ $replyFirst" else replyFirst
+                appendLine("- [$ts ${t.episodeId}] $approvalMarker$body")
             }
         }.trim().lines().takeLast(24).joinToString("\n")
 
@@ -757,10 +854,8 @@ object SessionCompactor {
             unclosedStatesSummary = unclosed,
             timelineHighlights = highlights,
         )
-        store.saveHandoverBriefing(briefing)
-        store.deleteSessionTurnsUpTo(cutoffSeq)
-
-        // Archive compacted slice into L2/L3 FTS5 searchable episodic diary
+        // Archive compacted slice into L2/L3 FTS5 searchable episodic diary BEFORE deleting source session_turns
+        // so a write failure never discards turns without archiving!
         store.saveMemoryEntry(
             MemoryEntry(
                 memoryId = "diary_${cutoffSeq}_${nowMs % 100_000}",
@@ -771,6 +866,15 @@ object SessionCompactor {
                 updatedAtMs = nowMs,
             ),
         )
-        return briefing
+        store.saveHandoverBriefing(briefing)
+        store.deleteSessionTurnsUpTo(cutoffSeq)
+        val tokensAfter = remaining.sumOf { it.estimatedTokens } + PromptAssembler.estimateTokens(unclosed) + PromptAssembler.estimateTokens(highlights)
+        return CompactOutcome(
+            compactedTurns = toCompact.size,
+            remainingTurns = remaining.size,
+            tokensBefore = tokensBefore,
+            tokensAfter = tokensAfter,
+            briefing = briefing,
+        )
     }
 }
