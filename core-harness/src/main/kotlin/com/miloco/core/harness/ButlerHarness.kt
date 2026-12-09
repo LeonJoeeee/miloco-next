@@ -40,6 +40,9 @@ import com.miloco.core.domain.InferenceCallProfile
 import com.miloco.core.domain.LiveButlerProgress
 import com.miloco.core.domain.LivingSituationState
 import com.miloco.core.domain.MediaRef
+import com.miloco.core.domain.MemoryCategory
+import com.miloco.core.domain.MemoryEntry
+import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.MilocoException
 import com.miloco.core.domain.Modality
@@ -67,6 +70,7 @@ import com.miloco.core.domain.VisionDescriber
 import com.miloco.core.domain.WakeReason
 import com.miloco.core.domain.WatchTriggerFilter
 import com.miloco.core.domain.WorldSummaryView
+import com.miloco.core.domain.containsExplicitPrivateInstruction
 import com.miloco.core.domain.booleanOrNullCompat
 import com.miloco.core.fusion.HostSpeakerEchoGuard
 import com.miloco.core.fusion.KernelSafetyGrant
@@ -285,7 +289,7 @@ class ButlerHarness(
     val riskRouter: RiskRouter = RiskRouter(engine.store, llmBackend),
     val watchRegistry: WatchRegistry = WatchRegistry(engine.store),
     val semanticWatchEvaluator: SemanticWatchEvaluator = SemanticWatchEvaluator(engine.store),
-    val dreamingJob: DreamingJob = DreamingJob(engine.store, memoryManager),
+    dreamingJob: DreamingJob? = null,
     val weatherService: WeatherService = WeatherService(),
     val publicInfoService: PublicInfoService = PublicInfoService(),
     private val visionDescriber: VisionDescriber? = null,
@@ -310,6 +314,7 @@ class ButlerHarness(
     private val slowLaneMutex = Mutex()
     private val situationMutex = Mutex()
     private val fastQaMutex = Mutex()
+    val dreamingJob = dreamingJob ?: DreamingJob(engine.store, memoryManager, llmBackend, fastQaMutex)
     private val submittedVisionFrameIds = LinkedHashMap<String, Long>(256, 0.75f, true)
     private var visionOutDayKey: String = ""
     private var visionOutCountToday: Int = 0
@@ -431,7 +436,8 @@ class ButlerHarness(
 
         // 2. Timed watches + scheduled reminders + nightly Dreaming poller
         launch {
-            var lastDreamDayKey = ""
+            val lastDreamDayKey = AtomicReference("")
+            var nightlyDream: Job? = null
             while (isActive) {
                 delay(15_000L)
                 val now = System.currentTimeMillis()
@@ -449,20 +455,18 @@ class ButlerHarness(
                 flushDeferredRemindersIfOccupied(now)
                 val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(now), householdZoneId())
                 val dayKey = "${zdt.year}-${zdt.dayOfYear}"
-                if (zdt.hour in 3..4 && dayKey != lastDreamDayKey) {
-                    val ov = engine.overview(now)
-                    val rep = runCatching {
-                        dreamingJob.runIfEligible(
-                            localHour = zdt.hour,
-                            houseMode = ov.houseMode,
-                            isCharging = ov.isCharging,
-                            batteryPercent = 85,
-                            tempCelsius = ov.batteryTempCelsius,
-                            nowMs = now,
-                        )
-                    }.getOrNull()
-                    if (rep?.ran == true) {
-                        lastDreamDayKey = dayKey
+                if (zdt.hour in 3..4 && dayKey != lastDreamDayKey.get() && nightlyDream?.isActive != true) {
+                    nightlyDream = launch(Dispatchers.IO) {
+                        try {
+                            val ov = engine.overview(now)
+                            val report = dreamingJob.runIfEligible(zdt.hour, ov.houseMode, ov.isCharging,
+                                batteryPercent = 85, tempCelsius = ov.batteryTempCelsius, nowMs = now)
+                            if (report.ran) lastDreamDayKey.set(dayKey)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // The next eligible poll retries. Reminders on the parent coroutine keep running.
+                        }
                     }
                 }
                 // Opportunistic 30-min home weather cache refresh (internally short-circuits in <1ms while fresh!)
@@ -1643,19 +1647,18 @@ class ButlerHarness(
                 // Read-only PASSIVE_OBSERVER memory precipitation (ZERO device actuation!)
                 val eval = outcome.evaluation
                 val obs = if (eval != null && eval.kvRollbackOk) {
-                    router.generateCachedSilentObservation(eval.cacheEpochId, maxTokens = 64)
+                    router.generateCachedSilentObservation(eval.cacheEpochId)
                 } else {
                     null
                 }
-                val noteText = obs?.text?.trim()?.takeIf { it.isNotEmpty() }
+                val observation = obs?.takeIf { it.ok }?.text?.let(SilentObservation::parse)
                 if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGenBefore) {
                     engine.commitGateOnlyCursor(bundle.toSeq)
                     return FastQaDispatchPlan.Done(trace.copy(note = "${trace.note} (感知在生成摘要期间暂停，已丢弃记忆写入)"))
                 }
-                if (noteText != null) {
-                    appendSilentConversationNote(roomId = roomId, summary = noteText, nowMs = nowMs)
-                    persistSilentObservationToFtsMemory(roomId = roomId, summary = noteText, nowMs = nowMs)
-                }
+                val noteText = observation?.takeIf {
+                    saveSilentObservation(roomId, it, nowMs, world.homeEpoch, perceptionGenBefore)
+                }?.summary
                 val updatedNote = if (noteText != null) {
                     "${trace.note} · 已静默记录：「${noteText.take(64)}」"
                 } else {
@@ -2114,58 +2117,29 @@ class ButlerHarness(
         }
     }
 
-    private suspend fun appendSilentConversationNote(roomId: String, summary: String, nowMs: Long) {
-        val clean = summary.trim().take(120)
-        if (clean.isEmpty()) return
-        val normalizedClean = clean.replace(Regex("[\\s，。！？,.!?;；、:：]"), "")
+    private suspend fun saveSilentObservation(
+        roomId: String, note: SilentObservation, nowMs: Long, homeEpoch: Long, perceptionGeneration: Long,
+    ): Boolean = situationMutex.withLock {
         val scopeId = activeHomeScopeId()
-        updateLivingSituation(scopeId, nowMs) { cur ->
-            val newNote = ConversationNote(
-                timestampMs = nowMs,
-                roomId = roomId,
-                speakersHint = "环境静默记忆",
-                summary = clean,
-            )
-            val dupIdx = cur.conversationNotes.indexOfLast { existing ->
-                existing.roomId == roomId &&
-                    existing.speakersHint == "环境静默记忆" &&
-                    (nowMs - existing.timestampMs) in 0L..(15 * 60_000L) &&
-                    existing.summary.replace(Regex("[\\s，。！？,.!?;；、:：]"), "") == normalizedClean
-            }
-            val nextNotes = if (dupIdx >= 0) {
-                cur.conversationNotes.filterIndexed { i, _ -> i != dupIdx } + newNote
-            } else {
-                (cur.conversationNotes + newNote).takeLast(8)
-            }
-            cur.copy(conversationNotes = nextNotes)
+        val key = situationKvKey(scopeId)
+        val cur = (engine.store.getKv<LivingSituationState>(key) ?: LivingSituationState(homeScopeId = scopeId)).pruneExpired(nowMs)
+        if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGeneration) return@withLock false
+        val day = dreamingDate(nowMs).toString()
+        val normalized = note.summary.filter(Char::isLetterOrDigit)
+        val id = MilocoStore.sha256Hex("$day|$roomId|${note.subjectName.orEmpty()}|${note.category}|$normalized")
+        val entry = MemoryEntry(
+            memoryId = "mem_silent_${id.take(20)}", tier = MemoryTier.WORKING, roomId = roomId,
+            content = note.summary, category = MemoryCategory.valueOf(note.category), subjectName = note.subjectName,
+            adultOnly = true, distinctDays = listOf(day), updatedAtMs = nowMs,
+            expiresAtMs = nowMs + note.ttlDays * 86_400_000L,
+        )
+        val latest = ConversationNote(nowMs, roomId = roomId, speakersHint = "环境静默记忆", summary = note.summary)
+        val notes = cur.conversationNotes.filterNot {
+            it.roomId == roomId && it.speakersHint == latest.speakersHint &&
+                (nowMs - it.timestampMs) in 0L..900_000L && it.summary.filter(Char::isLetterOrDigit) == normalized
         }
-    }
-
-    private suspend fun persistSilentObservationToFtsMemory(roomId: String, summary: String, nowMs: Long) {
-        val clean = summary.trim().take(160)
-        if (clean.length < 4) return
-        val normalized = clean.replace(Regex("[\\s，。！？,.!?;；、:：]"), "")
-        val existing = runCatching { engine.store.listMemories(nowMs = nowMs) }.getOrDefault(emptyList())
-        val duplicate = existing.firstOrNull { mem ->
-            mem.sourceKind == com.miloco.core.domain.MemorySourceKind.OBSERVED &&
-                (nowMs - mem.updatedAtMs) in 0L..(24 * 3_600_000L) &&
-                mem.content.replace(Regex("[\\s，。！？,.!?;；、:：]"), "") == normalized
-        }
-        if (duplicate != null) return
-        runCatching {
-            engine.store.saveMemoryEntry(
-                com.miloco.core.domain.MemoryEntry(
-                    memoryId = "mem_silent_${UUID.randomUUID().toString().take(8)}",
-                    tier = com.miloco.core.domain.MemoryTier.WORKING,
-                    sourceKind = com.miloco.core.domain.MemorySourceKind.OBSERVED,
-                    roomId = roomId,
-                    content = "[环境静默感知] $clean",
-                    supportCount = 1,
-                    expiresAtMs = nowMs + 30L * 86_400_000L,
-                    updatedAtMs = nowMs,
-                ),
-            )
-        }
+        engine.saveSilentObservationIfCurrent(entry, key,
+            cur.copy(conversationNotes = (notes + latest).takeLast(8), updatedAtMs = nowMs), homeEpoch, perceptionGeneration)
     }
 
     private fun resolveCanonicalRoomId(rawRoom: String?, world: com.miloco.core.domain.WorldSummaryView): String? {
@@ -2276,6 +2250,11 @@ class ButlerHarness(
         audioRefId: String? = null,
         audioTranscriptHint: String? = null,
     ): EpisodeRecord {
+        // Manual maintenance shares the job mutex with the nightly/API triggers. It must not queue
+        // behind another slash command on the foreground inference lane.
+        if (userRequest.trimStart().takeWhile { !it.isWhitespace() }.lowercase() in DREAMING_SLASH_COMMANDS) {
+            return requireNotNull(tryHandleSessionSlashCommand(userRequest, callerRole, inputChannel, sourceRoomId, nowMs))
+        }
         val generation = volatileAudioCache.currentGeneration()
         val perceptionGen = expectedPerceptionGen ?: engine.currentPerceptionGeneration()
         val turnAudio = when {
@@ -2587,6 +2566,7 @@ class ButlerHarness(
         var lastModelUsed = llmBackend.backendName
         val turnLoopState = TurnLoopState(
             actionsTaken = ArrayList<String>(resumedWatch?.actionsTaken.orEmpty()),
+            privateMemoryContext = assembled.usedPrivateContext || containsExplicitPrivateInstruction(directUserRequest.orEmpty()),
         )
         val actionsTaken = turnLoopState.actionsTaken
         val inspectedEvidenceRefs = ArrayList<MediaRef>()
@@ -3170,6 +3150,9 @@ class ButlerHarness(
                 }
                 for ((id, pair, elapsed) in parallelResults) {
                     val (toolName, toolOut) = pair
+                    if (toolName == "recall_memory" && toolOut.text.startsWith(APP_PRIVATE_MEMORY_RECEIPT)) {
+                        turnLoopState.privateMemoryContext = true
+                    }
                     resultsByCallId[id] = toolName to toolOut.text
                     durationByCallId[id] = elapsed
                     stepFollowUpImages.addAll(toolOut.followUpImages)
@@ -3568,6 +3551,7 @@ class ButlerHarness(
             createdAtMs = nowMs,
             estimatedTokens = estTurnTokens,
             userDeltaText = assembled.persistedTurnUserDelta,
+            usedPrivateContext = turnLoopState.privateMemoryContext,
             assistantSummaryText = assistantSlimText,
             toolExchanges = turnToolExchanges,
             audioRefId = turnAudio?.refId,
@@ -3810,15 +3794,11 @@ class ButlerHarness(
                     // Unconsolidated session archives feed Dreaming. Replaying one through this tool would
                     // let a new chat recover details from before its /clear boundary.
                     val hits = runCatching {
-                        engine.store.searchMemoriesFts(q, limit = 8, nowMs = nowMs,
-                            includeAdultOnly = allowAdultPrivate, includeEpisodeArchives = false)
+                        engine.store.searchMemoriesFts(
+                            q, limit = 8, nowMs = nowMs, roomId = room, includeAdultOnly = allowAdultPrivate,
+                            includeWorking = allowAdultPrivate, includeEpisodeArchives = false, includeConsumedWorking = false,
+                        )
                     }.getOrDefault(emptyList())
-                        .filter { room.isNullOrBlank() || it.roomId == null || it.roomId == room }
-                        .filter { entry ->
-                            // Child / Guest / unauthenticated ambient audio callers cannot retrieve adult
-                            // handover diaries or working conversation archives through FTS recall!
-                            allowAdultPrivate || !entry.tier.equals(com.miloco.core.domain.MemoryTier.WORKING.name, ignoreCase = true)
-                        }
                     if (hits.isEmpty()) {
                         "NO_MEMORY_MATCH"
                     } else {
@@ -3970,6 +3950,7 @@ class ButlerHarness(
 
     private class TurnLoopState(
         val actionsTaken: ArrayList<String>,
+        var privateMemoryContext: Boolean = false,
         var pendingWatch: PendingWatchSpec? = null,
         var awaitingApprovalQueued: Boolean = false,
         var escalatedEmergency: Boolean = false,
@@ -4436,9 +4417,13 @@ class ButlerHarness(
                         "ERROR: note 不能为空"
                     } else {
                         val expMs = parseOptionalExpiryIsoOrEpoch(expiresRaw, nowMs)
-                        val saved = memoryManager.recordUserToldNote(note = note, roomId = room, expiresAtMs = expMs, nowMs = nowMs)
+                        val isPrivateDirective = com.miloco.core.domain.containsExplicitPrivateInstruction(note) ||
+                            com.miloco.core.domain.containsExplicitPrivateInstruction(directUserRequest.orEmpty()) ||
+                            com.miloco.core.domain.containsAppApprovalGuidance(note)
+                        val saved = memoryManager.recordUserToldNote(note, room, expMs, nowMs, adultOnly = isPrivateDirective)
                         actionsTaken.add("pin_directive(${saved.memoryId})")
-                        "DIRECTIVE_PINNED_TO_L1: id=${saved.memoryId}, content=${saved.content}"
+                        val receipt = if (saved.adultOnly) "APP_PRIVATE_DIRECTIVE" else "DIRECTIVE_PINNED_TO_L1"
+                        "$receipt: id=${saved.memoryId}, content=${saved.content}"
                     }
                 }
             }
@@ -4502,6 +4487,7 @@ class ButlerHarness(
                         deviceId = dev,
                         episodeId = episodeId,
                         nowMs = nowMs,
+                        adultOnly = state.privateMemoryContext,
                     )
                     "CANDIDATE_RECORDED: id=${cand.memoryId}, distinctDays=${cand.distinctDays.size} (需跨 3 天印证后由夜间 Dreaming 晋升)"
                 }
@@ -4838,6 +4824,12 @@ class ButlerHarness(
         return "SITUATION_UPDATED(home=${saved.homeScopeId}, room=${resolvedRoomId ?: "home"}, rooms=${saved.roomSituations.size}, notes=${saved.conversationNotes.size})$dndReceipt"
     }
 
+    suspend fun runManualDreaming(triggerSource: String = "MANUAL_API"): DreamingReport =
+        dreamingJob.runConsolidationNow(triggerSource = triggerSource)
+
+    suspend fun resolveDreamingSuggestion(suggestionId: String, action: String): DreamingReport? =
+        dreamingJob.resolveSuggestion(suggestionId, action)
+
     private suspend fun tryHandleSessionSlashCommand(
         rawRequest: String,
         callerRole: MemberRole,
@@ -4851,11 +4843,29 @@ class ButlerHarness(
         val head = parts.first().lowercase()
         val isClear = head in CLEAR_SLASH_COMMANDS
         val isCompact = head in COMPACT_SLASH_COMMANDS
-        if (!isClear && !isCompact) return null
+        val isDreaming = head in DREAMING_SLASH_COMMANDS
+        if (!isClear && !isCompact && !isDreaming) return null
 
+        val epoch = if (isDreaming) engine.store.getKvRaw("home_epoch") else null
         val epId = "ep_cmd_${UUID.randomUUID().toString().take(8)}"
         val tStart = System.currentTimeMillis()
-        val (decision, reply, actionTag) = if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
+        val (decision, reply, actionTag) = if (isDreaming && (callerRole != MemberRole.ADMIN || !inputChannel.isAppChat)) {
+            Triple(TurnDecision.NO_OP, "仅管理员可在交互对话中整理记忆。", "RBAC_DENIED:slash:/dreaming")
+        } else if (isDreaming) {
+            val report = dreamingJob.runConsolidationNow(nowMs, "MANUAL_SLASH")
+            if (!report.ran) {
+                Triple(TurnDecision.NO_OP, report.skipReason.orEmpty(), "session:dreaming(skipped)")
+            } else {
+                val summary = buildString {
+                    append(if (report.usedLlm) "LLM 记忆整理完成。" else "确定性记忆整理完成。")
+                    append("已处理 ${report.consumedWorkingCount} 条短期记忆，整合 ${report.mergedCount} 条，")
+                    append("晋升 ${report.promotedConfirmedIds.size} 条，淘汰 ${report.demotedOrSupersededIds.size} 条，")
+                    appendLine("待审画像建议 ${report.profileSuggestions.count { it.status == "PENDING" }} 条。")
+                    append(report.summaryNarrative)
+                }
+                Triple(TurnDecision.ACTED, summary, "session:dreaming")
+            }
+        } else if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
             Triple(
                 TurnDecision.NO_OP,
                 "出于安全与权限考虑，仅授权成年住户可在交互对话中执行 $head 会话管理指令。",
@@ -4935,6 +4945,12 @@ class ButlerHarness(
             userPrompt = trimmed,
             latencyMs = (System.currentTimeMillis() - tStart).coerceAtLeast(1L),
         )
+        if (isDreaming) return engine.store.withStableHousehold {
+            if (epoch != engine.store.getKvRaw("home_epoch")) {
+                record.copy(decision = TurnDecision.NO_OP, auditSummary = "家庭快照已切换，本次整理已取消。",
+                    actionsTaken = listOf("session:dreaming(skipped)"))
+            } else record.also { engine.store.saveEpisode(it) }
+        }
         engine.store.saveEpisode(record)
         return record
     }
@@ -5004,128 +5020,129 @@ class ButlerHarness(
         args: JsonObject,
         actionsTaken: MutableList<String>,
     ): String {
-        val current = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
-        val changes = ArrayList<String>()
-
-        var members = current.members
-        val memberName = args["addMemberName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        if (memberName.isNotEmpty()) {
-            val nickname = args["addMemberNickname"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val relationTag = args["addMemberRelationTag"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val appearanceNotes = args["addMemberAppearanceNotes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val bio = args["addMemberBio"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val rawRole = args["addMemberRole"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
-            val role = runCatching { MemberRole.valueOf(rawRole) }.getOrDefault(MemberRole.MEMBER)
-            val existingIdx = members.indexOfFirst { it.name.equals(memberName, ignoreCase = true) }
-            members = if (existingIdx >= 0) {
-                members.mapIndexed { idx, old ->
-                    if (idx == existingIdx) {
-                        old.copy(
-                            nickname = nickname.ifBlank { old.nickname },
-                            relationTag = relationTag.ifBlank { old.relationTag },
-                            appearanceNotes = appearanceNotes.ifBlank { old.appearanceNotes },
-                            role = if (rawRole.isNotBlank()) role else old.role,
-                            bio = when {
-                                bio.isBlank() -> old.bio
-                                old.bio.isBlank() -> bio
-                                bio in old.bio -> old.bio
-                                else -> "${old.bio}；$bio"
-                            },
-                        )
-                    } else {
-                        old
-                    }
-                }
-            } else {
-                members + HouseholdMemberProfile(
-                    id = "m_${UUID.randomUUID().toString().take(6)}",
-                    name = memberName,
-                    nickname = nickname,
-                    role = role,
-                    relationTag = relationTag,
-                    appearanceNotes = appearanceNotes,
-                    bio = bio,
-                )
-            }
-            changes.add("成员:$memberName")
-        }
-
-        var connections = current.roomConnections
-        val fromRoom = args["addRoomFrom"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val toRoom = args["addRoomTo"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        if (fromRoom.isNotEmpty() && toRoom.isNotEmpty()) {
-            val note = args["addRoomConnectionNote"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val exists = connections.any {
-                (it.fromRoom == fromRoom && it.toRoom == toRoom) || (it.fromRoom == toRoom && it.toRoom == fromRoom)
-            }
-            if (!exists) {
-                connections = connections + RoomConnection(fromRoom, toRoom, note)
-                changes.add("连通:$fromRoom↔$toRoom")
-            }
-        }
-
-        val roomNotes = LinkedHashMap(current.roomNotes)
-        val roomNoteName = args["roomNoteName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val roomNoteText = args["roomNoteText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        if (roomNoteName.isNotEmpty() && roomNoteText.isNotEmpty()) {
-            roomNotes[roomNoteName] = roomNoteText
-            changes.add("房间备注:$roomNoteName")
-        }
-
-        fun mergeNote(oldVal: String, key: String, label: String): String {
-            val v = args[key]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (v.isEmpty()) return oldVal
-            changes.add(label)
-            return when {
-                oldVal.isBlank() -> v
-                v in oldVal -> oldVal
-                else -> "$oldVal\n$v"
-            }
-        }
-
         val rawLocCity = args["locationCity"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val rawLocDistrict = args["locationDistrict"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        var nextLocCity = current.locationCity
-        var nextLocDistrict = current.locationDistrict
-        var nextLocLat = current.locationLatitude
-        var nextLocLon = current.locationLongitude
-        var nextLocTz = current.locationTimezone
-        if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) {
-            val query = listOf(rawLocCity.ifEmpty { current.locationCity }, rawLocDistrict)
-                .filter { it.isNotBlank() }
-                .joinToString(" ")
-            val allowRemoteGeo = !engine.worldSummary().egressPolicy.zeroEgress
-            val resolved = runCatching { weatherService.resolveLocation(query, allowRemoteLookup = allowRemoteGeo) }.getOrNull()
-            nextLocCity = rawLocCity.ifEmpty { resolved?.city ?: current.locationCity }
-            nextLocDistrict = rawLocDistrict.ifEmpty { resolved?.district ?: "" }
-            nextLocLat = resolved?.latitude
-            nextLocLon = resolved?.longitude
-            nextLocTz = resolved?.timezone ?: current.locationTimezone
-            changes.add("家庭位置:${listOf(nextLocCity, nextLocDistrict).filter { it.isNotBlank() }.joinToString("·")}")
-        }
+        val hasLocationEdit = rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()
+        val resolved = if (hasLocationEdit) {
+            val city = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE)?.locationCity.orEmpty()
+            val query = listOf(rawLocCity.ifEmpty { city }, rawLocDistrict).filter { it.isNotBlank() }.joinToString(" ")
+            val allowRemote = !engine.worldSummary().egressPolicy.zeroEgress
+            runCatching { weatherService.resolveLocation(query, allowRemoteLookup = allowRemote) }.getOrNull()
+        } else null
+        val changes = ArrayList<String>()
+        val nextProfile = engine.store.updateHouseholdProfile { current ->
+            var members = current.members
+            val memberName = args["addMemberName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (memberName.isNotEmpty()) {
+                val nickname = args["addMemberNickname"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val relationTag = args["addMemberRelationTag"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val appearanceNotes = args["addMemberAppearanceNotes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val bio = args["addMemberBio"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val rawRole = args["addMemberRole"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+                val role = runCatching { MemberRole.valueOf(rawRole) }.getOrDefault(MemberRole.MEMBER)
+                val existingIdx = members.indexOfFirst { it.name.equals(memberName, ignoreCase = true) }
+                members = if (existingIdx >= 0) {
+                    members.mapIndexed { idx, old ->
+                        if (idx == existingIdx) {
+                            old.copy(
+                                nickname = nickname.ifBlank { old.nickname },
+                                relationTag = relationTag.ifBlank { old.relationTag },
+                                appearanceNotes = appearanceNotes.ifBlank { old.appearanceNotes },
+                                role = if (rawRole.isNotBlank()) role else old.role,
+                                bio = when {
+                                    bio.isBlank() -> old.bio
+                                    old.bio.isBlank() -> bio
+                                    bio in old.bio -> old.bio
+                                    else -> "${old.bio}；$bio"
+                                },
+                            )
+                        } else {
+                            old
+                        }
+                    }
+                } else {
+                    members + HouseholdMemberProfile(
+                        id = "m_${UUID.randomUUID().toString().take(6)}",
+                        name = memberName,
+                        nickname = nickname,
+                        role = role,
+                        relationTag = relationTag,
+                        appearanceNotes = appearanceNotes,
+                        bio = bio,
+                    )
+                }
+                changes.add("成员:$memberName")
+            }
 
-        val nextProfile = current.copy(
-            members = members,
-            homeLayoutSummary = mergeNote(current.homeLayoutSummary, "homeLayoutSummary", "户型概况"),
-            roomConnections = connections,
-            roomNotes = roomNotes,
-            dailyRoutines = mergeNote(current.dailyRoutines, "dailyRoutines", "作息习惯"),
-            deviceProtectionRules = mergeNote(current.deviceProtectionRules, "deviceProtectionRules", "禁断电清单"),
-            petsAndCareNotes = mergeNote(current.petsAndCareNotes, "petsAndCareNotes", "特殊看护"),
-            emergencyContacts = mergeNote(current.emergencyContacts, "emergencyContacts", "紧急联系人"),
-            customNotes = mergeNote(current.customNotes, "customNotes", "其他补充"),
-            locationCity = nextLocCity,
-            locationDistrict = nextLocDistrict,
-            locationLatitude = nextLocLat,
-            locationLongitude = nextLocLon,
-            locationTimezone = nextLocTz,
-            locationSource = if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) "manual" else current.locationSource,
-        )
+            var connections = current.roomConnections
+            val fromRoom = args["addRoomFrom"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val toRoom = args["addRoomTo"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (fromRoom.isNotEmpty() && toRoom.isNotEmpty()) {
+                val note = args["addRoomConnectionNote"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val exists = connections.any {
+                    (it.fromRoom == fromRoom && it.toRoom == toRoom) || (it.fromRoom == toRoom && it.toRoom == fromRoom)
+                }
+                if (!exists) {
+                    connections = connections + RoomConnection(fromRoom, toRoom, note)
+                    changes.add("连通:$fromRoom↔$toRoom")
+                }
+            }
+
+            val roomNotes = LinkedHashMap(current.roomNotes)
+            val roomNoteName = args["roomNoteName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val roomNoteText = args["roomNoteText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (roomNoteName.isNotEmpty() && roomNoteText.isNotEmpty()) {
+                roomNotes[roomNoteName] = roomNoteText
+                changes.add("房间备注:$roomNoteName")
+            }
+
+            fun mergeNote(oldVal: String, key: String, label: String): String {
+                val v = args[key]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (v.isEmpty()) return oldVal
+                changes.add(label)
+                return when {
+                    oldVal.isBlank() -> v
+                    v in oldVal -> oldVal
+                    else -> "$oldVal\n$v"
+                }
+            }
+
+            var nextLocCity = current.locationCity
+            var nextLocDistrict = current.locationDistrict
+            var nextLocLat = current.locationLatitude
+            var nextLocLon = current.locationLongitude
+            var nextLocTz = current.locationTimezone
+            if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) {
+                nextLocCity = rawLocCity.ifEmpty { resolved?.city ?: current.locationCity }
+                nextLocDistrict = rawLocDistrict.ifEmpty { resolved?.district ?: "" }
+                nextLocLat = resolved?.latitude
+                nextLocLon = resolved?.longitude
+                nextLocTz = resolved?.timezone ?: current.locationTimezone
+                changes.add("家庭位置:${listOf(nextLocCity, nextLocDistrict).filter { it.isNotBlank() }.joinToString("·")}")
+            }
+
+            current.copy(
+                members = members,
+                homeLayoutSummary = mergeNote(current.homeLayoutSummary, "homeLayoutSummary", "户型概况"),
+                roomConnections = connections,
+                roomNotes = roomNotes,
+                dailyRoutines = mergeNote(current.dailyRoutines, "dailyRoutines", "作息习惯"),
+                deviceProtectionRules = mergeNote(current.deviceProtectionRules, "deviceProtectionRules", "禁断电清单"),
+                petsAndCareNotes = mergeNote(current.petsAndCareNotes, "petsAndCareNotes", "特殊看护"),
+                emergencyContacts = mergeNote(current.emergencyContacts, "emergencyContacts", "紧急联系人"),
+                customNotes = mergeNote(current.customNotes, "customNotes", "其他补充"),
+                locationCity = nextLocCity,
+                locationDistrict = nextLocDistrict,
+                locationLatitude = nextLocLat,
+                locationLongitude = nextLocLon,
+                locationTimezone = nextLocTz,
+                locationSource = if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) "manual" else current.locationSource,
+            )
+        }
 
         if (changes.isEmpty()) {
             return "NO_CHANGES: 请提供至少一个家庭档案字段（如 addMemberName / locationCity / homeLayoutSummary / addRoomFrom+addRoomTo / dailyRoutines / deviceProtectionRules）"
         }
-        engine.store.setKv(KV_HOUSEHOLD_PROFILE, nextProfile)
         if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) {
             // Invalidate previous city's weather immediately so stale weather from an old location never surfaces!
             runCatching { engine.store.deleteKv(WeatherService.KV_HOUSEHOLD_WEATHER) }
@@ -5899,8 +5916,9 @@ class ButlerHarness(
             }
         }
 
-        const val KV_HOUSEHOLD_PROFILE: String = "household_profile_v1"
+        const val KV_HOUSEHOLD_PROFILE: String = com.miloco.core.domain.KV_HOUSEHOLD_PROFILE
         private val INIT_SLASH_COMMANDS: Set<String> = setOf("/init", "/initialize", "/初始化", "/建档")
+        private val DREAMING_SLASH_COMMANDS = setOf("/dreaming", "/整理记忆", "/做梦")
         private val CLEAR_SLASH_COMMANDS: Set<String> = setOf("/clear", "/reset", "/清空", "/新对话")
         private val COMPACT_SLASH_COMMANDS: Set<String> = setOf("/compact", "/压缩")
         private const val SHORT_DEDUP_WINDOW_MS: Long = 60_000L
@@ -5909,7 +5927,7 @@ class ButlerHarness(
             """(?:call:)?\b(control_device|inspect_camera|manage_schedule|manage_semantic_watch|trigger_scene|pin_directive|update_household_profile)\s*[(\{]""",
         )
         private val UNBACKED_ACTION_PROMISE_PREFIX_REGEX = Regex(
-            """(我这就|这就为您|这就帮您|这就去|马上为您|马上帮您|马上执行|立刻执行|这就执行|正在为您|正在帮您|已为您|已经为您|已帮您|已经帮您|已经把|已把|这就把|马上把|我帮你把|我为你把|我帮您把|我为您把|帮你把|为你把|帮您把|为您把)""",
+            """(我这就|这就为您|这就帮您|这就去|马上为您|马上帮您|马上执行|立刻执行|这就执行|正在为您|正在帮您|现在为您|现在帮您|立刻为您|立刻帮您|我为您|我帮您|我为你|我帮你|已为您|已经为您|已帮您|已经帮您|已经把|已把|这就把|马上把|我帮你把|我为你把|我帮您把|我为您把|帮你把|为你把|帮您把|为您把)""",
         )
         private val UNBACKED_ACTION_VERB_REGEX = Regex(
             """(打开|开启|关闭|关掉|关了|开了|开到|调到|调至|调整|调节|设为|设置|切换|调高|调低|启动|停止|执行操作|操作设备)""",

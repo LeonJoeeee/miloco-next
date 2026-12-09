@@ -205,6 +205,7 @@ fun MiCompanionClientScreen(
     var remoteOverview by remember { mutableStateOf<OverviewStatus?>(null) }
     var remoteWorld by remember { mutableStateOf<WorldSummaryView?>(null) }
     var remoteScenes by remember { mutableStateOf<List<HomeScene>>(emptyList()) }
+    val dreaming = remember(companionClient) { DreamingCardState(scope) }
     var triggeringRemoteSceneId by remember { mutableStateOf<String?>(null) }
     var lastSeenRemoteSeq by remember { mutableStateOf<Long?>(null) }
     var companionAskInput by remember { mutableStateOf("") }
@@ -591,6 +592,20 @@ fun MiCompanionClientScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (companionClient.credentials.role.canApproveIrreversible) {
+                item(key = "dreaming_report") {
+                    MiDreamingReportCard(
+                        state = dreaming,
+                        role = companionClient.credentials.role,
+                        foreground = isActivityInForeground,
+                        loadReport = companionClient::fetchDreamingReport,
+                        runDreaming = companionClient::runDreaming,
+                        resolveSuggestion = companionClient::resolveDreamingSuggestion,
+                        onToast = onToast,
+                    )
                 }
             }
 

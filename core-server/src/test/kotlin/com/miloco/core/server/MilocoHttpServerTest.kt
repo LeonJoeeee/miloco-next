@@ -3,8 +3,16 @@ package com.miloco.core.server
 import com.miloco.core.domain.CommandOutcome
 import com.miloco.core.domain.DeviceCategory
 import com.miloco.core.domain.DeviceInfo
+import com.miloco.core.domain.DreamingProfileSuggestion
+import com.miloco.core.domain.DreamingReport
 import com.miloco.core.domain.HostRunState
+import com.miloco.core.domain.HouseholdMemberProfile
+import com.miloco.core.domain.HouseholdProfile
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
 import com.miloco.core.domain.MemberRole
+import com.miloco.core.domain.MemoryCategory
+import com.miloco.core.domain.MemoryEntry
+import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MilocoException
 import com.miloco.core.domain.MockHomeDriver
 import com.miloco.core.domain.NotificationMode
@@ -39,11 +47,158 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class MilocoHttpServerTest {
+    @Test
+    fun invalidSessionCannotFallBackToCompatibilityAdminForDreaming() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            application { configureMilocoModule(engine = engine) }
+            val auth = client.get("/api/auth/status") { header(HttpHeaders.Cookie, "miloco_sid=invalid") }
+            assertEquals(JsonPrimitive(false), MilocoStore.json.parseToJsonElement(auth.bodyAsText()).jsonObject["authenticated"])
+            val response = client.post("/api/dreaming/run") { header(HttpHeaders.Cookie, "miloco_sid=invalid") }
+            assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(null, store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT))
+        }
+    }
+
+    @Test
+    fun dreamingReportAndMutationsEnforceHouseholdRoles() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val harness = ButlerHarness(engine, ScriptedButlerBackend())
+            val registry = McpTokenRegistry()
+            val security = HostSecurityManager(store, registry)
+            val sessions = MemberRole.entries.associateWith { role ->
+                security.issueWebBrowserSession(memberId = role.name, role = role).second
+            }
+            application {
+                configureMilocoModule(engine, harness, mcpTokenRegistry = registry, securityManager = security, requireApiBearerAuth = true)
+            }
+            suspend fun last(role: MemberRole) = client.get("/api/dreaming/last") {
+                header(HttpHeaders.Cookie, "miloco_sid=${sessions.getValue(role)}")
+            }
+            suspend fun run(role: MemberRole) = client.post("/api/dreaming/run") {
+                header(HttpHeaders.Authorization, "Bearer ${sessions.getValue(role)}")
+            }
+            suspend fun resolve(role: MemberRole, id: String, action: String) = client.post("/api/dreaming/suggestions/$id/resolve") {
+                header(HttpHeaders.Authorization, "Bearer ${sessions.getValue(role)}")
+                contentType(ContentType.Application.Json)
+                setBody("""{"action":"$action"}""")
+            }
+
+            assertEquals(HttpStatusCode.Unauthorized, client.get("/api/dreaming/last").status)
+            assertEquals(HttpStatusCode.Unauthorized, client.post("/api/dreaming/run").status)
+            assertEquals(HttpStatusCode.Unauthorized, client.post("/api/dreaming/suggestions/tea/resolve").status)
+            for (role in listOf(MemberRole.ADMIN, MemberRole.MEMBER)) {
+                val response = last(role)
+                assertEquals(HttpStatusCode.OK, response.status)
+                val empty = MilocoStore.json.decodeFromString<DreamingReport>(response.bodyAsText())
+                assertFalse(empty.ran)
+                assertEquals("尚未运行过记忆整理", empty.skipReason)
+                assertEquals("尚未运行过记忆整理", empty.summaryNarrative)
+            }
+            val member = HouseholdMemberProfile(id = "m_chen", name = "陈晨", bio = "家庭成员")
+            store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, HouseholdProfile(members = listOf(member)))
+            val now = System.currentTimeMillis()
+            val suggestion = DreamingProfileSuggestion(
+                suggestionId = "tea", memberName = member.name, memberId = member.id,
+                suggestedTrait = "偏好无糖红茶", evidenceSummary = "两天都选了无糖红茶",
+                sourceMemoryIds = listOf("tea-evidence"), distinctDays = 2, createdAtMs = now,
+            )
+            val other = suggestion.copy(suggestionId = "lamp", suggestedTrait = "习惯开阅读灯", sourceMemoryIds = listOf("lamp-evidence"))
+            for (item in listOf(suggestion, other)) {
+                store.saveMemoryEntry(
+                    MemoryEntry(
+                        memoryId = item.sourceMemoryIds.single(), tier = MemoryTier.CANDIDATE,
+                        category = MemoryCategory.USER_PREFERENCE, subjectName = member.name, content = item.suggestedTrait,
+                        distinctDays = listOf("2026-01-03", "2026-01-04"), updatedAtMs = now,
+                    ),
+                )
+            }
+            val stored = DreamingReport(
+                ran = true, usedLlm = true, ranAtMs = now, consumedWorkingCount = 7, mergedCount = 2,
+                profileSuggestions = listOf(suggestion, other), summaryNarrative = "本轮整理了家庭饮食偏好。",
+            )
+            store.setKv(KV_LAST_DREAMING_REPORT, stored)
+            for (role in listOf(MemberRole.CHILD, MemberRole.GUEST)) {
+                val response = last(role)
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertFalse(response.bodyAsText().contains(suggestion.suggestedTrait))
+            }
+            for (role in listOf(MemberRole.MEMBER, MemberRole.CHILD, MemberRole.GUEST)) {
+                assertEquals(HttpStatusCode.Forbidden, run(role).status)
+                assertEquals(HttpStatusCode.Forbidden, resolve(role, "tea", "ACCEPT").status)
+            }
+            assertEquals(stored, MilocoStore.json.decodeFromString<DreamingReport>(last(MemberRole.MEMBER).bodyAsText()))
+            assertEquals(HttpStatusCode.BadRequest, resolve(MemberRole.ADMIN, "tea", "OTHER").status)
+            assertEquals(HttpStatusCode.NotFound, resolve(MemberRole.ADMIN, "missing", "ACCEPT").status)
+
+            val accepted = resolve(MemberRole.ADMIN, "tea", "ACCEPT")
+            assertEquals(HttpStatusCode.OK, accepted.status)
+            assertEquals("ACCEPTED", MilocoStore.json.decodeFromString<DreamingReport>(accepted.bodyAsText()).profileSuggestions.first().status)
+            val dismissed = resolve(MemberRole.ADMIN, "lamp", "DISMISS")
+            assertEquals(HttpStatusCode.OK, dismissed.status)
+            val report = MilocoStore.json.decodeFromString<DreamingReport>(dismissed.bodyAsText())
+            assertEquals(listOf("ACCEPTED", "DISMISSED"), report.profileSuggestions.map { it.status })
+            assertEquals(report, MilocoStore.json.decodeFromString<DreamingReport>(last(MemberRole.ADMIN).bodyAsText()))
+            val profile = store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE)!!
+            assertEquals(listOf(suggestion.suggestedTrait), profile.members.single().preferences)
+            assertEquals(member.bio, profile.members.single().bio)
+            for (role in listOf(MemberRole.CHILD, MemberRole.GUEST)) {
+                for (path in listOf("/api/profile", "/api/memories", "/api/episodes?scope=chat", "/api/decisions/recent")) {
+                    val response = client.get(path) { header(HttpHeaders.Cookie, "miloco_sid=${sessions.getValue(role)}") }
+                    assertEquals(HttpStatusCode.Forbidden, response.status, "$role at $path")
+                }
+                val world = client.get("/api/world") { header(HttpHeaders.Cookie, "miloco_sid=${sessions.getValue(role)}") }
+                assertEquals(HttpStatusCode.OK, world.status)
+                assertFalse(world.bodyAsText().contains(suggestion.suggestedTrait))
+            }
+
+            // Older profile editors omit the field that carries reviewed Dreaming suggestions.
+            val profileEdit = client.post("/api/profile") {
+                header(HttpHeaders.Cookie, "miloco_sid=${sessions.getValue(MemberRole.ADMIN)}")
+                contentType(ContentType.Application.Json)
+                setBody("""{"members":[{"id":"m_chen","name":"陈晨","nickname":"晨晨"}]}""")
+            }
+            assertEquals(HttpStatusCode.OK, profileEdit.status)
+            assertEquals(listOf(suggestion.suggestedTrait), MilocoStore.json.decodeFromString<HouseholdProfile>(profileEdit.bodyAsText()).members.single().preferences)
+            store.saveMemoryEntry(
+                MemoryEntry(memoryId = "new-note", tier = MemoryTier.WORKING, content = "今晚去书房阅读", adultOnly = true, updatedAtMs = now),
+            )
+            val manual = run(MemberRole.ADMIN)
+            assertEquals(HttpStatusCode.OK, manual.status)
+            val result = MilocoStore.json.decodeFromString<DreamingReport>(manual.bodyAsText())
+            assertTrue(result.ran)
+            assertEquals("MANUAL_API", result.triggerSource)
+            assertEquals(result, MilocoStore.json.decodeFromString<DreamingReport>(last(MemberRole.MEMBER).bodyAsText()))
+        }
+    }
+
+    @Test
+    fun personalChatCannotPromoteANoninteractiveDreamingRequestToAnAdultAppTurn() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val registry = McpTokenRegistry()
+            val security = HostSecurityManager(store, registry)
+            val admin = security.issueWebBrowserSession(memberId = "admin", role = MemberRole.ADMIN).second
+            application { configureMilocoModule(engine = engine, mcpTokenRegistry = registry, securityManager = security) }
+            for (channel in listOf("AMBIENT_AUDIO", "VOICE_CAMERA", "BACKGROUND_WAKE", "PASSIVE_OBSERVER")) {
+                val response = client.post("/api/butler/ask") {
+                    header(HttpHeaders.Authorization, "Bearer $admin")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"request":"/做梦","inputChannel":"$channel"}""")
+                }
+                assertEquals(HttpStatusCode.BadRequest, response.status, channel)
+            }
+            assertEquals(null, store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT))
+        }
+    }
+
     @Test
     fun chatPageSeparatesClearedAuditHistoryAndEnforcesTheEpisodeRole() = testApplication {
         MilocoStore.openInMemory().use { store ->

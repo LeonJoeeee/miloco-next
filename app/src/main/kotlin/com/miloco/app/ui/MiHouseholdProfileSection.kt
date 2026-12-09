@@ -781,6 +781,12 @@ private fun MemberProfileEditorDialog(
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (initial.preferences.isNotEmpty()) {
+                    Text("已采纳的画像偏好 · 仅成年App", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = MiColors.TextSecondary)
+                    initial.preferences.forEach { preference ->
+                        Text(preference, fontSize = 14.sp, color = MiColors.TextPrimary)
+                    }
+                }
                 OutlinedTextField(
                     value = linkedDevice,
                     onValueChange = { linkedDevice = it },

@@ -1,16 +1,31 @@
 package com.miloco.core.harness
 
+import com.miloco.core.domain.EgressPolicy
 import com.miloco.core.domain.HouseMode
+import com.miloco.core.domain.HouseholdProfile
+import com.miloco.core.domain.InferenceBackend
+import com.miloco.core.domain.KV_HOUSEHOLD_PROFILE
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
 import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.MemorySourceKind
 import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MiHomeRuleProposal
-import com.miloco.core.domain.StorageMaintenanceReport
+import com.miloco.core.domain.containsAppApprovalGuidance
+import com.miloco.core.domain.containsExplicitPrivateInstruction
+import com.miloco.core.storage.DreamingMemoryCommit
 import com.miloco.core.storage.MilocoStore
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 
 class EpistemicMemoryManager(
     private val store: MilocoStore,
@@ -23,24 +38,28 @@ class EpistemicMemoryManager(
         roomId: String? = null,
         expiresAtMs: Long? = null,
         nowMs: Long = System.currentTimeMillis(),
+        adultOnly: Boolean = false,
     ): MemoryEntry {
         val clean = note.trim()
         require(clean.isNotEmpty()) { "家庭交代内容不能为空" }
         val id = "note_${MilocoStore.sha256Hex(clean).take(10)}"
-        val entry = MemoryEntry(
-            memoryId = id,
-            tier = MemoryTier.CONFIRMED,
-            sourceKind = MemorySourceKind.USER_TOLD,
-            roomId = roomId,
-            content = clean,
-            supportCount = 1,
-            distinctDays = listOf(dayFormatter.format(Instant.ofEpochMilli(nowMs))),
-            expiresAtMs = expiresAtMs,
-            updatedAtMs = nowMs,
-        )
-        store.saveMemoryEntry(entry)
-        return entry
+        return requireNotNull(store.updateMemoryEntry(id, nowMs) { previous ->
+            MemoryEntry(
+                memoryId = id,
+                tier = MemoryTier.CONFIRMED,
+                sourceKind = MemorySourceKind.USER_TOLD,
+                roomId = roomId,
+                content = clean,
+                adultOnly = previous?.adultOnly == true || adultOnly || privateContent(clean),
+                supportCount = 1,
+                distinctDays = listOf(dayFormatter.format(Instant.ofEpochMilli(nowMs))),
+                expiresAtMs = expiresAtMs,
+                updatedAtMs = nowMs,
+            )
+        })
     }
+
+    private fun privateContent(content: String) = containsExplicitPrivateInstruction(content) || containsAppApprovalGuidance(content)
 
     /**
      * Writes or updates a `CANDIDATE` observation (`docs/architecture.md` §4.6).
@@ -53,40 +72,43 @@ class EpistemicMemoryManager(
         episodeId: String,
         isContradiction: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        adultOnly: Boolean = false,
     ): MemoryEntry {
         val clean = fact.trim()
         require(clean.isNotEmpty()) { "候选记忆内容不能为空" }
         // Guard against inventing names for unidentified visitors (§4.6)
         val dayKey = dayFormatter.format(Instant.ofEpochMilli(nowMs))
         val id = "cand_${MilocoStore.sha256Hex("${roomId.orEmpty()}|${deviceId.orEmpty()}|$clean").take(12)}"
-        val existing = store.listMemories(nowMs = nowMs).firstOrNull { it.memoryId == id }
-
-        val updated = if (existing == null) {
-            MemoryEntry(
-                memoryId = id,
-                tier = MemoryTier.CANDIDATE,
-                sourceKind = MemorySourceKind.OBSERVED,
-                roomId = roomId,
-                deviceId = deviceId,
-                content = clean,
-                supportCount = if (isContradiction) 0 else 1,
-                contradictCount = if (isContradiction) 1 else 0,
-                distinctDays = if (isContradiction) emptyList() else listOf(dayKey),
-                episodeIds = listOf(episodeId),
-                updatedAtMs = nowMs,
-            )
-        } else {
-            val nextDays = if (isContradiction) existing.distinctDays else (existing.distinctDays + dayKey).distinct()
-            existing.copy(
-                supportCount = existing.supportCount + (if (isContradiction) 0 else 1),
-                contradictCount = existing.contradictCount + (if (isContradiction) 1 else 0),
-                distinctDays = nextDays,
-                episodeIds = (existing.episodeIds + episodeId).distinct().takeLast(20),
-                updatedAtMs = nowMs,
-            )
-        }
-        store.saveMemoryEntry(updated)
-        return updated
+        return requireNotNull(store.updateMemoryEntry(id, nowMs) { existing ->
+            if (existing?.sourceKind == MemorySourceKind.USER_TOLD || existing?.tier == MemoryTier.OVERRIDE_CONSTRAINT) return@updateMemoryEntry existing
+            if (existing == null) {
+                MemoryEntry(
+                    memoryId = id,
+                    tier = MemoryTier.CANDIDATE,
+                    sourceKind = MemorySourceKind.OBSERVED,
+                    roomId = roomId,
+                    deviceId = deviceId,
+                    content = clean,
+                    adultOnly = adultOnly || privateContent(clean),
+                    supportCount = if (isContradiction) 0 else 1,
+                    contradictCount = if (isContradiction) 1 else 0,
+                    distinctDays = if (isContradiction) emptyList() else listOf(dayKey),
+                    episodeIds = listOf(episodeId),
+                    updatedAtMs = nowMs,
+                )
+            } else {
+                val nextDays = if (isContradiction) existing.distinctDays else (existing.distinctDays + dayKey).distinct()
+                existing.copy(
+                    adultOnly = existing.adultOnly || adultOnly || privateContent(clean),
+                    consolidatedByDreamingAtMs = null,
+                    supportCount = existing.supportCount + (if (isContradiction) 0 else 1),
+                    contradictCount = existing.contradictCount + (if (isContradiction) 1 else 0),
+                    distinctDays = nextDays,
+                    episodeIds = (existing.episodeIds + episodeId).distinct().takeLast(20),
+                    updatedAtMs = nowMs,
+                )
+            }
+        })
     }
 
     /**
@@ -112,8 +134,19 @@ class EpistemicMemoryManager(
                 supportCount = recs.size,
                 updatedAtMs = nowMs,
             )
-            store.saveMemoryEntry(entry)
-            promoted.add(entry)
+            val evidence = recs.sortedBy { it.detectedAtMs }.map { it.id }
+            val saved = store.updateMemoryEntry(memId, nowMs) { existing ->
+                when {
+                    existing == null -> entry.copy(sourceNoteIds = evidence)
+                    existing.sourceKind == MemorySourceKind.USER_TOLD -> existing
+                    existing.sourceNoteIds == evidence -> existing
+                    existing.sourceNoteIds.isEmpty() && existing.supportCount >= recs.size &&
+                        existing.updatedAtMs >= latest.detectedAtMs -> existing
+                    else -> existing.copy(content = entry.content, sourceNoteIds = evidence,
+                        supportCount = recs.size, updatedAtMs = nowMs)
+                }
+            }
+            saved?.let(promoted::add)
         }
         return promoted
     }
@@ -123,14 +156,13 @@ class EpistemicMemoryManager(
         wasOverridden: Boolean,
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        val existing = store.listMemories(nowMs = nowMs).firstOrNull { it.memoryId == memoryId } ?: return
-        store.saveMemoryEntry(
-            existing.copy(
+        store.updateMemoryEntry(memoryId, nowMs) { existing ->
+            existing?.copy(
                 executionCount14d = existing.executionCount14d + 1,
                 overrideCount14d = existing.overrideCount14d + (if (wasOverridden) 1 else 0),
                 updatedAtMs = nowMs,
-            ),
-        )
+            )
+        }
     }
 
     /**
@@ -142,8 +174,8 @@ class EpistemicMemoryManager(
         editedContent: String? = null,
         promoteToConfirmed: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
-    ): MemoryEntry? {
-        val existing = store.listMemories(nowMs = nowMs).firstOrNull { it.memoryId == memoryId } ?: return null
+    ): MemoryEntry? = store.updateMemoryEntry(memoryId, nowMs) { existing ->
+        if (existing == null) return@updateMemoryEntry null
         val cleanText = editedContent?.trim()?.takeIf { it.isNotEmpty() } ?: existing.content
         val nextTier = if (promoteToConfirmed && existing.tier == MemoryTier.CANDIDATE) {
             MemoryTier.CONFIRMED
@@ -155,14 +187,13 @@ class EpistemicMemoryManager(
         } else {
             existing.sourceKind
         }
-        val updated = existing.copy(
+        existing.copy(
             tier = nextTier,
+            adultOnly = existing.adultOnly || privateContent(cleanText),
             sourceKind = nextSource,
             content = cleanText,
             updatedAtMs = nowMs,
         )
-        store.saveMemoryEntry(updated)
-        return updated
     }
 
     /**
@@ -266,26 +297,28 @@ object HabitProposalAntiNagPolicy {
     }
 }
 
-data class DreamingReport(
-    val ran: Boolean,
-    val skipReason: String? = null,
-    val prunedExpiredCount: Int = 0,
-    val promotedConfirmedIds: List<String> = emptyList(),
-    val generatedRuleProposals: List<MiHomeRuleProposal> = emptyList(),
-    val storageMaintenance: StorageMaintenanceReport? = null,
-)
+typealias DreamingReport = com.miloco.core.domain.DreamingReport
 
 /**
  * Offline Nightly `DreamingJob` (`docs/architecture.md` §4.6):
  * - Physically holds ZERO `HomeDriver` or `MilocoEngine` actuation reference at compile time
  *   (impossible to accidentally toggle lights or AC at 3 AM!).
  * - Runs ONLY during `03:00..04:59` local quiet window when plugged in (`isCharging`),
- *   battery `>= 60%`, and `tempCelsius < 39.0°C`.
+ *   battery `>= 60%`, and `tempCelsius < 43.0°C`. An administrator can also run it manually.
  */
 class DreamingJob(
     private val store: MilocoStore,
     private val memoryManager: EpistemicMemoryManager,
+    private val llmBackend: InferenceBackend? = null,
+    private val fastQaMutex: Mutex? = null,
 ) {
+    private val runMutex = Mutex()
+    fun isRunning(): Boolean = runMutex.isLocked
+
+    suspend fun resolveSuggestion(id: String, action: String): DreamingReport? = runMutex.withLock {
+        store.resolveDreamingSuggestion(id, action)
+    }
+
     fun checkEligibility(
         localHour: Int,
         houseMode: HouseMode,
@@ -316,27 +349,126 @@ class DreamingJob(
         return runConsolidationNow(nowMs)
     }
 
-    suspend fun runConsolidationNow(nowMs: Long = System.currentTimeMillis()): DreamingReport {
-        val pruned = store.pruneExpiredMemories(nowMs)
-        memoryManager.syncOverrideConstraintsFromStore(nowMs)
+    private data class Inputs(
+        val epoch: String?, val memories: List<MemoryEntry>, val batch: DreamingBatch, val pruned: Int, val policy: EgressPolicy,
+    )
+    private data class Pass(val batch: DreamingBatch, val plan: DreamingPlan)
 
-        val all = store.listMemories(nowMs = nowMs)
-        val promotedIds = ArrayList<String>()
-
-        // 1. Promote CANDIDATE -> CONFIRMED when observed across >= 3 distinct calendar days with < 15% contradiction rate
-        for (cand in all.filter { it.tier == MemoryTier.CANDIDATE }) {
-            val totalVotes = cand.supportCount + cand.contradictCount
-            val contradictRate = if (totalVotes > 0) cand.contradictCount.toDouble() / totalVotes.toDouble() else 1.0
-            if (cand.distinctDays.size >= 3 && contradictRate < 0.15) {
-                val promoted = cand.copy(
-                    tier = MemoryTier.CONFIRMED,
-                    updatedAtMs = nowMs,
+    suspend fun runConsolidationNow(nowMs: Long = System.currentTimeMillis(), triggerSource: String = "NIGHTLY"): DreamingReport {
+        require(triggerSource in setOf("NIGHTLY", "MANUAL_SLASH", "MANUAL_API"))
+        if (!runMutex.tryLock()) return DreamingReport(ran = false, triggerSource = triggerSource,
+            skipReason = "记忆整理（Dreaming）正在进行中，请稍候。")
+        try {
+            val inputs = store.withStableHousehold {
+                val pruned = store.pruneExpiredMemories(nowMs)
+                memoryManager.syncOverrideConstraintsFromStore(nowMs)
+                val profile = store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
+                val memories = store.listMemories(nowMs = nowMs)
+                Inputs(store.getKvRaw("home_epoch"), memories, DreamingBatch(memories, profile), pruned,
+                    store.getKv<EgressPolicy>("egress_policy") ?: EgressPolicy())
+            }
+            val passes = inferBatches(inputs, nowMs)
+            currentCoroutineContext().ensureActive()
+            // Snapshot import may run during a long inference. Never publish old evidence in a new home.
+            return store.withStableHousehold {
+                if (inputs.epoch != store.getKvRaw("home_epoch")) return@withStableHousehold DreamingReport(
+                    ran = false, triggerSource = triggerSource, skipReason = "家庭快照已切换，本次整理已取消。",
                 )
-                store.saveMemoryEntry(promoted)
-                promotedIds.add(promoted.memoryId)
+                val committed = store.saveMemoryEntriesAtomic(nowMs) { latest, profile, previous ->
+                    val changes = DreamingRun(latest, profile, nowMs)
+                    for (pass in passes) changes.apply(pass.batch, pass.plan)
+                    changes.apply(inputs.batch, null, promote = true)
+                    val suggestions = (previous?.profileSuggestions.orEmpty() + changes.suggestions).distinctBy { it.suggestionId }
+                    val narrative = when {
+                        !inputs.batch.hasMaterial -> "暂无新的短期记忆或待整合线索，记忆库已保持最新。"
+                        passes.size == 1 && passes.first().plan.narrative.isNotBlank() -> passes.first().plan.narrative.trim()
+                        passes.isNotEmpty() -> "已根据跨日证据整合 ${changes.merged.size} 条家庭记忆。"
+                        else -> "已按跨日证据检查候选记忆，待语义整合的线索已保留。"
+                    }
+                    val report = DreamingReport(
+                        ran = true, ranAtMs = nowMs, triggerSource = triggerSource, usedLlm = passes.isNotEmpty(),
+                        consumedWorkingCount = changes.consumed.size, mergedCount = changes.merged.size,
+                        prunedExpiredCount = inputs.pruned, promotedConfirmedIds = changes.promoted.toList(),
+                        demotedOrSupersededIds = changes.superseded.toList(), profileSuggestions = suggestions,
+                        summaryNarrative = narrative,
+                    )
+                    DreamingMemoryCommit(changes.upserts(), changes.deletes(), report)
+                }
+                val proposals = reconcileRuleProposals(nowMs)
+                val maintenance = store.runStorageMaintenance(nowMs = nowMs)
+                committed.copy(generatedRuleProposals = proposals, storageMaintenance = maintenance)
+                    .also { store.setKv(KV_LAST_DREAMING_REPORT, it) }
+            }
+        } finally {
+            runMutex.unlock()
+        }
+    }
+
+    private suspend fun inferBatches(inputs: Inputs, nowMs: Long): List<Pass> {
+        val backend = llmBackend ?: return emptyList()
+        if (!inputs.batch.hasMaterial || (!backend.prefersLocalInference && !inputs.policy.canSendText)) return emptyList()
+        val preview = DreamingRun(inputs.memories, inputs.batch.profile, nowMs)
+        val passes = mutableListOf<Pass>()
+        suspend fun process(ids: List<String>, retryOmitted: Boolean) {
+            if (store.getKvRaw("home_epoch") != inputs.epoch) return
+            val pending = ids.filter { id ->
+                val row = preview.entries[id] ?: return@filter false
+                val original = inputs.batch.byId.getValue(id)
+                if (original.tier == MemoryTier.WORKING) {
+                    row.consolidatedByDreamingAtMs == null
+                } else {
+                    // An unchanged fact shown as background on an earlier page still needs its own review.
+                    row.copy(consolidatedByDreamingAtMs = original.consolidatedByDreamingAtMs) == original
+                }
+            }
+            if (pending.isEmpty()) return
+            val batch = inputs.batch.page(pending.toSet(), preview.entries.values)
+            val request = batch.request(nowMs, inputs.policy, pending)
+            // Both mobile and desktop cap native decode length. Split an oversized or truncated page;
+            // accepted rows become evidence for subsequent pages without exposing interim changes to readers.
+            suspend fun split() {
+                val middle = pending.size / 2
+                process(pending.take(middle), retryOmitted)
+                process(pending.drop(middle), retryOmitted)
+            }
+            if (pending.size > 1 && request.messages.last().content.length > 3400) {
+                split()
+                return
+            }
+            suspend fun complete() = try {
+                backend.complete(request)
+            } finally {
+                if (backend.prefersLocalInference) withContext(NonCancellable) { runCatching { backend.resetSessionKvCache() } }
+            }
+            val response = try {
+                val lock = fastQaMutex.takeIf { backend.prefersLocalInference }
+                if (lock == null) complete() else lock.withLock { complete() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return
+            }
+            if (response.toolCalls.isNotEmpty()) return
+            val raw = firstJsonObject(response.content)
+            if (raw == null) {
+                if (pending.size > 1 && '{' in response.content) split()
+                return
+            }
+            val obj = runCatching { MilocoStore.json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return
+            if (obj.keys.none { it == "consolidations" || it == "discardIds" || it == "profileSuggestions" }) return
+            val plan = runCatching { MilocoStore.json.decodeFromJsonElement(DreamingPlan.serializer(), obj) }.getOrNull() ?: return
+            preview.apply(batch, plan)
+            passes.add(Pass(batch, plan))
+            if (retryOmitted) {
+                val omitted = pending.filter { it in batch.workingIds && preview.entries[it]?.consolidatedByDreamingAtMs == null && it in preview.entries }
+                if (omitted.isNotEmpty() && omitted.size < pending.size) process(omitted, false)
             }
         }
+        for (page in inputs.batch.material.map { it.memoryId }.chunked(8)) process(page, true)
+        return passes
+    }
 
+    private suspend fun reconcileRuleProposals(nowMs: Long): List<MiHomeRuleProposal> {
         // 2. Reconcile existing proposals against deterministic anti-nag rules (7d expiry, max 3 prompts, max 1 pending, permanent dismiss mute!)
         val existingProposals = store.listRuleProposals(100).map { prop ->
             val checked = HabitProposalAntiNagPolicy.evaluateExpirationAndCap(prop, nowMs)
@@ -375,15 +507,6 @@ class DreamingJob(
             }
         }
 
-        // 3. Periodic SQLite TTL retention cleanup + bounded incremental_vacuum to protect mobile UFS storage!
-        val maintenance = runCatching { store.runStorageMaintenance(nowMs = nowMs) }.getOrNull()
-
-        return DreamingReport(
-            ran = true,
-            prunedExpiredCount = pruned,
-            promotedConfirmedIds = promotedIds,
-            generatedRuleProposals = newProposals,
-            storageMaintenance = maintenance,
-        )
+        return newProposals
     }
 }

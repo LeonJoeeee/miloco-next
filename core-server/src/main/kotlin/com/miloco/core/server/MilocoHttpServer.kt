@@ -6,8 +6,10 @@ import com.miloco.core.domain.CommandActor
 import com.miloco.core.domain.DecisionTrace
 import com.miloco.core.domain.DeviceCommand
 import com.miloco.core.domain.DisturbanceSensitivity
+import com.miloco.core.domain.DreamingReport
 import com.miloco.core.domain.HouseMode
 import com.miloco.core.domain.HouseholdProfile
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
 import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MilocoException
@@ -231,6 +233,9 @@ data class WebLoginRequest(
 data class MemoryNoteRequest(val note: String, val roomId: String? = null, val expiresAt: String? = null)
 
 @Serializable
+data class DreamingSuggestionActionRequest(val action: String)
+
+@Serializable
 data class ProposalStatusUpdateRequest(val status: String)
 
 private val PrincipalAttrKey = AttributeKey<AuthenticatedPrincipal>("MilocoPrincipal")
@@ -440,7 +445,7 @@ fun Application.configureMilocoModule(
 
         val sessionAudioRead = method == HttpMethod.Get && normalizedPath.startsWith("/api/audio/")
         val principal = securityManager.authenticateBearerHeader(effectiveAuthHdr)
-            ?: if (!requireApiBearerAuth && !passcodeRequired && !sessionAudioRead && authHdr.isNullOrBlank()) {
+            ?: if (!requireApiBearerAuth && !passcodeRequired && !sessionAudioRead && effectiveAuthHdr.isNullOrBlank()) {
                 AuthenticatedPrincipal(
                     sessionId = "loopback_unauth_compat",
                     memberId = defaultAdminMemberId(),
@@ -490,7 +495,7 @@ fun Application.configureMilocoModule(
             val authHdr = call.request.headers[HttpHeaders.Authorization] ?: cookieToken?.let { "Bearer $it" }
             val principal = securityManager.authenticateBearerHeader(authHdr)
             val passcodeRequired = !webPasscodeSha256.isNullOrBlank() && !isLoopback
-            val authenticated = principal != null || (!requireApiBearerAuth && !passcodeRequired)
+            val authenticated = principal != null || (!requireApiBearerAuth && !passcodeRequired && authHdr.isNullOrBlank())
             call.respond(
                 buildJsonObject {
                     put("authenticated", authenticated)
@@ -727,18 +732,19 @@ fun Application.configureMilocoModule(
 
         post("/api/butler/ask") {
             val principal = call.requirePrincipal(requireApiBearerAuth)
+            val req = call.receive<ButlerAskRequest>()
+            if (!req.inputChannel.isAppChat) {
+                call.respond(HttpStatusCode.BadRequest, buildJsonObject {
+                    put("error", "此入口接受文字对话和交互语音，房间麦克风请使用 /ws/audio-in")
+                })
+                return@post
+            }
             respondGuarded(call) {
-                val req = call.receive<ButlerAskRequest>()
-                val effectiveChannel = if (req.inputChannel.isAmbientAudio) {
-                    ButlerInputChannel.WEB_VOICE
-                } else {
-                    req.inputChannel
-                }
                 val ep = harness.askButler(
                     userRequest = req.request,
                     callerRole = principal.role,
                     reasoningEffortOverride = req.reasoningEffort,
-                    inputChannel = effectiveChannel,
+                    inputChannel = req.inputChannel,
                     sourceRoomId = req.sourceRoomId,
                     clientRequestId = req.clientRequestId,
                 )
@@ -805,41 +811,39 @@ fun Application.configureMilocoModule(
         post("/api/profile") {
             respondGuarded(call) {
                 val incoming = call.receive<HouseholdProfile>()
-                val cur = engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
-                val sanitizedMembers = incoming.members.mapNotNull { m ->
-                    val cleanName = m.name.trim()
-                    if (cleanName.isEmpty()) return@mapNotNull null
-                    val cleanId = m.id.trim().takeIf { MEMBER_ID_SAFE_REGEX.matches(it) }
-                        ?: "m_${MilocoStore.sha256Hex(cleanName).take(8)}"
-                    val prev = cur.members.firstOrNull { it.id == cleanId }
-                    m.copy(
-                        id = cleanId,
-                        name = cleanName,
-                        nickname = m.nickname.trim(),
-                        relationTag = m.relationTag.trim(),
-                        appearanceNotes = m.appearanceNotes.trim(),
-                        bio = m.bio.trim(),
-                        linkedDeviceTag = m.linkedDeviceTag.trim(),
-                        referencePhotoId = m.referencePhotoId?.takeIf { it.isNotBlank() } ?: prev?.referencePhotoId,
+                val removedIds = mutableListOf<String>()
+                val merged = engine.store.updateHouseholdProfile { cur ->
+                    val sanitizedMembers = incoming.members.mapNotNull { m ->
+                        val cleanName = m.name.trim()
+                        if (cleanName.isEmpty()) return@mapNotNull null
+                        val cleanId = m.id.trim().takeIf { MEMBER_ID_SAFE_REGEX.matches(it) }
+                            ?: "m_${MilocoStore.sha256Hex(cleanName).take(8)}"
+                        val prev = cur.members.firstOrNull { it.id == cleanId }
+                        m.copy(
+                            id = cleanId,
+                            name = cleanName,
+                            nickname = m.nickname.trim(),
+                            relationTag = m.relationTag.trim(),
+                            appearanceNotes = m.appearanceNotes.trim(),
+                            bio = m.bio.trim(),
+                            preferences = prev?.preferences.orEmpty(),
+                            linkedDeviceTag = m.linkedDeviceTag.trim(),
+                            referencePhotoId = m.referencePhotoId?.takeIf { it.isNotBlank() } ?: prev?.referencePhotoId,
+                        )
+                    }.distinctBy { it.id }
+                    val keptIds = sanitizedMembers.map { it.id }.toSet()
+                    removedIds.addAll(cur.members.map { it.id }.filterNot { it in keptIds })
+                    incoming.copy(
+                        members = sanitizedMembers,
+                        locationCity = incoming.locationCity.ifBlank { cur.locationCity },
+                        locationDistrict = incoming.locationDistrict.ifBlank { cur.locationDistrict },
+                        locationLatitude = incoming.locationLatitude ?: cur.locationLatitude,
+                        locationLongitude = incoming.locationLongitude ?: cur.locationLongitude,
+                        locationTimezone = incoming.locationTimezone.ifBlank { cur.locationTimezone },
+                        locationSource = incoming.locationSource.ifBlank { cur.locationSource },
                     )
-                }.distinctBy { it.id }
-                val merged = incoming.copy(
-                    members = sanitizedMembers,
-                    locationCity = incoming.locationCity.ifBlank { cur.locationCity },
-                    locationDistrict = incoming.locationDistrict.ifBlank { cur.locationDistrict },
-                    locationLatitude = incoming.locationLatitude ?: cur.locationLatitude,
-                    locationLongitude = incoming.locationLongitude ?: cur.locationLongitude,
-                    locationTimezone = incoming.locationTimezone.ifBlank { cur.locationTimezone },
-                    locationSource = incoming.locationSource.ifBlank { cur.locationSource },
-                )
-                engine.store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, merged)
-                // Clean up orphan reference portraits for any member removed from the household roster!
-                val keptIds = sanitizedMembers.map { it.id }.toSet()
-                for (oldMember in cur.members) {
-                    if (oldMember.id !in keptIds) {
-                        runCatching { memberPhotoDeleter?.invoke(oldMember.id) }
-                    }
                 }
+                removedIds.forEach { id -> runCatching { memberPhotoDeleter?.invoke(id) } }
                 merged
             }
         }
@@ -847,12 +851,10 @@ fun Application.configureMilocoModule(
         post("/api/profile/location") {
             respondGuarded(call) {
                 val req = call.receive<ProfileLocationUpdateRequest>()
-                val cur = engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
                 val egress = engine.worldSummary().egressPolicy
                 if (req.resetToMiotAuto) {
                     val activeHome = miotBridge.activeMiotDriverRef()?.activeHomeSummary()
-                    val cleared = cur.copy(locationSource = "")
-                    engine.store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, cleared)
+                    engine.store.updateHouseholdProfile { it.copy(locationSource = "") }
                     engine.store.deleteKv(com.miloco.core.harness.WeatherService.KV_HOUSEHOLD_WEATHER)
                     if (activeHome != null && activeHome.latitude != null && activeHome.longitude != null) {
                         harness.weatherService.syncHomeLocationFromMiot(
@@ -869,19 +871,20 @@ fun Application.configureMilocoModule(
                     require(q.isNotEmpty()) { "请输入城市名称" }
                     val geo = harness.weatherService.resolveLocation(q, allowRemoteLookup = !egress.zeroEgress)
                         ?: error("未能识别城市：$q")
-                    val updated = cur.copy(
-                        locationCity = geo.city,
-                        locationDistrict = geo.district,
-                        locationLatitude = geo.latitude,
-                        locationLongitude = geo.longitude,
-                        locationTimezone = geo.timezone,
-                        locationSource = "manual",
-                    )
-                    engine.store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, updated)
+                    val updated = engine.store.updateHouseholdProfile { cur ->
+                        cur.copy(
+                            locationCity = geo.city,
+                            locationDistrict = geo.district,
+                            locationLatitude = geo.latitude,
+                            locationLongitude = geo.longitude,
+                            locationTimezone = geo.timezone,
+                            locationSource = "manual",
+                        )
+                    }
                     engine.store.deleteKv(com.miloco.core.harness.WeatherService.KV_HOUSEHOLD_WEATHER)
                     harness.weatherService.getOrRefreshHomeWeather(engine.store, updated, egress, forceRefresh = true)
                 }
-                engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: cur
+                engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
             }
         }
 
@@ -926,12 +929,8 @@ fun Application.configureMilocoModule(
                 val raw = call.receive<ByteArray>()
                 require(raw.isNotEmpty() && raw.size <= 8 * 1024 * 1024) { "图片大小需在 1B ~ 8MB 之间" }
                 val photoId = writer(memberId, raw)
-                val cur = engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
-                val updatedMembers = cur.members.map { m ->
-                    if (m.id == memberId) m.copy(referencePhotoId = photoId) else m
-                }
-                if (updatedMembers != cur.members) {
-                    engine.store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, cur.copy(members = updatedMembers))
+                engine.store.updateHouseholdProfile { cur ->
+                    cur.copy(members = cur.members.map { if (it.id == memberId) it.copy(referencePhotoId = photoId) else it })
                 }
                 buildJsonObject {
                     put("memberId", memberId)
@@ -948,12 +947,8 @@ fun Application.configureMilocoModule(
             }
             respondGuarded(call) {
                 val deleted = memberPhotoDeleter?.invoke(memberId) ?: false
-                val cur = engine.store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
-                val updatedMembers = cur.members.map { m ->
-                    if (m.id == memberId) m.copy(referencePhotoId = null) else m
-                }
-                if (updatedMembers != cur.members) {
-                    engine.store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, cur.copy(members = updatedMembers))
+                engine.store.updateHouseholdProfile { cur ->
+                    cur.copy(members = cur.members.map { if (it.id == memberId) it.copy(referencePhotoId = null) else it })
                 }
                 buildJsonObject {
                     put("memberId", memberId)
@@ -1196,6 +1191,32 @@ fun Application.configureMilocoModule(
             respondGuarded(call) {
                 val tier = call.request.queryParameters["tier"]?.let { runCatching { MemoryTier.valueOf(it.uppercase()) }.getOrNull() }
                 engine.store.listMemories(tier = tier)
+            }
+        }
+
+        get("/api/dreaming/last") {
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            respondGuarded(call) {
+                engine.store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT)
+                    ?: DreamingReport(ran = false, skipReason = "尚未运行过记忆整理", summaryNarrative = "尚未运行过记忆整理")
+            }
+        }
+
+        post("/api/dreaming/run") {
+            respondGuarded(call) { harness.runManualDreaming(triggerSource = "MANUAL_API") }
+        }
+
+        post("/api/dreaming/suggestions/{suggestionId}/resolve") {
+            val request = call.receive<DreamingSuggestionActionRequest>()
+            if (request.action != "ACCEPT" && request.action != "DISMISS") {
+                call.respond(HttpStatusCode.BadRequest, buildJsonObject { put("error", "action 必须是 ACCEPT 或 DISMISS") })
+                return@post
+            }
+            val report = harness.resolveDreamingSuggestion(call.parameters["suggestionId"].orEmpty(), request.action)
+            if (report == null) {
+                call.respond(HttpStatusCode.NotFound, buildJsonObject { put("error", "未找到可处理的画像建议") })
+            } else {
+                call.respond(report)
             }
         }
 
@@ -1798,6 +1819,9 @@ private fun io.ktor.server.application.ApplicationCall.requirePrincipal(requireA
 
 private fun isRouteAllowedForRole(path: String, method: HttpMethod, role: MemberRole): Boolean {
     if (role == MemberRole.ADMIN) return true
+    if (path.startsWith("/api/dreaming/")) {
+        return role == MemberRole.MEMBER && method == HttpMethod.Get && path == "/api/dreaming/last"
+    }
 
     // Strictly ADMIN-only routes
     if (

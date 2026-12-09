@@ -34,6 +34,7 @@ const HOUSE_MODE_LABELS = {
 const SLASH_COMMANDS = [
   { cmd: '/clear', aliases: ['/reset', '/清空', '/新对话'], desc: '开启全新会话，保留历史审计记录', local: false },
   { cmd: '/compact', aliases: ['/压缩'], desc: '将旧轮次提炼为交接简报，可指定保留轮数', local: false },
+  { cmd: '/dreaming', aliases: ['/整理记忆', '/做梦'], desc: '立即触发夜间级 LLM 记忆整理，沉淀长期习惯与画像建议', local: false, adminOnly: true },
   { cmd: '/init', aliases: ['/initialize', '/初始化', '/建档'], desc: '开始或增量更新 3 分钟管家入职建档访谈', local: false },
   { cmd: '/profile', aliases: ['/档案', '/家庭档案'], desc: '打开「家庭档案与常客认识」（添加人物与参考照）', local: true },
   { cmd: '/mind', aliases: ['/心智', '/认知'], desc: '打开工程模式「心智状态」实时认知板', local: true },
@@ -45,6 +46,7 @@ const SLASH_COMMANDS = [
 
 const state = {
   tab: 'butler',
+  role: null,
   theme: localStorage.getItem('miloco_theme') || 'light',
   selectedRoom: 'ALL',
   engOpen: false,
@@ -62,7 +64,6 @@ const state = {
   weather: null,
   profile: null,
   situation: null,
-  memories: [],
   proposals: [],
   camerasLive: [],
   aiSettings: null,
@@ -163,6 +164,7 @@ async function apiJson(url, opts = {}) {
     ...opts,
   });
   if (res.status === 401) {
+    state.role = null;
     document.getElementById('authGate').hidden = false;
     throw new Error('需要登录认证');
   }
@@ -211,6 +213,7 @@ function switchTab(tab) {
 async function bootstrapAll() {
   try {
     const auth = await apiJson('/api/auth/status');
+    state.role = auth.authenticated ? auth.role : null;
     if (!auth.authenticated && auth.passcodeRequired) {
       document.getElementById('authGate').hidden = false;
       return;
@@ -288,13 +291,6 @@ async function refreshEpisodesAndEvents() {
 async function refreshSituation() {
   try {
     state.situation = await apiJson('/api/situation');
-  } catch (_) {}
-}
-
-async function refreshMemories() {
-  try {
-    const list = await apiJson('/api/memories');
-    if (Array.isArray(list)) state.memories = list;
   } catch (_) {}
 }
 
@@ -1038,7 +1034,7 @@ function updateSlashMenuFromInput(rawVal) {
     return;
   }
   const q = trimmed.toLowerCase();
-  const matches = SLASH_COMMANDS.filter(item =>
+  const matches = visibleSlashCommands().filter(item =>
     item.cmd.startsWith(q) || item.aliases.some(a => a.toLowerCase().startsWith(q))
   );
   if (!matches.length) {
@@ -1076,6 +1072,10 @@ function executePickedSlashCommand(item) {
   } else {
     sendChatMessage(item.cmd);
   }
+}
+
+function visibleSlashCommands() {
+  return SLASH_COMMANDS.filter(item => !item.adminOnly || state.role === 'ADMIN');
 }
 
 function appendLocalAssistantNote(userCmdText, markdownText) {
@@ -1118,7 +1118,7 @@ function runLocalSlashCommand(canonicalCmd, rawText = canonicalCmd) {
       openPerceptionPauseSheet();
       return true;
     case '/help': {
-      const lines = SLASH_COMMANDS.map(c => `- \`${c.cmd}\` — ${c.desc}`).join('\n');
+      const lines = visibleSlashCommands().map(c => `- \`${c.cmd}\` — ${c.desc}`).join('\n');
       appendLocalAssistantNote(rawText, `**可用快捷斜杠命令**\n${lines}`);
       return true;
     }
@@ -2811,8 +2811,9 @@ function renderMineView() {
 
 // ---------------- Management Drawers ----------------
 async function openHouseholdProfileSheet() {
-  try { state.profile = await apiJson('/api/profile'); } catch (_) {}
-  const p = state.profile || { members: [] };
+  try { state.profile = await apiJson('/api/profile'); }
+  catch (e) { state.profile = null; showToast(e.message); return; }
+  const p = state.profile;
   const members = [...(p.members || [])];
 
   const renderSheet = () => {
@@ -2850,6 +2851,7 @@ async function openHouseholdProfileSheet() {
               </div>
               <input class="sheet-input" data-m-field="appearanceNotes" data-idx="${idx}" value="${esc(m.appearanceNotes || '')}" placeholder="外貌特征备注（如戴黑框眼镜/常穿深色卫衣，辅助识人）" />
               <input class="sheet-input" data-m-field="bio" data-idx="${idx}" value="${esc(m.bio || '')}" placeholder="作息/饮食/冷暖偏好备注" />
+              ${m.preferences?.length ? `<div class="group-row-sub"><span class="mem-pill private">仅成年App</span>已采纳的偏好 · ${m.preferences.map(esc).join('、')}</div>` : ''}
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <label class="eng-mini-btn" style="cursor:pointer">
                   ${m.referencePhotoId ? '更换参考照' : '上传参考照'}
@@ -2983,8 +2985,13 @@ async function openHouseholdProfileSheet() {
 }
 
 async function openMemoryCenterSheet() {
-  await refreshMemories();
-  const list = state.memories || [];
+  let list;
+  try { list = await apiJson('/api/memories'); }
+  catch (e) { showToast(e.message); return; }
+  const categories = {
+    USER_PREFERENCE: '成员偏好', ROOM_HABIT: '房间习惯', HOUSEHOLD_SCHEDULE: '家庭日程',
+    HOUSEHOLD_RULE: '家规', EPISODE_ARCHIVE: '会话归档', GENERAL: '一般记忆',
+  };
   const tierLabel = (m) => {
     if (m.tier === 'OVERRIDE_CONSTRAINT') return `<span class="mem-pill override">红线禁令</span>`;
     if (m.tier === 'CANDIDATE') return `<span class="mem-pill cand">候选观察</span>`;
@@ -3001,7 +3008,11 @@ async function openMemoryCenterSheet() {
         ${list.length ? list.map(m => `
           <div class="group-row">
             <div class="group-row-main">
-              <div class="group-row-title" style="font-size:13.5px">${tierLabel(m)}${esc(m.content)}</div>
+              <div class="group-row-title" style="font-size:13.5px">${esc(m.content)}</div>
+              <div class="memory-badges">
+                ${tierLabel(m)}<span class="mem-pill category">${esc(categories[m.category || 'GENERAL'] || m.category)}</span>
+                ${m.adultOnly ? '<span class="mem-pill private">仅成年App</span>' : ''}
+              </div>
               <div class="group-row-sub">${m.roomId ? `${esc(getRoomDisplayName(m.roomId))} · ` : ''}更新于 ${fmtTime(m.updatedAtMs)}</div>
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0">

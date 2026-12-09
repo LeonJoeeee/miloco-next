@@ -34,14 +34,38 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** Accept a fenced object or a preamble. Braces and escaped quotes inside strings are ordinary data. */
+internal fun firstJsonObject(raw: String): String? {
+    val start = raw.indexOf('{')
+    if (start < 0) return null
+    var quoted = false
+    var escaped = false
+    var depth = 0
+    for (i in start until raw.length) {
+        val c = raw[i]
+        if (quoted) {
+            if (escaped) escaped = false
+            else if (c == '\\') escaped = true
+            else if (c == '"') quoted = false
+        } else when (c) {
+            '"' -> quoted = true
+            '{' -> depth++
+            '}' -> if (--depth == 0) {
+                return raw.substring(start, i + 1)
+            }
+        }
+    }
+    return null
+}
+
 internal const val APP_PRIVATE_MEMORY_RECEIPT = "APP_PRIVATE_MEMORY:"
 private val legacyWorkingMemoryHit = Regex("""(?m)^\s*-?\s*\[WORKING(?:\s|\])""")
 
 internal val SessionTurnEntry.hasExplicitPrivateInstruction: Boolean
     get() = containsExplicitPrivateInstruction(userDeltaText) || containsExplicitPrivateInstruction(audioTranscriptHint.orEmpty())
 
-internal val SessionTurnEntry.hasPrivateMemoryRecall: Boolean
-    get() = toolExchanges.any {
+internal val SessionTurnEntry.hasPrivateMemoryContext: Boolean
+    get() = usedPrivateContext || toolExchanges.any {
         it.toolName == "recall_memory" &&
             (it.resultSummary.trimStart().startsWith(APP_PRIVATE_MEMORY_RECEIPT) || legacyWorkingMemoryHit.containsMatchIn(it.resultSummary))
     }
@@ -246,12 +270,14 @@ object SessionCompactor {
         val archiveText = listOf(summary.archiveText(), privateArchive).filter(String::isNotBlank).distinct().joinToString("\n")
         val hasHighlights = publicSemantic != null || privateSemantic != null || summary.archiveHighlights.isNotEmpty() || protectedNotes.isNotEmpty()
         val archive = archiveText.takeIf { hasHighlights && it.isNotBlank() }?.let { text ->
+            val retiredDays = retired.map { dreamingDate(it.createdAtMs).toString() }.distinct().sorted()
             MemoryEntry(
                 memoryId = "episode_archive_${retired.first().episodeId}_${retired.last().turnSeq}",
                 tier = MemoryTier.WORKING,
                 category = MemoryCategory.EPISODE_ARCHIVE,
                 adultOnly = true,
                 content = text,
+                distinctDays = retiredDays,
                 episodeIds = retired.map { it.episodeId }.distinct(),
                 updatedAtMs = nowMs,
                 expiresAtMs = nowMs + ARCHIVE_TTL_MS,
@@ -364,29 +390,8 @@ object SessionCompactor {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Accept a fenced object or a preamble. Braces and escaped quotes inside strings are ordinary data. */
-    private fun parseDigest(raw: String): Digest? {
-        val start = raw.indexOf('{')
-        if (start < 0) return null
-        var quoted = false
-        var escaped = false
-        var depth = 0
-        for (i in start until raw.length) {
-            val c = raw[i]
-            if (quoted) {
-                if (escaped) escaped = false
-                else if (c == '\\') escaped = true
-                else if (c == '"') quoted = false
-            } else when (c) {
-                '"' -> quoted = true
-                '{' -> depth++
-                '}' -> if (--depth == 0) {
-                    return json.decodeFromString(Digest.serializer(), raw.substring(start, i + 1))
-                }
-            }
-        }
-        return null
-    }
+    private fun parseDigest(raw: String): Digest? =
+        firstJsonObject(raw)?.let { json.decodeFromString(Digest.serializer(), it) }
 
     private fun HandoverBriefing.toDigest(): Digest {
         val structured = compactedByLlm || compactedTurnCount > 0 || publicSessionSummary.isNotBlank() ||
@@ -435,7 +440,7 @@ object SessionCompactor {
     private val memoryHitLabel = Regex("""^\s*-?\s*\[[^\]]+]\s*""")
 
     private fun SessionTurnEntry.needsPrivateCompaction(): Boolean =
-        hasPrivateMemoryRecall || isPrivate(userDeltaText) || isPrivate(audioTranscriptHint.orEmpty()) ||
+        hasPrivateMemoryContext || isPrivate(userDeltaText) || isPrivate(audioTranscriptHint.orEmpty()) ||
             isPrivate(assistantSummaryText) || toolExchanges.any { isPrivate(it.resultSummary) || isPrivate(it.argumentsJson) }
 
     private fun SessionTurnEntry.containsLiveObservation(request: String): Boolean =

@@ -514,6 +514,40 @@ data class MemoryEntry(
     val consolidatedByDreamingAtMs: Long? = null,
 )
 
+const val KV_LAST_DREAMING_REPORT = "last_dreaming_report_v1"
+const val KV_HOUSEHOLD_PROFILE = "household_profile_v1"
+
+@Serializable
+data class DreamingProfileSuggestion(
+    val suggestionId: String,
+    val memberName: String,
+    val memberId: String? = null,
+    val suggestedTrait: String,
+    val evidenceSummary: String,
+    val sourceMemoryIds: List<String> = emptyList(),
+    val distinctDays: Int = 0,
+    val createdAtMs: Long,
+    val status: String = "PENDING",
+)
+
+@Serializable
+data class DreamingReport(
+    val ran: Boolean,
+    val skipReason: String? = null,
+    val prunedExpiredCount: Int = 0,
+    val promotedConfirmedIds: List<String> = emptyList(),
+    val generatedRuleProposals: List<MiHomeRuleProposal> = emptyList(),
+    val storageMaintenance: StorageMaintenanceReport? = null,
+    val ranAtMs: Long = 0L,
+    val triggerSource: String = "NIGHTLY",
+    val usedLlm: Boolean = false,
+    val consumedWorkingCount: Int = 0,
+    val mergedCount: Int = 0,
+    val demotedOrSupersededIds: List<String> = emptyList(),
+    val profileSuggestions: List<DreamingProfileSuggestion> = emptyList(),
+    val summaryNarrative: String = "",
+)
+
 @Serializable
 data class MiHomeRuleProposal(
     val proposalId: String,
@@ -689,6 +723,8 @@ data class SessionTurnEntry(
     val audioRefId: String? = null,
     val audioDurationMs: Long = 0L,
     val audioTranscriptHint: String? = null,
+    /** The model could paraphrase private live context in its response without issuing a recall tool call. */
+    val usedPrivateContext: Boolean = false,
 )
 
 /** Includes historical card wording and the actual tool receipts; an ambient denial issues no card. */

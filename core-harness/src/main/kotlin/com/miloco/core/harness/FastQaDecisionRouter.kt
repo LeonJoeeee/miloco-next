@@ -7,6 +7,7 @@ import com.miloco.core.domain.DecisionRoute
 import com.miloco.core.domain.DecisionTrace
 import com.miloco.core.domain.DecisionVector
 import com.miloco.core.domain.EgressPolicy
+import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.ThermalStage
 import com.miloco.core.domain.TokenUsage
 import com.miloco.core.fusion.AdaptiveAcousticGate
@@ -22,6 +23,42 @@ import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+@Serializable
+internal data class SilentObservation(
+    val summary: String = "",
+    val category: String = "GENERAL",
+    val subjectName: String? = null,
+    val ttlDays: Int = 14,
+    val discard: Boolean = false,
+) {
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+        private val smallTalk = Regex(
+            """(?:嗯+|哦+|哈+|好(?:的|啊|吧)?|行|明白(?:了)?|收到了?|谢谢(?:你)?|不客气|你好|再见|早安|晚安|随便聊聊|(?:家人|住户)?(?:正在|在|日常|普通)?(?:闲聊|寒暄|打招呼)(?:了几句)?|(?:无|暂无|没有)(?:(?:值得|需要)(?:记录|记住)的)?(?:内容|信息|事项)?|TRANSIENT|null|discard)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val punctuation = Regex("""[\s，,。.!！?？;；~～]+""")
+
+        fun parse(raw: String): SilentObservation? {
+            val text = raw.trim()
+            val obj = firstJsonObject(text)
+            val note = when {
+                obj != null -> runCatching { json.decodeFromString<SilentObservation>(obj) }.getOrNull() ?: return null
+                text.startsWith("{") || text.startsWith("[") || text.startsWith("```") -> return null
+                else -> SilentObservation(summary = text)
+            }
+            val summary = note.summary.trim().trim('"', '“', '”').trim()
+            if (note.discard || note.category.trim().equals("TRANSIENT", true)) return null
+            if (summary.split(punctuation).filter(String::isNotEmpty).all(smallTalk::matches)) return null
+            val category = MemoryCategory.entries.find { it.name == note.category.trim().uppercase() && it != MemoryCategory.EPISODE_ARCHIVE }
+            return note.copy(summary = summary.take(60), category = category?.name ?: "GENERAL",
+                subjectName = note.subjectName?.trim()?.takeUnless { it.isEmpty() || it == "null" }, ttlDays = note.ttlDays.coerceIn(1, 30))
+        }
+    }
+}
 
 /**
  * Unified local FastQA + Shared-KV continuation executor shared identically across:
@@ -715,10 +752,15 @@ class FastQaDecisionRouter(
      */
     suspend fun generateCachedSilentObservation(
         cacheEpochId: Long,
-        maxTokens: Int = 64,
+        maxTokens: Int = 160,
     ): CachedCompletionResult? = executor.completeFromCached(
         expectedCacheEpochId = cacheEpochId,
-        continuationPrompt = "请用一句简短客观的中文记下其中值得记住的家庭日程、习惯或重要状态变化（不超过 45 字；严禁编造未出现的设备开关或运行状态，不要给出回复或指令）：",
+        continuationPrompt = """
+            把刚才真实听见或看见的偏好、习惯、家规或行程分拣成一条 JSON。summary 为不超过60字的客观事实。
+            category 选 USER_PREFERENCE、ROOM_HABIT、HOUSEHOLD_SCHEDULE、HOUSEHOLD_RULE、GENERAL 或 TRANSIENT。
+            无法确定人物时 subjectName 为 null。普通闲聊、打招呼和瞬时设备状态用 TRANSIENT 且 discard 为 true。
+            只输出 JSON，格式 {"category":"GENERAL","subjectName":null,"summary":"","ttlDays":14,"discard":false}
+        """.trimIndent(),
         maxTokens = maxTokens,
         useMtp = true,
     )

@@ -9,6 +9,7 @@ import com.miloco.core.domain.ActionLedgerStatus
 import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.CooldownSummary
 import com.miloco.core.domain.DeviceInfo
+import com.miloco.core.domain.DreamingReport
 import com.miloco.core.domain.EgressPolicy
 import com.miloco.core.domain.EmergencyRecord
 import com.miloco.core.domain.EmergencyStatus
@@ -18,7 +19,10 @@ import com.miloco.core.domain.FusedContextPacket
 import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.HostRunState
 import com.miloco.core.domain.HouseMode
+import com.miloco.core.domain.HouseholdProfile
 import com.miloco.core.domain.HouseholdRoster
+import com.miloco.core.domain.KV_HOUSEHOLD_PROFILE
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
 import com.miloco.core.domain.LivingSituationState
 import com.miloco.core.domain.MediaRef
 import com.miloco.core.domain.MemoryCategory
@@ -89,6 +93,12 @@ private fun EpisodeRecord.marksClearBoundary(): Boolean {
         command in legacyClearCommands && actionsTaken.any(legacyClearReceipt::matches)
 }
 
+data class DreamingMemoryCommit(
+    val upserts: List<MemoryEntry>,
+    val deleteIds: Collection<String>,
+    val report: DreamingReport,
+)
+
 @Serializable
 data class HomeSnapshotPayload(
     val homeEpoch: Long = 1L,
@@ -142,6 +152,10 @@ class MilocoStore private constructor(
     private val connection: SQLiteConnection,
 ) : Closeable {
     private val dbMutex = Mutex()
+    private val snapshotMutex = Mutex()
+
+    /** A short group of store operations that must all refer to the same imported home. */
+    suspend fun <T> withStableHousehold(block: suspend () -> T): T = snapshotMutex.withLock { block() }
 
     companion object {
         private const val MEMORY_HIT_COLUMNS = """m.memory_id, m.tier, m.room_id, m.content,
@@ -372,12 +386,17 @@ class MilocoStore private constructor(
         addColumn("consolidated_by_dreaming_at_ms", "INTEGER", "json_extract(entry_json, '$.consolidatedByDreamingAtMs')")
         if (backfills.isNotEmpty()) {
             connection.execSQL("UPDATE memories SET ${backfills.joinToString()} WHERE json_valid(entry_json)")
-            classifyLegacyEpisodeArchivesRaw()
         }
+        classifyLegacyWorkingNotesRaw()
     }
 
-    /** The old compactor generated both this ID form and this content prefix. Ordinary WORKING notes keep their tier/privacy. */
-    private fun classifyLegacyEpisodeArchivesRaw() {
+    /** Match both the producer's ID format and content prefix. Other working observations may be public. */
+    private fun classifyLegacyWorkingNotesRaw() {
+        connection.execSQL("""
+            UPDATE memories SET adult_only = 1
+            WHERE tier = 'WORKING' AND adult_only = 0 AND memory_id GLOB 'mem_silent_*'
+              AND instr(content, '[环境静默感知] ') = 1
+        """.trimIndent())
         connection.execSQL("""
             UPDATE memories SET category = 'EPISODE_ARCHIVE', adult_only = 1
             WHERE tier = 'WORKING' AND category = 'GENERAL' AND memory_id GLOB 'diary_[0-9]*_[0-9]*'
@@ -534,7 +553,8 @@ class MilocoStore private constructor(
                 source_room_id TEXT,
                 audio_ref_id TEXT,
                 audio_duration_ms INTEGER NOT NULL DEFAULT 0,
-                audio_transcript_hint TEXT
+                audio_transcript_hint TEXT,
+                used_private_context INTEGER NOT NULL DEFAULT 0
             );
             """.trimIndent(),
         )
@@ -551,6 +571,7 @@ class MilocoStore private constructor(
                 "audio_ref_id" to "TEXT",
                 "audio_duration_ms" to "INTEGER NOT NULL DEFAULT 0",
                 "audio_transcript_hint" to "TEXT",
+                "used_private_context" to "INTEGER NOT NULL DEFAULT 0",
             )
             for ((column, type) in migrations) {
                 if (column !in columns) {
@@ -1040,9 +1061,38 @@ class MilocoStore private constructor(
 
     suspend fun saveMemoryEntry(entry: MemoryEntry) = saveMemoryEntriesAtomic(listOf(entry))
 
+    suspend fun saveSilentObservation(
+        entry: MemoryEntry,
+        situationKey: String,
+        situation: LivingSituationState,
+    ) = dbMutex.withLock {
+        inTransaction {
+            val exists = connection.prepare("SELECT 1 FROM memories WHERE memory_id = ?").use { stmt ->
+                stmt.bindText(1, entry.memoryId)
+                stmt.step()
+            }
+            if (!exists) upsertMemoryEntryRaw(entry)
+            upsertKvRaw(situationKey, json.encodeToString(situation))
+        }
+    }
+
     suspend fun saveMemoryEntriesAtomic(upserts: List<MemoryEntry>, deleteIds: Collection<String> = emptyList()) = dbMutex.withLock {
         inTransaction {
             saveMemoryEntriesRaw(upserts, deleteIds)
+        }
+    }
+
+    /** The evidence, FTS, pending suggestions and audit survive interruption as one unit. */
+    suspend fun saveMemoryEntriesAtomic(
+        nowMs: Long,
+        prepare: (List<MemoryEntry>, HouseholdProfile, DreamingReport?) -> DreamingMemoryCommit,
+    ): DreamingReport = dbMutex.withLock {
+        inTransaction {
+            val previous = readKvRaw(KV_LAST_DREAMING_REPORT)?.let { json.decodeFromString<DreamingReport>(it) }
+            val (upserts, deletes, report) = prepare(listMemoriesRaw(null, nowMs), readHouseholdProfileRaw(), previous)
+            saveMemoryEntriesRaw(upserts, deletes)
+            upsertKvRaw(KV_LAST_DREAMING_REPORT, json.encodeToString(report))
+            report
         }
     }
 
@@ -1119,14 +1169,32 @@ class MilocoStore private constructor(
     )
 
     suspend fun listMemories(tier: MemoryTier? = null, nowMs: Long = System.currentTimeMillis()): List<MemoryEntry> = dbMutex.withLock {
+        listMemoriesRaw(tier, nowMs)
+    }
+
+    suspend fun updateMemoryEntry(
+        id: String, nowMs: Long, transform: (MemoryEntry?) -> MemoryEntry?,
+    ): MemoryEntry? = dbMutex.withLock {
+        inTransaction {
+            val current = listMemoriesRaw(null, nowMs, id).singleOrNull()
+            transform(current)?.also { next ->
+                require(next.memoryId == id)
+                if (next != current) upsertMemoryEntryRaw(next)
+            }
+        }
+    }
+
+    private fun listMemoriesRaw(tier: MemoryTier?, nowMs: Long, id: String? = null): List<MemoryEntry> {
         val tierFilter = if (tier == null) "" else "AND m.tier = ?"
+        val idFilter = if (id == null) "" else "AND m.memory_id = ?"
         val sql = """
             SELECT $MEMORY_HIT_COLUMNS, m.updated_at_ms, m.entry_json FROM memories m
-            WHERE (m.expires_at_ms IS NULL OR m.expires_at_ms > ?) $tierFilter ORDER BY m.updated_at_ms DESC
+            WHERE (m.expires_at_ms IS NULL OR m.expires_at_ms > ?) $tierFilter $idFilter ORDER BY m.updated_at_ms DESC
         """.trimIndent()
-        connection.prepare(sql).use { stmt ->
+        return connection.prepare(sql).use { stmt ->
             stmt.bindLong(1, nowMs)
             if (tier != null) stmt.bindText(2, tier.name)
+            if (id != null) stmt.bindText(if (tier == null) 2 else 3, id)
             val out = ArrayList<MemoryEntry>()
             while (stmt.step()) {
                 val hit = readMemoryHit(stmt)
@@ -1400,6 +1468,7 @@ class MilocoStore private constructor(
         audioRefId: String? = null,
         audioDurationMs: Long = 0L,
         audioTranscriptHint: String? = null,
+        usedPrivateContext: Boolean = false,
     ): SessionTurnEntry = dbMutex.withLock {
         var seq = 0L
         val toolJson = if (toolExchanges.isNotEmpty()) {
@@ -1412,8 +1481,8 @@ class MilocoStore private constructor(
                 """
                 INSERT INTO session_turns (
                     episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                    tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint, used_private_context
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, episodeId)
@@ -1427,6 +1496,7 @@ class MilocoStore private constructor(
                 if (audioRefId != null) stmt.bindText(9, audioRefId) else stmt.bindNull(9)
                 stmt.bindLong(10, audioDurationMs)
                 if (audioTranscriptHint != null) stmt.bindText(11, audioTranscriptHint) else stmt.bindNull(11)
+                stmt.bindLong(12, if (usedPrivateContext) 1L else 0L)
                 stmt.step()
             }
             connection.prepare("SELECT last_insert_rowid()").use { stmt ->
@@ -1447,6 +1517,7 @@ class MilocoStore private constructor(
             audioRefId = audioRefId,
             audioDurationMs = audioDurationMs,
             audioTranscriptHint = audioTranscriptHint,
+            usedPrivateContext = usedPrivateContext,
         )
     }
 
@@ -1454,7 +1525,7 @@ class MilocoStore private constructor(
         connection.prepare(
             """
             SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                   tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint
+                   tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint, used_private_context
             FROM session_turns
             ORDER BY turn_seq ASC
             """.trimIndent(),
@@ -1481,6 +1552,7 @@ class MilocoStore private constructor(
                         audioRefId = if (stmt.isNull(9)) null else stmt.getText(9),
                         audioDurationMs = stmt.getLong(10),
                         audioTranscriptHint = if (stmt.isNull(11)) null else stmt.getText(11),
+                        usedPrivateContext = stmt.getLong(12) != 0L,
                     ),
                 )
             }
@@ -1570,6 +1642,9 @@ class MilocoStore private constructor(
         nowMs: Long = System.currentTimeMillis(),
         includeAdultOnly: Boolean = true,
         includeEpisodeArchives: Boolean = true,
+        includeConsumedWorking: Boolean = true,
+        includeWorking: Boolean = true,
+        roomId: String? = null,
     ): List<MemorySearchHit> = dbMutex.withLock {
         val normalizedQuery = transformCjkFtsQuery(query)
         connection.prepare(
@@ -1580,6 +1655,9 @@ class MilocoStore private constructor(
               AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?)
               AND (? = 1 OR m.adult_only = 0)
               AND (? = 1 OR m.category <> 'EPISODE_ARCHIVE')
+              AND (? = 1 OR m.tier <> 'WORKING' OR m.consolidated_by_dreaming_at_ms IS NULL)
+              AND (? = 1 OR m.tier <> 'WORKING')
+              AND (m.room_id IS NULL OR m.room_id = COALESCE(?, m.room_id))
             LIMIT ?
             """.trimIndent(),
         ).use { stmt ->
@@ -1587,7 +1665,10 @@ class MilocoStore private constructor(
             stmt.bindLong(2, nowMs)
             stmt.bindLong(3, if (includeAdultOnly) 1L else 0L)
             stmt.bindLong(4, if (includeEpisodeArchives) 1L else 0L)
-            stmt.bindLong(5, limit.toLong())
+            stmt.bindLong(5, if (includeConsumedWorking) 1L else 0L)
+            stmt.bindLong(6, if (includeWorking) 1L else 0L)
+            if (roomId.isNullOrBlank()) stmt.bindNull(7) else stmt.bindText(7, roomId)
+            stmt.bindLong(8, limit.toLong())
             val out = ArrayList<MemorySearchHit>()
             while (stmt.step()) out.add(readMemoryHit(stmt))
             out
@@ -1691,7 +1772,7 @@ class MilocoStore private constructor(
             for (mem in payload.memories) {
                 upsertMemoryEntryRaw(mem)
             }
-            classifyLegacyEpisodeArchivesRaw()
+            classifyLegacyWorkingNotesRaw()
             for (rec in payload.recentOverrides) {
                 val recJson = json.encodeToString(OverrideRecord.serializer(), rec)
                 connection.prepare(
@@ -1752,6 +1833,46 @@ class MilocoStore private constructor(
 
     suspend fun getKvRaw(key: String): String? = dbMutex.withLock {
         readKvRaw(key)
+    }
+
+    suspend fun updateHouseholdProfile(
+        initial: HouseholdProfile = HouseholdProfile(),
+        transform: (HouseholdProfile) -> HouseholdProfile,
+    ): HouseholdProfile = dbMutex.withLock {
+        inTransaction {
+            val current = readHouseholdProfileRaw(initial)
+            transform(current).also { if (it != current) upsertKvRaw(KV_HOUSEHOLD_PROFILE, json.encodeToString(it)) }
+        }
+    }
+
+    private fun readHouseholdProfileRaw(initial: HouseholdProfile = HouseholdProfile()): HouseholdProfile =
+        readKvRaw(KV_HOUSEHOLD_PROFILE)?.let { json.decodeFromString<HouseholdProfile>(it) } ?: initial
+
+    suspend fun resolveDreamingSuggestion(suggestionId: String, action: String): DreamingReport? = dbMutex.withLock {
+        inTransaction {
+            val status = when (action) {
+                "ACCEPT" -> "ACCEPTED"
+                "DISMISS" -> "DISMISSED"
+                else -> return@inTransaction null
+            }
+            val report = readKvRaw(KV_LAST_DREAMING_REPORT)?.let { json.decodeFromString<DreamingReport>(it) }
+                ?: return@inTransaction null
+            val hint = report.profileSuggestions.singleOrNull { it.suggestionId == suggestionId } ?: return@inTransaction null
+            if (hint.status != "PENDING") return@inTransaction report.takeIf { hint.status == status }
+            if (action == "ACCEPT") {
+                val profile = readHouseholdProfileRaw()
+                val member = profile.members.singleOrNull {
+                    if (hint.memberId != null) it.id == hint.memberId else it.name == hint.memberName
+                } ?: return@inTransaction null
+                val next = member.copy(preferences = (member.preferences + hint.suggestedTrait).distinct())
+                upsertKvRaw(KV_HOUSEHOLD_PROFILE, json.encodeToString(profile.copy(
+                    members = profile.members.map { if (it.id == member.id) next else it },
+                )))
+            }
+            report.copy(profileSuggestions = report.profileSuggestions.map {
+                if (it.suggestionId == suggestionId) it.copy(status = status) else it
+            }).also { upsertKvRaw(KV_LAST_DREAMING_REPORT, json.encodeToString(it)) }
+        }
     }
 
     private fun readKvRaw(key: String): String? =

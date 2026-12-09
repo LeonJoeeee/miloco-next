@@ -186,6 +186,8 @@ data class HouseholdMemberProfile(
     val relationTag: String = "",
     val appearanceNotes: String = "",
     val referencePhotoId: String? = null,
+    /** Owner-accepted Dreaming suggestions, visible to authenticated adult chat. */
+    val preferences: List<String> = emptyList(),
 )
 
 @Serializable

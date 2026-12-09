@@ -62,6 +62,7 @@ import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.HomeScene
 import com.miloco.core.domain.HouseholdProfile
 import com.miloco.core.domain.HouseholdWeatherSnapshot
+import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MiHomeRuleProposal
@@ -110,7 +111,7 @@ fun MiSmartTabScreen(
     onCancelActiveWatch: (String) -> Unit,
     onAcceptProposal: (MiHomeRuleProposal) -> Unit,
     onDismissProposal: (MiHomeRuleProposal) -> Unit,
-    onConsolidateHabitsNow: () -> Unit,
+    dreamingCard: @Composable () -> Unit,
     onAddHouseRule: (String) -> Unit,
     onInspectMemory: (MemoryEntry) -> Unit,
     onSaveProfile: (HouseholdProfile) -> Unit,
@@ -361,11 +362,6 @@ fun MiSmartTabScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-                if (subPage == SmartSubPage.RULES_AND_MEMORIES && patrolCount > 0) {
-                    TextButton(onClick = onConsolidateHabitsNow) {
-                        Text("从记录整理", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MiColors.Brand)
-                    }
                 }
             }
         }
@@ -656,6 +652,7 @@ fun MiSmartTabScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    item(key = "dreaming_report") { dreamingCard() }
                     if (!hasAnything) {
                         item(key = "rules_empty") {
                             MiGroupCard {
@@ -747,6 +744,7 @@ fun MiSmartTabScreen(
                                         MiListRow(
                                             title = mem.content,
                                             subtitle = if (mem.tier == MemoryTier.OVERRIDE_CONSTRAINT) "纠偏约束 · 已生效" else "已生效",
+                                            trailingContent = { MemoryBadges(mem) },
                                             onClick = { onInspectMemory(mem) },
                                         )
                                     }
@@ -769,6 +767,7 @@ fun MiSmartTabScreen(
                                         MiListRow(
                                             title = mem.content,
                                             subtitle = obsInfo,
+                                            trailingContent = { MemoryBadges(mem) },
                                             onClick = { onInspectMemory(mem) },
                                         )
                                     }
@@ -845,6 +844,22 @@ fun MiSmartTabScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun MemoryBadges(memory: MemoryEntry) {
+    val category = when (memory.category) {
+        MemoryCategory.USER_PREFERENCE -> "成员偏好"
+        MemoryCategory.ROOM_HABIT -> "房间习惯"
+        MemoryCategory.HOUSEHOLD_SCHEDULE -> "家庭日程"
+        MemoryCategory.HOUSEHOLD_RULE -> "家规"
+        MemoryCategory.EPISODE_ARCHIVE -> "会话归档"
+        MemoryCategory.GENERAL -> "一般记忆"
+    }
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        CapabilityBadgeChip(category, active = false)
+        if (memory.adultOnly) CapabilityBadgeChip("仅成年App", active = true)
     }
 }
 

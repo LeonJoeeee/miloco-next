@@ -1005,7 +1005,10 @@ object HostRuntime {
 
     suspend fun saveHouseholdProfile(profile: HouseholdProfile) {
         val st = store ?: _engineFlow.value?.store ?: return
-        st.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, profile)
+        st.updateHouseholdProfile { current ->
+            val members = current.members.associateBy { it.id }
+            profile.copy(members = profile.members.map { it.copy(preferences = members[it.id]?.preferences.orEmpty()) })
+        }
     }
 
     suspend fun setHomeLocationByCityQuery(cityQuery: String): Pair<HouseholdProfile, HouseholdWeatherSnapshot?> =

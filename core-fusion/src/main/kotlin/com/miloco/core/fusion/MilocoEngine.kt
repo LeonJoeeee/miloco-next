@@ -19,6 +19,9 @@ import com.miloco.core.domain.GateModel
 import com.miloco.core.domain.HomeDriver
 import com.miloco.core.domain.HomeScene
 import com.miloco.core.domain.HostRunState
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
+import com.miloco.core.domain.LivingSituationState
+import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.HouseMode
 import com.miloco.core.domain.HouseholdRoster
 import com.miloco.core.domain.LiveButlerProgress
@@ -346,6 +349,16 @@ class MilocoEngine private constructor(
     fun isPerceptionPaused(): Boolean = perceptionPausedFlag
 
     fun currentPerceptionGeneration(): Long = perceptionGenerationCounter.get()
+
+    suspend fun saveSilentObservationIfCurrent(
+        entry: MemoryEntry, situationKey: String, situation: LivingSituationState,
+        expectedEpoch: Long, expectedPerceptionGeneration: Long,
+    ): Boolean = stateMutex.withLock {
+        if (perceptionPausedFlag || blackboard.homeEpoch != expectedEpoch ||
+            currentPerceptionGeneration() != expectedPerceptionGeneration) return@withLock false
+        store.saveSilentObservation(entry, situationKey, situation)
+        true
+    }
 
     fun currentThermalStage(): ThermalStage = cachedThermalStage
 
@@ -2438,21 +2451,24 @@ class MilocoEngine private constructor(
             val newEpoch = maxOf(blackboard.homeEpoch, p.homeEpoch) + 1L
             val effectiveKvDeletes = buildSet {
                 addAll(extraKvDeletes)
+                add(KV_LAST_DREAMING_REPORT)
                 if ("household_profile_v1" !in extraKvRaw) add("household_profile_v1")
                 if (blackboard.topology.homeId != p.topology.homeId && "lan_camera_snapshot_urls" !in extraKvRaw) {
                     add("lan_camera_snapshot_urls")
                 }
             }
-            val (localLatestSeq, newInstanceId) = store.commitSnapshotImport(
-                payload = p,
-                newHomeEpoch = newEpoch,
-                extraKvRaw = extraKvRaw,
-                extraKvDeletes = effectiveKvDeletes,
-                scheduledReminders = scheduledReminders,
-                semanticWatches = semanticWatches,
-                legacyMaskedCameraIds = legacyMaskedCameraIds,
-                nowMs = nowMs,
-            )
+            val (localLatestSeq, newInstanceId) = store.withStableHousehold {
+                store.commitSnapshotImport(
+                    payload = p,
+                    newHomeEpoch = newEpoch,
+                    extraKvRaw = extraKvRaw - KV_LAST_DREAMING_REPORT,
+                    extraKvDeletes = effectiveKvDeletes,
+                    scheduledReminders = scheduledReminders,
+                    semanticWatches = semanticWatches,
+                    legacyMaskedCameraIds = legacyMaskedCameraIds,
+                    nowMs = nowMs,
+                )
+            }
 
             perceptionGenerationCounter.incrementAndGet()
             purgeSessionPcm()

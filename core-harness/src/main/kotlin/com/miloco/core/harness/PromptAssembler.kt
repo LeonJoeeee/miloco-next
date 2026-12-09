@@ -17,6 +17,7 @@ import com.miloco.core.domain.HouseholdProfile
 import com.miloco.core.domain.HouseholdWeatherSnapshot
 import com.miloco.core.domain.LivingSituationState
 import com.miloco.core.domain.MemberRole
+import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.MemorySourceKind
 import com.miloco.core.domain.MemoryTier
@@ -46,6 +47,7 @@ data class AssembledPrompt(
     val historyPreview: String = "",
     /** Inclusive index of the last persistent message. The live USER delta starts at the next index. */
     val persistentPrefixEndMessageIndex: Int = 0,
+    val usedPrivateContext: Boolean = false,
 )
 
 /**
@@ -154,7 +156,7 @@ object PromptAssembler {
         disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
         callerRole: MemberRole = MemberRole.ADMIN,
     ): StaticLayer1Parts {
-        val publicMemories = memories.filterNot { it.adultOnly }
+        val publicMemories = memories.filterNot { it.adultOnly || it.category == MemoryCategory.EPISODE_ARCHIVE }
         val constraints = publicMemories
             .filter { it.tier == MemoryTier.OVERRIDE_CONSTRAINT }
             .sortedBy { it.memoryId }
@@ -164,6 +166,7 @@ object PromptAssembler {
         val confirmedHabits = publicMemories
             .filter { it.tier == MemoryTier.CONFIRMED && it.sourceKind != MemorySourceKind.USER_TOLD }
             .sortedBy { it.memoryId }
+            .take(20)
 
         val roomsSorted = world.topology.rooms.sortedBy { it.id }
         val camerasSorted = world.topology.cameras.sortedBy { it.id }
@@ -268,7 +271,14 @@ object PromptAssembler {
                     appendLine("- (暂无已确认日常默契)")
                 } else {
                     for (h in confirmedHabits) {
-                        appendLine("- [${h.memoryId}] ${h.content}")
+                        val label = when (h.category) {
+                            MemoryCategory.USER_PREFERENCE -> listOfNotNull("成员偏好", h.subjectName).joinToString("·")
+                            MemoryCategory.ROOM_HABIT -> listOfNotNull("房间习惯", h.roomId?.let { world.topology.roomName(it) }).joinToString("·")
+                            MemoryCategory.HOUSEHOLD_SCHEDULE -> "家庭日程"
+                            MemoryCategory.HOUSEHOLD_RULE -> "家庭规则"
+                            else -> "日常默契"
+                        }
+                        appendLine("- [$label] [${h.memoryId}] ${h.content}")
                     }
                 }
                 appendLine("</established_routines>")
@@ -364,7 +374,7 @@ object PromptAssembler {
         val replayTurns = when {
             !callerRole.canApproveIrreversible -> emptyList()
             inputChannel.isAppChat -> priorSessionTurns
-            else -> priorSessionTurns.filterNot { it.hasPrivateMemoryRecall || it.hasExplicitPrivateInstruction }
+            else -> priorSessionTurns.filterNot { it.hasPrivateMemoryContext || it.hasExplicitPrivateInstruction }
         }
         val historyForChannel = replayTurns.map { turn ->
             val hasApprovalReceipt = turn.toolExchanges.any { containsAppApprovalGuidance(it.resultSummary) }
@@ -440,7 +450,18 @@ object PromptAssembler {
 
         val persistentPrefixEnd = out.lastIndex
         val visibleSituation = livingSituation.takeIf { callerRole.canApproveIrreversible }
-        val liveSitBlock = visibleSituation?.renderForPrompt(nowMs, includePrivateConversations = inputChannel.isAppChat).orEmpty()
+        val privateAppChat = callerRole.canApproveIrreversible && inputChannel.isAppChat
+        val liveSitBlock = visibleSituation?.renderForPrompt(nowMs, includePrivateConversations = privateAppChat).orEmpty()
+        val privateMemory = if (privateAppChat) buildString {
+            val active = memories.filter { (it.expiresAtMs ?: Long.MAX_VALUE) > nowMs && it.category != MemoryCategory.EPISODE_ARCHIVE }
+            val confirmed = active.filter { it.tier == MemoryTier.CONFIRMED && it.adultOnly }
+            val working = active.filter { it.tier == MemoryTier.WORKING && it.consolidatedByDreamingAtMs == null &&
+                (sourceRoomId == null || it.roomId == null || it.roomId == sourceRoomId) }.sortedByDescending { it.updatedAtMs }.take(8)
+            for (e in confirmed + working) appendLine("- [${e.tier} ${e.memoryId}] ${e.content}")
+            for (member in householdProfile?.members.orEmpty()) {
+                for (trait in member.preferences) appendLine("- ${member.name}：$trait")
+            }
+        }.trimEnd() else ""
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
         val fullTimeLabel = ChineseCalendarHelper.formatDateTimeWithLunar(nowMs, householdZone)
@@ -576,6 +597,10 @@ object PromptAssembler {
                 )
             }
             if (liveSitBlock.isNotBlank()) appendLine(liveSitBlock)
+            if (privateMemory.isNotEmpty()) {
+                appendLine("【成年住户 App 私密记忆】")
+                appendLine(privateMemory)
+            }
             if (callerRole.canApproveIrreversible) {
                 val enabledScheds = activeSchedules.filter { it.enabled }.take(8)
                 if (enabledScheds.isNotEmpty()) {
@@ -709,6 +734,10 @@ object PromptAssembler {
             historyTurnCount = historyForChannel.size,
             historyPreview = historyPreviewStr,
             persistentPrefixEndMessageIndex = persistentPrefixEnd,
+            usedPrivateContext = privateAppChat && (privateMemory.isNotEmpty() ||
+                visibleSituation?.pruneExpired(nowMs)?.conversationNotes?.isNotEmpty() == true ||
+                handoverBriefing?.adultAppOnlyNotes?.isNotBlank() == true ||
+                replayTurns.any { it.hasPrivateMemoryContext || it.hasExplicitPrivateInstruction }),
         )
     }
 

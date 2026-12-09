@@ -1,6 +1,7 @@
 package com.miloco.core.server
 
 import com.miloco.core.domain.CommandOutcome
+import com.miloco.core.domain.DreamingReport
 import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.HomeScene
 import com.miloco.core.domain.MemberRole
@@ -21,6 +22,7 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -73,6 +75,8 @@ class MilocoPinnedCompanionClient(
     private val httpClient: OkHttpClient = HostSecurityManager.buildPinnedOkHttpClient(credentials.certFp),
 ) {
     private val baseUrl = credentials.hostBaseUrl.trim().trimEnd('/')
+    // Model-backed requests may use the engine's full two-minute inference budget.
+    private val inferenceClient by lazy { httpClient.newBuilder().readTimeout(3, TimeUnit.MINUTES).build() }
 
     suspend fun fetchOverview(): OverviewStatus {
         val raw = getJson("/api/overview")
@@ -82,6 +86,18 @@ class MilocoPinnedCompanionClient(
     suspend fun fetchWorld(): WorldSummaryView {
         val raw = getJson("/api/world")
         return MilocoStore.json.decodeFromString(WorldSummaryView.serializer(), raw)
+    }
+
+    suspend fun fetchDreamingReport(): DreamingReport =
+        MilocoStore.json.decodeFromString<DreamingReport>(getJson("/api/dreaming/last"))
+
+    suspend fun runDreaming(): DreamingReport =
+        MilocoStore.json.decodeFromString<DreamingReport>(postJson("/api/dreaming/run", "{}", inferenceClient))
+
+    suspend fun resolveDreamingSuggestion(suggestionId: String, action: String): DreamingReport {
+        val id = java.net.URLEncoder.encode(suggestionId, "UTF-8").replace("+", "%20")
+        val body = MilocoStore.json.encodeToString(DreamingSuggestionActionRequest.serializer(), DreamingSuggestionActionRequest(action))
+        return MilocoStore.json.decodeFromString<DreamingReport>(postJson("/api/dreaming/suggestions/$id/resolve", body))
     }
 
     suspend fun fetchScenes(): List<HomeScene> {
@@ -147,7 +163,7 @@ class MilocoPinnedCompanionClient(
 
     suspend fun askButler(requestText: String): EpisodeRecord {
         val body = MilocoStore.json.encodeToString(ButlerAskRequest.serializer(), ButlerAskRequest(requestText))
-        val raw = postJson("/api/butler/ask", body)
+        val raw = postJson("/api/butler/ask", body, inferenceClient)
         return MilocoStore.json.decodeFromString(EpisodeRecord.serializer(), raw)
     }
 
@@ -202,13 +218,13 @@ class MilocoPinnedCompanionClient(
         return body
     }
 
-    private suspend fun postJson(path: String, jsonBody: String): String {
+    private suspend fun postJson(path: String, jsonBody: String, client: OkHttpClient = httpClient): String {
         val req = Request.Builder()
             .url("$baseUrl$path")
             .header("Authorization", "Bearer ${credentials.bearerToken}")
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        val (code, body) = executeOkHttpAsync(httpClient, req)
+        val (code, body) = executeOkHttpAsync(client, req)
         if (code !in 200..299) {
             throw IllegalStateException(extractErrorMessage(code, body))
         }

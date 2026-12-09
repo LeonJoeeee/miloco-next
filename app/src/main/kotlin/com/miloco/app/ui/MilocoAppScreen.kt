@@ -106,6 +106,7 @@ import com.miloco.core.domain.DeviceCommand
 import com.miloco.core.domain.DeviceInfo
 import com.miloco.core.domain.DisturbanceSensitivity
 import com.miloco.core.domain.DriverAuthHealthState
+import com.miloco.core.domain.DreamingReport
 import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.FusedContextPacket
 import com.miloco.core.domain.HandoverBriefing
@@ -114,6 +115,7 @@ import com.miloco.core.domain.HostRunState
 import com.miloco.core.domain.HouseMode
 import com.miloco.core.domain.HouseholdProfile
 import com.miloco.core.domain.HouseholdWeatherSnapshot
+import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
 import com.miloco.core.domain.LlmHealthState
 import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.MemoryEntry
@@ -213,6 +215,7 @@ fun MilocoAppRoot(
     val themeMode by HostRuntime.themeModeFlow.collectAsState()
     MiHomeTheme(themeMode = themeMode) {
         val scope = rememberCoroutineScope()
+        val dreaming = remember(engine, harness) { DreamingCardState(scope) }
         val context = LocalContext.current
         val lifecycleOwner = LocalLifecycleOwner.current
         val snackbarHostState = remember { SnackbarHostState() }
@@ -2197,16 +2200,26 @@ fun MilocoAppRoot(
                                         refreshSnapshot()
                                     }
                                 },
-                                onConsolidateHabitsNow = {
-                                    val h = HostRuntime.harnessFlow.value ?: harness ?: return@MiSmartTabScreen
-                                    scope.launch {
-                                        runCatching { h.dreamingJob.runConsolidationNow() }
-                                            .onSuccess { report ->
-                                                refreshSnapshot()
-                                                toast("整理完成：提炼 ${report.promotedConfirmedIds.size} 条习惯")
-                                            }
-                                            .onFailure { toast(it.message ?: "整理失败") }
-                                    }
+                                dreamingCard = {
+                                    MiDreamingReportCard(
+                                        state = dreaming,
+                                        role = MemberRole.ADMIN,
+                                        foreground = isActivityInForeground,
+                                        loadReport = {
+                                            val eng = HostRuntime.engineFlow.value ?: engine ?: error("家庭主机尚未就绪")
+                                            withContext(Dispatchers.IO) { eng.store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT) }
+                                        },
+                                        runDreaming = {
+                                            val h = HostRuntime.harnessFlow.value ?: harness ?: error("家庭主机尚未就绪")
+                                            withContext(Dispatchers.IO) { h.runManualDreaming(triggerSource = "MANUAL_API") }
+                                        },
+                                        resolveSuggestion = { id, action ->
+                                            val h = HostRuntime.harnessFlow.value ?: harness ?: error("家庭主机尚未就绪")
+                                            withContext(Dispatchers.IO) { h.resolveDreamingSuggestion(id, action) }
+                                        },
+                                        onToast = ::toast,
+                                        onChanged = { refreshSnapshot() },
+                                    )
                                 },
                                 onAddHouseRule = { ruleText ->
                                     val h = HostRuntime.harnessFlow.value ?: harness

@@ -233,15 +233,16 @@ class WeatherService(
             abs(curLon - longitude) > 0.02 ||
             current.locationCity != city
         val nextProfile = if (geoChanged || current.locationSource.isBlank()) {
-            current.copy(
-                locationCity = city,
-                locationDistrict = district,
-                locationLatitude = latitude,
-                locationLongitude = longitude,
-                locationTimezone = current.locationTimezone.ifBlank { "Asia/Shanghai" },
-                locationSource = "miot_home",
-            ).also {
-                runCatching { store.setKv(ButlerHarness.KV_HOUSEHOLD_PROFILE, it) }
+            store.updateHouseholdProfile { latest ->
+                if (latest.locationSource == "manual" && latest.hasLocationConfigured()) latest else latest.copy(
+                    locationCity = city,
+                    locationDistrict = district,
+                    locationLatitude = latitude,
+                    locationLongitude = longitude,
+                    locationTimezone = latest.locationTimezone.ifBlank { "Asia/Shanghai" },
+                    locationSource = "miot_home",
+                )
+            }.also {
                 if (geoChanged) runCatching { store.deleteKv(KV_HOUSEHOLD_WEATHER) }
             }
         } else {
@@ -301,19 +302,11 @@ class WeatherService(
             // Re-read the latest HouseholdProfile before saving geocoded coordinates and merge ONLY location fields
             // (conditional on the city/district query still matching) so a concurrent profile edit is never clobbered!
             runCatching {
-                val latestProfile = store.getKv<HouseholdProfile>(ButlerHarness.KV_HOUSEHOLD_PROFILE) ?: profile
-                val latestQuery = listOf(latestProfile.locationCity, latestProfile.locationDistrict)
-                    .filter { it.isNotBlank() }
-                    .joinToString(" ")
-                if (latestQuery == query && latestProfile.locationLatitude == null && latestProfile.locationLongitude == null) {
-                    store.setKv(
-                        ButlerHarness.KV_HOUSEHOLD_PROFILE,
-                        latestProfile.copy(
-                            locationLatitude = resolvedLat,
-                            locationLongitude = resolvedLon,
-                            locationTimezone = resolvedTz,
-                        ),
-                    )
+                store.updateHouseholdProfile(initial = profile) { latest ->
+                    val latestQuery = listOf(latest.locationCity, latest.locationDistrict).filter { it.isNotBlank() }.joinToString(" ")
+                    if (latestQuery == query && latest.locationLatitude == null && latest.locationLongitude == null) {
+                        latest.copy(locationLatitude = resolvedLat, locationLongitude = resolvedLon, locationTimezone = resolvedTz)
+                    } else latest
                 }
             }
         }

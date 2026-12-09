@@ -1738,6 +1738,14 @@ body.keyboard-open .main-nav {
 .mem-pill.l1 { background: var(--accent-soft); color: var(--accent); }
 .mem-pill.override { background: var(--danger-soft); color: var(--danger); }
 .mem-pill.cand { background: var(--light-soft); color: var(--light-on); }
+.mem-pill.category { background: var(--code-bg); color: var(--text-2); }
+.mem-pill.private { background: var(--cool-soft); color: var(--text); }
+.memory-badges {
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  margin: 4px 0;
+}
 
 .group-row-chevron {
   color: var(--text-3);
