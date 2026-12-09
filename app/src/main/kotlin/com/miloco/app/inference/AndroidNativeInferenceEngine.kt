@@ -79,5 +79,17 @@ class AndroidNativeInferenceEngine(
     override fun completeLocal(prompt: String, thermalStage: ThermalStage): String? =
         delegate.completeLocal(prompt, thermalStage)
 
+    override fun completeLocalMultimodal(
+        prompt: String,
+        imageJpegs: List<ByteArray>,
+        audioPcm16k: ByteArray?,
+        thermalStage: ThermalStage,
+    ): String? = delegate.completeLocalMultimodal(
+        prompt = prompt,
+        imageJpegs = imageJpegs,
+        audioPcm16k = audioPcm16k,
+        thermalStage = thermalStage,
+    )
+
     override fun close() = delegate.close()
 }

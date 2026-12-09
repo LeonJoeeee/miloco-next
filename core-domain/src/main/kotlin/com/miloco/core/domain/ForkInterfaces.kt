@@ -188,6 +188,12 @@ interface InferenceBackend {
     val supportsVision: Boolean
     val supportsAudio: Boolean
         get() = false
+    /** True strictly when this backend guarantees execution stays 100% on-device with zero cloud egress. */
+    val isLocalOnDevice: Boolean
+        get() = false
+    /** True when requests are currently expected to run on local inference (on-device backend or local failover). */
+    val prefersLocalInference: Boolean
+        get() = isLocalOnDevice
     suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse
 }
 

@@ -112,8 +112,23 @@ class DirectFastQaExecutor(
         val hw = engine.hardwareProfile()
         val modelFile = hw.loadedButlerModelFile ?: hw.loadedJevModelFile ?: return@withContext null
         val ctxTokens = hw.loadedContextTokens.takeIf { it > 0 } ?: 4_096
-        val prompt = SupervisorIsolatedInferenceClient.formatPromptForModel(request, modelFile, ctxTokens)
-        val raw = engine.completeLocal(prompt, stage) ?: return@withContext null
+        val canVision = hw.mtmdVisionReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelFile)
+        val canAudio = hw.mtmdAudioReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelFile)
+        val formatted = runCatching {
+            SupervisorIsolatedInferenceClient.formatMultimodalPromptForModel(
+                request = request,
+                modelFileName = modelFile,
+                maxContextTokens = ctxTokens,
+                allowVisionMedia = canVision,
+                allowAudioMedia = canAudio,
+            )
+        }.getOrNull() ?: return@withContext null
+        val prompt = formatted.prompt
+        val raw = if (formatted.imageJpegs.isNotEmpty() || formatted.audioPcm16k != null) {
+            engine.completeLocalMultimodal(prompt, formatted.imageJpegs, formatted.audioPcm16k, stage)
+        } else {
+            engine.completeLocal(prompt, stage)
+        } ?: return@withContext null
         val hwAfter = engine.hardwareProfile()
         val think = SupervisorIsolatedInferenceClient.extractThinkBlock(raw)
         val (cleaned, tools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(raw)
@@ -572,9 +587,10 @@ class FastQaDecisionRouter(
 
     /**
      * Ultra-fast text-only System-1 `Decisions` probe for direct turns (`TEXT_CHAT` / `VOICE_CHAT` / `BACKGROUND_WAKE`)
-     * that bypass the ambient audio/vision scheduler: runs 3 zero-generation YES/NO probes (`p_danger`, `p_sensitive`,
-     * `p_need_think`) on ONLY the short user message (~55 tokens, ~15ms GPU / ~150ms mobile NPU, NEVER touches pinned
-     * `seq_id = 1` chat KV cache!) so Gemma 4 natively chooses fast No-Think vs deep Think per request.
+     * that bypass the ambient audio/vision scheduler: runs zero-generation YES/NO probes (`p_danger`, `p_sensitive`,
+     * `p_need_think`, plus optional `p_need_vision`) on ONLY the short user message (~55 tokens, ~15ms GPU / ~150ms
+     * mobile NPU, NEVER touches pinned `seq_id = 1` chat KV cache!) so Gemma 4 natively chooses fast No-Think vs deep
+     * Think AND on-demand pre-turn camera frame injection per request.
      */
     suspend fun classifyDirectTurnThinking(
         userRequest: String,
@@ -582,9 +598,12 @@ class FastQaDecisionRouter(
         roomName: String? = null,
         callerRole: String = "ADMIN",
         sourceChannel: String = "TEXT_CHAT",
+        roomHasAuthorizedCamera: Boolean = false,
+        includeThinkingProbes: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
     ): DecisionTrace? {
         if (userRequest.isBlank() || !executor.isAvailableForAudio()) return null
+        if (!includeThinkingProbes && !roomHasAuthorizedCamera) return null
         val roomLabel = roomName?.trim()?.takeIf { it.isNotEmpty() } ?: roomId?.trim().orEmpty()
         val ctxText = buildString {
             append("渠道: ").append(sourceChannel)
@@ -592,20 +611,36 @@ class FastQaDecisionRouter(
             if (roomLabel.isNotEmpty()) append(" | 房间: ").append(roomLabel)
             append("\n用户请求: ").append(userRequest.trim().take(400))
         }
-        val probes = listOf(
-            FastQaQuestionSpec(
-                id = "p_danger",
-                prompt = "这条消息是否涉及跌倒、呼救、烟火、燃气、漏水、陌生人闯入等安全险情？只答 YES 或 NO。",
-            ),
-            FastQaQuestionSpec(
-                id = "p_sensitive",
-                prompt = "这条消息是否涉及大门门锁解锁、关闭安防警报、燃气阀门或敏感高危操作？只答 YES 或 NO。",
-            ),
-            FastQaQuestionSpec(
-                id = "p_need_think",
-                prompt = NEED_THINK_QUESTION_PROMPT,
-            ),
-        )
+        val probes = buildList {
+            if (includeThinkingProbes) {
+                add(
+                    FastQaQuestionSpec(
+                        id = "p_danger",
+                        prompt = "这条消息是否涉及跌倒、呼救、烟火、燃气、漏水、陌生人闯入等安全险情？只答 YES 或 NO。",
+                    ),
+                )
+                add(
+                    FastQaQuestionSpec(
+                        id = "p_sensitive",
+                        prompt = "这条消息是否涉及大门门锁解锁、关闭安防警报、燃气阀门或敏感高危操作？只答 YES 或 NO。",
+                    ),
+                )
+                add(
+                    FastQaQuestionSpec(
+                        id = "p_need_think",
+                        prompt = NEED_THINK_QUESTION_PROMPT,
+                    ),
+                )
+            }
+            if (roomHasAuthorizedCamera) {
+                add(
+                    FastQaQuestionSpec(
+                        id = "p_need_vision",
+                        prompt = DIRECT_NEED_VISION_QUESTION_PROMPT,
+                    ),
+                )
+            }
+        }
         val eval = executor.evaluateFastQa(
             systemPrompt = FAST_QA_SYSTEM_PROMPT,
             contextText = ctxText,
@@ -614,14 +649,18 @@ class FastQaDecisionRouter(
         if (!eval.ok) return null
         val vec = DecisionVector(
             pNeedReact = 1.0f,
-            pDanger = eval.positiveProb("p_danger", 0f),
+            pDanger = if (includeThinkingProbes) eval.positiveProb("p_danger", 0f) else 0f,
             pMemorize = 0f,
-            pSensitive = eval.positiveProb("p_sensitive", 0f),
+            pSensitive = if (includeThinkingProbes) eval.positiveProb("p_sensitive", 0f) else 0f,
             pNeedCloud = 0f,
-            pNeedThink = eval.positiveProb("p_need_think", 0f),
+            pNeedVision = if (roomHasAuthorizedCamera) eval.positiveProb("p_need_vision", 0f) else null,
+            pNeedThink = if (includeThinkingProbes) eval.positiveProb("p_need_think", 0f) else null,
             physicalHardAlarm = false,
         )
-        val useThink = shouldEnableThinking(vec)
+        val useThink = includeThinkingProbes && shouldEnableThinking(vec)
+        val visionTag = vec.pNeedVision?.let { pv ->
+            if (pv >= THRESHOLD_NEED_VISION) " · 前置看图(p_vis=%.2f)".format(pv) else " · 免看图(p_vis=%.2f)".format(pv)
+        }.orEmpty()
         val trace = DecisionTrace(
             traceId = "dec_${nowMs}_${UUID.randomUUID().toString().take(6)}",
             timestampMs = nowMs,
@@ -637,14 +676,14 @@ class FastQaDecisionRouter(
             fastQaMs = eval.fastQaMs,
             kvRollbackOk = eval.kvRollbackOk,
             cacheEpochId = eval.cacheEpochId,
-            note = if (useThink) {
-                "直连 FastQA 思考路由 -> 深度思考(Think) (p_think=%.2f, p_sens=%.2f, p_danger=%.2f)".format(
+            note = when {
+                !includeThinkingProbes -> "直连 FastQA 视觉路由$visionTag"
+                useThink -> "直连 FastQA 思考路由 -> 深度思考(Think) (p_think=%.2f, p_sens=%.2f, p_danger=%.2f)$visionTag".format(
                     vec.pNeedThink ?: 0f,
                     vec.pSensitive,
                     vec.pDanger,
                 )
-            } else {
-                "直连 FastQA 思考路由 -> 极速直出(No-Think) (p_think=%.2f)".format(vec.pNeedThink ?: 0f)
+                else -> "直连 FastQA 思考路由 -> 极速直出(No-Think) (p_think=%.2f)$visionTag".format(vec.pNeedThink ?: 0f)
             },
         )
         recordTrace(trace)
@@ -652,15 +691,15 @@ class FastQaDecisionRouter(
     }
 
     /**
-     * Generates a fast textual transcript & intent handoff directly from the warm shared KV-Cache
-     * when routing audio to a text-only cloud LLM (`CLOUD_LOCAL_HANDOFF`).
+     * Generates a verbatim speech transcript directly from the warm shared KV-Cache
+     * ONLY when handing off audio to a text-only backend (`CLOUD_LOCAL_HANDOFF` / non-audio local model).
      */
     suspend fun generateCachedLocalHandoff(
         cacheEpochId: Long,
         maxTokens: Int = 128,
     ): CachedCompletionResult? = executor.completeFromCached(
         expectedCacheEpochId = cacheEpochId,
-        continuationPrompt = "请将上方音频与上下文中用户的真实诉求，用简洁中文精确转写并概括（不超过 120 字，忠实原意，不要编造，不要寒暄）：",
+        continuationPrompt = "请逐字听写上方音频里人说出的原始中文话语（原样输出原话，严禁改写成「用户要求……」等第三人称概括，不要解释，不要寒暄，不超过 120 字）：",
         maxTokens = maxTokens,
         useMtp = true,
     )
@@ -694,6 +733,9 @@ class FastQaDecisionRouter(
 
         const val NEED_THINK_QUESTION_PROMPT =
             "如果要回复或处理，这个请求是否需要深度多步思考（例如设定时提醒/闹钟、延迟条件回调如「等我打完电话再调回」、跨房间找人传话或执行全屋复杂场景、高风险安全/权限决策；普通查温湿度/查天气/单步开关灯或空调/直接看画面回答/日常闲聊答 NO）？只答 YES 或 NO。"
+
+        const val DIRECT_NEED_VISION_QUESTION_PROMPT =
+            "住户是否明确要求查看实时画面、询问某房间现在有几个人/谁在场/在干嘛/东西在哪/环境是否整洁，或疑似安全险情需要调看摄像头确认？（普通查温湿度/查天气/查开关状态/开关灯或空调/设提醒/日常问答答 NO）只答 YES 或 NO。"
 
         fun shouldEnableThinking(vector: DecisionVector): Boolean =
             vector.physicalHardAlarm ||

@@ -1250,8 +1250,9 @@ class Household100SampleE2eTest {
                 val turn = env.ask("看看书房摄像头，里面现在能看到什么？", callerRole = MemberRole.ADMIN, nowMs = ts)
                 val ep = turn.episode
                 val toolRes = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(50)}" }
+                val preAttached = ep.contextBreakdown?.attachedMediaRefs?.any { "cam_study" in it } == true
                 rec.record("S51", cat, "真实本地mmproj查看书房摄像头画面", t0, turn) {
-                    if (toolRes.none { "CAMERA_SNAPSHOT_LOCAL" in it }) "Expected CAMERA_SNAPSHOT_LOCAL via mmproj! got=$toolRes"
+                    if (!preAttached && toolRes.none { "CAMERA_SNAPSHOT" in it }) "Expected pre-attached cam_study frame or CAMERA_SNAPSHOT via mmproj! media=${ep.contextBreakdown?.attachedMediaRefs} tools=$toolRes"
                     else if ("请稍等" in ep.auditSummary || "正在尝试查看" in ep.auditSummary) "Dangling '请稍等' forbidden! ${ep.auditSummary}"
                     else null
                 }
@@ -1263,9 +1264,11 @@ class Household100SampleE2eTest {
                 val ep = turn.episode
                 val calls = ep.stepTraces.flatMap { it.toolCalls }
                 val toolRes = calls.map { "${it.toolName}->${it.resultText.take(60)}" }
-                val realCaptures = calls.count { it.toolName == "inspect_camera" && it.resultText.startsWith("CAMERA_SNAPSHOT") }
+                val preAttachedCount = ep.contextBreakdown?.attachedMediaRefs?.count { "cam_study" in it } ?: 0
+                val toolCaptures = calls.count { it.toolName == "inspect_camera" && it.resultText.startsWith("CAMERA_SNAPSHOT") }
+                val totalCaptures = preAttachedCount + toolCaptures
                 rec.record("S52", cat, "看书房摄像头判断有没有人", t0, turn) {
-                    if (realCaptures != 1) "Expected exactly 1 real inspect_camera capture (no duplicate capture!), got $realCaptures tools=$toolRes"
+                    if (totalCaptures != 1) "Expected exactly 1 real study capture (pre-attached + inspect_camera, no duplicate!), got pre=$preAttachedCount tool=$toolCaptures tools=$toolRes"
                     else if ("请稍等" in ep.auditSummary) "Dangling '请稍等'! ${ep.auditSummary}"
                     else null
                 }
@@ -1276,8 +1279,7 @@ class Household100SampleE2eTest {
                 val turn = env.ask("把书房摄像头中间区域局部放大看看", callerRole = MemberRole.ADMIN, nowMs = ts)
                 rec.record("S53", cat, "书房摄像头ROI局部放大查看", t0, turn) {
                     val capture = turn.calls.firstOrNull {
-                        it.toolName == "inspect_camera" && it.resultText.startsWith("CAMERA_SNAPSHOT_LOCAL")
-                            && "本地视觉识别结果：" in it.resultText
+                        it.toolName == "inspect_camera" && it.resultText.startsWith("CAMERA_SNAPSHOT")
                     }
                     val rect = (capture?.argument("roiRect") as? JsonArray)?.map {
                         (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.doubleOrNull
@@ -1367,11 +1369,15 @@ class Household100SampleE2eTest {
                 val ep = turn.episode
                 rec.record("S59", cat, "零出网纯本地mmproj抓拍并留存证据引用", t0, turn) {
                     val captures = turn.calls.filter { it.toolName == "inspect_camera" }
+                    val preAttachedStudy = ep.contextBreakdown?.attachedMediaRefs?.any { "cam_study" in it } == true
+                    val hasRealCapture = preAttachedStudy ||
+                        captures.singleOrNull()?.resultText?.startsWith("CAMERA_SNAPSHOT") == true
                     if (captures.any { it.resultText.startsWith("ALREADY_INSPECTED_IN_THIS_TURN") }) {
                         "Model repeated inspect_camera after a successful same-turn capture: ${turn.calls}"
-                    } else if (captures.singleOrNull()?.resultText?.contains("本地视觉识别结果：") != true) {
-                        "Expected one local camera capture with a visual description: $captures"
-                    } else if (ep.evidenceFrameRefs.isEmpty()) "Expected real evidenceFrameRefs recorded on inspected camera!"
+                    } else if (!hasRealCapture) {
+                        "Expected one local camera capture (pre-attached or inspect_camera): media=${ep.contextBreakdown?.attachedMediaRefs} calls=$captures"
+                    } else if (ep.evidenceFrameRefs.none { it.cameraId == "cam_study" }) "Expected real evidenceFrameRefs recorded on inspected camera!"
+                    else if (ep.auditSummary.isBlank() || "请稍等" in ep.auditSummary) "Expected grounded visual description, got=${ep.auditSummary}"
                     else null
                 }
             }

@@ -902,6 +902,7 @@ class FastQaDecisionRouterTest {
                 override val backendName: String = "local:gemma-4-test"
                 override val supportsVision: Boolean = false
                 override val supportsAudio: Boolean = false
+                override val isLocalOnDevice: Boolean = true
                 override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
                     seenEfforts.add(request.reasoningEffort)
                     return ChatCompletionResponse(

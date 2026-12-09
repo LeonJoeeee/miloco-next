@@ -6,6 +6,7 @@ import com.miloco.core.domain.ActuationRisk
 import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.classifyActuationRisk
 import com.miloco.core.domain.CameraSource
+import com.miloco.core.domain.CameraSpec
 import com.miloco.core.domain.ChatAudioAttachment
 import com.miloco.core.domain.ChatCompletionRequest
 import com.miloco.core.domain.ChatImageAttachment
@@ -536,8 +537,7 @@ class ButlerHarness(
                 } else if (!ready && stage == ThermalStage.NORMAL) {
                     ready = fastQaRouter.executor.refreshAvailability(allowThrottled = false)
                 }
-                val isLocalPrimary = llmBackend.backendName.startsWith("isolated-local") ||
-                    llmBackend.backendName.startsWith("local:")
+                val isLocalPrimary = llmBackend.prefersLocalInference
                 if (ready) {
                     processFastQaCycle(nowMs = System.currentTimeMillis())
                 } else if (hasPendingAudio) {
@@ -1056,6 +1056,14 @@ class ButlerHarness(
      *    `SEMANTIC_DANGER_CHECK`, `SILENT_NO_OP`, `SILENT_MEMORIZE`, `LOCAL_SHARED_KV`,
      *    `CLOUD_NATIVE_AUDIO`, or `CLOUD_LOCAL_HANDOFF`) while preserving all RBAC & verification invariants!
      */
+    private data class PreCapturedCameraFrame(
+        val cameraId: String,
+        val cameraName: String,
+        val jpegBytes: ByteArray,
+        val capturedAtMs: Long,
+        val cameraGenerationBefore: Long?,
+    )
+
     private sealed interface FastQaDispatchPlan {
         data class Done(val trace: DecisionTrace?) : FastQaDispatchPlan
         data class HandoffToAskButler(
@@ -1064,6 +1072,10 @@ class ButlerHarness(
             val roomId: String,
             val perceptionGenBefore: Long,
             val nowMs: Long,
+            val audioAttachment: ChatAudioAttachment? = null,
+            val preCapturedFrame: PreCapturedCameraFrame? = null,
+            val capturedLocalOnlyAudio: Boolean = false,
+            val capturedLocalOnlyImage: Boolean = false,
         ) : FastQaDispatchPlan
         data class HandoffToCloudNativeAudio(
             val router: FastQaDecisionRouter,
@@ -1128,14 +1140,18 @@ class ButlerHarness(
     private suspend fun executeFastQaPhaseTwo(plan: FastQaDispatchPlan): DecisionTrace? = when (plan) {
         is FastQaDispatchPlan.Done -> plan.trace
         is FastQaDispatchPlan.HandoffToAskButler -> {
-            askButler(
+            askButlerWithPreCapturedFrame(
                 userRequest = plan.userRequest,
                 callerRole = MemberRole.MEMBER,
                 nowMs = plan.nowMs,
                 inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                 sourceRoomId = plan.roomId,
+                audioAttachment = plan.audioAttachment,
                 expectedPerceptionGen = plan.perceptionGenBefore,
                 decisionTraceOverride = plan.trace,
+                preCapturedFrame = plan.preCapturedFrame,
+                capturedLocalOnlyAudio = plan.capturedLocalOnlyAudio,
+                capturedLocalOnlyImage = plan.capturedLocalOnlyImage,
             )
             plan.trace
         }
@@ -1279,6 +1295,8 @@ class ButlerHarness(
         }
 
         val camSource = cameraSource
+        var pulledCamSpec: CameraSpec? = null
+        var pulledCamGen: Long? = null
         val outcome = router.evaluateAndRoute(
             input = FastQaInputBundle(
                 contextText = bundle.renderedContextText,
@@ -1293,8 +1311,12 @@ class ButlerHarness(
                 inFollowUpWindow = inFollowUp,
                 isDirectUser = false,
             ),
-            egressPolicy = world.egressPolicy,
-            cloudSupportsAudio = llmBackend.supportsAudio,
+            egressPolicy = if (llmBackend.isLocalOnDevice) {
+                world.egressPolicy.copy(zeroEgress = true)
+            } else {
+                world.egressPolicy
+            },
+            cloudSupportsAudio = !llmBackend.isLocalOnDevice && llmBackend.supportsAudio,
             onDemandFramePuller = if (roomHasCamera && camSource != null) {
                 { rId ->
                     val cam = world.topology.cameras.firstOrNull {
@@ -1302,13 +1324,32 @@ class ButlerHarness(
                     } ?: world.topology.cameras.firstOrNull {
                         it.enabled && rId != null && rId in it.visibleRooms && !engine.isCameraShutterClosed(it.id)
                     } ?: roomCameras.firstOrNull()
-                    cam?.let { runCatching { camSource.captureSnapshot(it.id) }.getOrNull() }
+                    cam?.let { c ->
+                        val genBefore = keyframeDiskCache?.currentCameraGeneration(c.id)
+                        val bytes = runCatching { camSource.captureSnapshot(c.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                        if (bytes != null) {
+                            pulledCamSpec = c
+                            pulledCamGen = genBefore
+                        }
+                        bytes
+                    }
                 }
             } else {
                 null
             },
             nowMs = nowMs,
         )
+        val preCapturedPass2Frame = if (outcome.pulledOnDemandFrame != null && pulledCamSpec != null) {
+            PreCapturedCameraFrame(
+                cameraId = pulledCamSpec!!.id,
+                cameraName = pulledCamSpec!!.name,
+                jpegBytes = outcome.pulledOnDemandFrame,
+                capturedAtMs = nowMs,
+                cameraGenerationBefore = pulledCamGen,
+            )
+        } else {
+            null
+        }
 
         val trace = outcome.trace
         val vec = trace.vector
@@ -1525,12 +1566,42 @@ class ButlerHarness(
                     engine.commitGateOnlyCursor(bundle.toSeq)
                     return FastQaDispatchPlan.Done(trace)
                 }
-                // In pure-local mode (`!canSendText`) when FastQA itself detected a complex/tool-heavy request
-                // (weather / public lookup / camera / reminders / multi-step, `pNeedCloud >= 0.55`), and the primary
-                // System-2 backend is local, transcribe cleanly from warm KV and hand off to full 16-tool local System-2
-                // AFTER releasing `fastQaMutex` (preventing self-deadlock if System-2 invokes local `inspect_camera`!).
-                val isLocalSystem2 = llmBackend.backendName.startsWith("isolated-local") ||
-                    llmBackend.backendName.startsWith("local:")
+                val isLocalSystem2 = llmBackend.prefersLocalInference
+                // Fast-path A (Native Local Audio): strictly require `isLocalOnDevice && supportsAudio` so cloud
+                // failover during temporary backoff can NEVER drop raw audio at the attachment gate!
+                if (llmBackend.isLocalOnDevice &&
+                    trace.hasAudio &&
+                    llmBackend.supportsAudio &&
+                    consumedPcm != null &&
+                    consumedPcm.size >= 2
+                ) {
+                    if (!engine.isPerceptionPaused() &&
+                        engine.currentPerceptionGeneration() == perceptionGenBefore
+                    ) {
+                        val wavAttachment = FastQaDecisionRouter.buildCloudAudioAttachment(consumedPcm)
+                        val durSecs = "%.1f".format(wavAttachment.durationMs.coerceAtLeast(100L) / 1000.0)
+                        val roomLabel = world.topology.roomName(roomId)
+                        val voiceDisplayLabel = "🎤 ${roomLabel}现场语音 (${durSecs}s)"
+                        val escalatedTrace = trace.copy(
+                            cloudAudioMode = "local_gemma4_native_audio_direct",
+                            note = "${trace.note} -> 原始语音直通本地 System-2（零冗余转写）",
+                        )
+                        router.recordTrace(escalatedTrace)
+                        engine.commitGateOnlyCursor(bundle.toSeq)
+                        return FastQaDispatchPlan.HandoffToAskButler(
+                            trace = escalatedTrace,
+                            userRequest = voiceDisplayLabel,
+                            roomId = roomId,
+                            perceptionGenBefore = perceptionGenBefore,
+                            nowMs = nowMs,
+                            audioAttachment = wavAttachment,
+                            preCapturedFrame = preCapturedPass2Frame,
+                            capturedLocalOnlyAudio = !world.egressPolicy.canSendAudioAsr,
+                            capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                        )
+                    }
+                }
+                // Fallback B (Text-only local model without native audio): verbatim transcript handoff from warm KV.
                 if (isLocalSystem2 &&
                     trace.hasAudio &&
                     eval.kvRollbackOk
@@ -1557,6 +1628,8 @@ class ButlerHarness(
                             roomId = roomId,
                             perceptionGenBefore = perceptionGenBefore,
                             nowMs = nowMs,
+                            preCapturedFrame = preCapturedPass2Frame,
+                            capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
                         )
                     }
                 }
@@ -1640,6 +1713,8 @@ class ButlerHarness(
                         roomId = roomId,
                         perceptionGenBefore = perceptionGenBefore,
                         nowMs = nowMs,
+                        preCapturedFrame = preCapturedPass2Frame,
+                        capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
                     )
                 } else {
                     // Non-audio background observations (vision/IoT) MUST NOT acquire direct-user command authority!
@@ -2093,6 +2168,34 @@ class ButlerHarness(
         audioAttachment: ChatAudioAttachment? = null,
         expectedPerceptionGen: Long? = null,
         decisionTraceOverride: DecisionTrace? = null,
+    ): EpisodeRecord = askButlerWithPreCapturedFrame(
+        userRequest = userRequest,
+        callerRole = callerRole,
+        reasoningEffortOverride = reasoningEffortOverride,
+        nowMs = nowMs,
+        inputChannel = inputChannel,
+        sourceRoomId = sourceRoomId,
+        clientRequestId = clientRequestId,
+        audioAttachment = audioAttachment,
+        expectedPerceptionGen = expectedPerceptionGen,
+        decisionTraceOverride = decisionTraceOverride,
+        preCapturedFrame = null,
+    )
+
+    private suspend fun askButlerWithPreCapturedFrame(
+        userRequest: String,
+        callerRole: MemberRole = MemberRole.ADMIN,
+        reasoningEffortOverride: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        inputChannel: ButlerInputChannel = ButlerInputChannel.TEXT_CHAT,
+        sourceRoomId: String? = null,
+        clientRequestId: String? = null,
+        audioAttachment: ChatAudioAttachment? = null,
+        expectedPerceptionGen: Long? = null,
+        decisionTraceOverride: DecisionTrace? = null,
+        preCapturedFrame: PreCapturedCameraFrame? = null,
+        capturedLocalOnlyAudio: Boolean = false,
+        capturedLocalOnlyImage: Boolean = false,
     ): EpisodeRecord = runWithPriorityPreemption(TurnPriority.DIRECT_USER) {
         val slashResult = tryHandleSessionSlashCommand(
             rawRequest = userRequest,
@@ -2134,6 +2237,9 @@ class ButlerHarness(
             audioAttachment = audioAttachment,
             expectedPerceptionGen = expectedPerceptionGen,
             decisionTraceOverride = decisionTraceOverride,
+            preCapturedFrame = preCapturedFrame,
+            capturedLocalOnlyAudio = capturedLocalOnlyAudio,
+            capturedLocalOnlyImage = capturedLocalOnlyImage,
             nowMs = nowMs,
         )
         if (packet != null) {
@@ -2183,6 +2289,9 @@ class ButlerHarness(
         audioAttachment: ChatAudioAttachment? = null,
         expectedPerceptionGen: Long? = null,
         decisionTraceOverride: DecisionTrace? = null,
+        preCapturedFrame: PreCapturedCameraFrame? = null,
+        capturedLocalOnlyAudio: Boolean = false,
+        capturedLocalOnlyImage: Boolean = false,
         nowMs: Long,
     ): EpisodeRecord {
         memoryManager.syncOverrideConstraintsFromStore(nowMs)
@@ -2227,6 +2336,15 @@ class ButlerHarness(
         }
 
         val effectiveDirectPrompt = when {
+            inputChannel.isAmbientAudio && audioAttachment != null && !directUserRequest.isNullOrBlank() -> {
+                val trimmed = directUserRequest.trim()
+                if (trimmed.startsWith("【来自")) {
+                    trimmed
+                } else {
+                    val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
+                    "【来自${roomLabel}的现场原声指令（请直接聆听上方原始语音理解住户原话；若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；同房可见动作静默执行，查询/跨房/提醒调用 ask_via_speaker 在${roomLabel}简短口语回复）】"
+                }
+            }
             inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank() -> {
                 val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
                 "【来自${roomLabel}的现场语音指令（若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；请自主决定静默执行或调用 ask_via_speaker 在${roomLabel}简短口语回复）】\n${directUserRequest.trim()}"
@@ -2273,9 +2391,17 @@ class ButlerHarness(
         val messages = ArrayList<ChatMessage>(assembled.messages)
 
         val isPassiveObserver = inputChannel == ButlerInputChannel.PASSIVE_OBSERVER
+        val isLocalBackend = llmBackend.prefersLocalInference
+        val canAttachImagesDirectlyToLlm = llmBackend.supportsVision &&
+            (llmBackend.isLocalOnDevice || world.egressPolicy.canSendKeyframes)
+        val canAttachAudioDirectlyToLlm = llmBackend.supportsAudio &&
+            (llmBackend.isLocalOnDevice || world.egressPolicy.canSendAudioAsr)
+        // Bind capture-time local-only restrictions so flipping cloud egress ON mid-turn (or while queued!)
+        // can NEVER upload frames/audio that were captured/admitted strictly for on-device execution!
+        var forceNoCloudKeyframesForTurn = capturedLocalOnlyImage
+        var forceNoCloudAudioForTurn = capturedLocalOnlyAudio
         var proactiveFramesAttachedToLlm = false
-        if (llmBackend.supportsVision &&
-            world.egressPolicy.canSendKeyframes &&
+        if (canAttachImagesDirectlyToLlm &&
             preTurnEvidenceSnapshots.isNotEmpty() &&
             directUserRequest.isNullOrBlank()
         ) {
@@ -2287,6 +2413,9 @@ class ButlerHarness(
                 nowMs = nowMs,
             )
             proactiveFramesAttachedToLlm = messages.sumOf { it.images.size } > beforeImgCount
+            if (proactiveFramesAttachedToLlm && !world.egressPolicy.canSendKeyframes) {
+                forceNoCloudKeyframesForTurn = true
+            }
         }
         val preTurnFramesConsumed = proactiveFramesAttachedToLlm || visionCaptions.isNotEmpty() || directUserRequest.isNullOrBlank()
         if (isPassiveObserver && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
@@ -2299,8 +2428,11 @@ class ButlerHarness(
                 content = messages.last().content + "\n【被动情景归并模式】$observerPrompt",
             )
         }
-        if (audioAttachment != null && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
+        if (audioAttachment != null && canAttachAudioDirectlyToLlm && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
             messages[messages.lastIndex] = messages.last().copy(audio = audioAttachment)
+            if (!world.egressPolicy.canSendAudioAsr) {
+                forceNoCloudAudioForTurn = true
+            }
         }
 
         var cameraInspectionsUsed = 0
@@ -2319,52 +2451,61 @@ class ButlerHarness(
             _liveProgressFlow.value = progress
             engine.emitButlerProgressWs(progress, clientRequestId)
         }
-        // Resolve effective reasoning effort:
+        // Resolve effective reasoning effort & on-demand ephemeral pre-turn vision injection:
         // 1. SAFETY priority ALWAYS uses "high" (never downgraded);
         // 2. Per-turn Engineering Mode override (none/low/medium/high/xhigh/max) takes precedence;
         // 3. Otherwise honor configured preference:
         //    - Cloud "auto": low on direct chat / high on background patrol;
         //    - Local GGUF "auto": delegate to System-1 `Decisions` (`p_need_think`, `p_sensitive`, `p_danger`) so
-        //      simple daily queries/actuation run native Gemma 4 No-Think ("low", ~3-5s on phone) while complex
-        //      scheduling/watches/multi-step/sensitive turns automatically activate native `<|think|>` ("medium")!
-        val isLocalBackend = llmBackend.backendName.startsWith("isolated-local") || llmBackend.backendName.startsWith("local:")
+        //      simple daily queries/actuation run native Gemma 4 No-Think ("low", ~1.5s on phone) while complex
+        //      scheduling/watches/multi-step/sensitive turns automatically activate native `<|think|>` ("medium");
+        // 4. In the SAME zero-decode `Decisions` pass, probe `p_need_vision` whenever direct chat has an eligible
+        //    camera so visual queries pre-attach the target room's live frame ephemerally (1-step prefill -> decode!).
         val validEfforts = setOf("none", "low", "medium", "high", "xhigh", "max")
         val cleanOverride = reasoningEffortOverride?.trim()?.lowercase()?.takeIf { it in validEfforts }
         val configuredPref = defaultReasoningEffortProvider().trim().lowercase()
-        var effectiveDecisionTrace: DecisionTrace? = decisionTraceOverride
-        val decisionsRoutedLocalEffort: String? = if (
-            priority != TurnPriority.SAFETY &&
+        val enabledOpenCameras = world.topology.cameras.filter { it.enabled && !engine.isCameraShutterClosed(it.id) }
+        val canPreInjectDirectVision = !directUserRequest.isNullOrBlank() &&
+            !inputChannel.isAmbientAudio &&
+            audioAttachment == null &&
+            callerRole.canApproveIrreversible &&
+            canAttachImagesDirectlyToLlm &&
+            !engine.isPerceptionPaused() &&
+            cameraSource != null &&
+            enabledOpenCameras.isNotEmpty()
+        val needDecisionsThinkRouting = priority != TurnPriority.SAFETY &&
             cleanOverride == null &&
             configuredPref !in validEfforts &&
             isLocalBackend
+        var effectiveDecisionTrace: DecisionTrace? = decisionTraceOverride
+        val directRouter = fastQaRouter
+        if (effectiveDecisionTrace == null &&
+            directRouter != null &&
+            !directUserRequest.isNullOrBlank() &&
+            (needDecisionsThinkRouting || canPreInjectDirectVision)
         ) {
+            val directTrace = runCatching {
+                withFastQaLock {
+                    directRouter.classifyDirectTurnThinking(
+                        userRequest = directUserRequest,
+                        roomId = sourceRoomId,
+                        roomName = sourceRoomId?.let { world.topology.roomName(it) },
+                        callerRole = callerRole.name,
+                        sourceChannel = inputChannel.name,
+                        roomHasAuthorizedCamera = canPreInjectDirectVision,
+                        includeThinkingProbes = needDecisionsThinkRouting,
+                        nowMs = nowMs,
+                    )
+                }
+            }.getOrNull()
+            if (directTrace != null) {
+                effectiveDecisionTrace = directTrace
+            }
+        }
+        val decisionsRoutedLocalEffort: String? = if (needDecisionsThinkRouting) {
             val existingTrace = effectiveDecisionTrace
-            val router = fastQaRouter
-            if (existingTrace != null) {
-                if (existingTrace.vector.pNeedThink != null) {
-                    if (FastQaDecisionRouter.shouldEnableThinking(existingTrace.vector)) "medium" else "low"
-                } else {
-                    null
-                }
-            } else if (router != null && !directUserRequest.isNullOrBlank()) {
-                val directTrace = runCatching {
-                    withFastQaLock {
-                        router.classifyDirectTurnThinking(
-                            userRequest = directUserRequest,
-                            roomId = sourceRoomId,
-                            roomName = sourceRoomId?.let { world.topology.roomName(it) },
-                            callerRole = callerRole.name,
-                            sourceChannel = inputChannel.name,
-                            nowMs = nowMs,
-                        )
-                    }
-                }.getOrNull()
-                if (directTrace != null) {
-                    effectiveDecisionTrace = directTrace
-                    if (FastQaDecisionRouter.shouldEnableThinking(directTrace.vector)) "medium" else "low"
-                } else {
-                    null
-                }
+            if (existingTrace != null && existingTrace.vector.pNeedThink != null) {
+                if (FastQaDecisionRouter.shouldEnableThinking(existingTrace.vector)) "medium" else "low"
             } else {
                 null
             }
@@ -2378,6 +2519,138 @@ class ButlerHarness(
             decisionsRoutedLocalEffort != null -> decisionsRoutedLocalEffort
             isLocalBackend -> "medium"
             else -> if (!directUserRequest.isNullOrBlank()) "low" else "high"
+        }
+
+        // Ephemeral pre-turn camera frame attachment (NEVER persisted to `session_turns`!):
+        // Path 1: reuse ambient Pass-2 pre-captured frame after re-verifying live camera authorization & generation;
+        // Path 2: capture target room's live frame when direct chat `Decisions` flagged `p_need_vision >= 0.60`.
+        if (callerRole.canApproveIrreversible &&
+            canAttachImagesDirectlyToLlm &&
+            !engine.isPerceptionPaused() &&
+            messages.isNotEmpty() &&
+            messages.last().role == ChatRole.USER
+        ) {
+            val preAttachedList = ArrayList<Pair<CameraSpec, Pair<MediaRef, ChatImageAttachment>>>(2)
+            val preCaptureUnavailableCams = ArrayList<CameraSpec>(2)
+            if (preCapturedFrame != null) {
+                val liveWorld = engine.worldSummary()
+                val liveCam = liveWorld.topology.cameras.firstOrNull {
+                    it.id == preCapturedFrame.cameraId && it.enabled && !engine.isCameraShutterClosed(it.id)
+                }
+                val genOk = liveCam != null && (
+                    preCapturedFrame.cameraGenerationBefore == null ||
+                        keyframeDiskCache?.currentCameraGeneration(liveCam.id) == preCapturedFrame.cameraGenerationBefore
+                    )
+                val perceptionOk = expectedPerceptionGen == null || engine.currentPerceptionGeneration() == expectedPerceptionGen
+                val explicitRoomsMentioned = if (audioAttachment == null && !directUserRequest.isNullOrBlank()) {
+                    findExplicitMentionedRooms(directUserRequest, liveWorld)
+                } else {
+                    emptySet()
+                }
+                val roomMatches = liveCam != null && (
+                    explicitRoomsMentioned.isEmpty() ||
+                        liveCam.primaryRoom in explicitRoomsMentioned ||
+                        liveCam.visibleRooms.any { it in explicitRoomsMentioned }
+                    )
+                if (liveCam != null && genOk && perceptionOk && roomMatches && preCapturedFrame.jpegBytes.isNotEmpty()) {
+                    val suffix = UUID.randomUUID().toString().replace("-", "").take(6)
+                    val ref = MediaRef(
+                        cameraId = liveCam.id,
+                        frameId = "preturn_${liveCam.id}_${preCapturedFrame.capturedAtMs}_$suffix",
+                        capturedAtMs = preCapturedFrame.capturedAtMs,
+                        salienceScore = 1f,
+                        captionHint = "ambient pass2 pre-attached",
+                    )
+                    keyframeDiskCache?.let { cache ->
+                        runCatching {
+                            cache.retainKeyframe(
+                                mediaRef = ref,
+                                jpegBytes = preCapturedFrame.jpegBytes,
+                                expectedGeneration = preCapturedFrame.cameraGenerationBefore,
+                            )
+                        }
+                    }
+                    val att = ChatImageAttachment(
+                        cameraId = liveCam.id,
+                        frameId = ref.frameId,
+                        mimeType = "image/jpeg",
+                        base64Data = Base64.getEncoder().encodeToString(preCapturedFrame.jpegBytes),
+                    )
+                    preAttachedList.add(liveCam to (ref to att))
+                }
+            } else if (canPreInjectDirectVision &&
+                !directUserRequest.isNullOrBlank() &&
+                (effectiveDecisionTrace?.vector?.pNeedVision ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_VISION
+            ) {
+                val targetCams = resolveTargetCamerasForDirectVision(
+                    userRequest = directUserRequest,
+                    sourceRoomId = sourceRoomId,
+                    world = world,
+                    isCameraShutterClosed = { engine.isCameraShutterClosed(it) },
+                )
+                for (cam in targetCams) {
+                    val genBefore = keyframeDiskCache?.currentCameraGeneration(cam.id)
+                    val snap = runCatching { cameraSource?.captureSnapshot(cam.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    if (snap == null) {
+                        preCaptureUnavailableCams.add(cam)
+                        continue
+                    }
+                    // Re-verify live camera enablement, shutter, perceptionPaused, and cache generation after capture!
+                    val liveCam = engine.worldSummary().topology.cameras.firstOrNull {
+                        it.id == cam.id && it.enabled && !engine.isCameraShutterClosed(it.id)
+                    } ?: continue
+                    if (engine.isPerceptionPaused()) break
+                    val genValid = genBefore == null || keyframeDiskCache?.currentCameraGeneration(liveCam.id) == genBefore
+                    if (!genValid) continue
+                    val suffix = UUID.randomUUID().toString().replace("-", "").take(6)
+                    val ref = MediaRef(
+                        cameraId = liveCam.id,
+                        frameId = "preturn_${liveCam.id}_${nowMs}_$suffix",
+                        capturedAtMs = nowMs,
+                        salienceScore = 1f,
+                        captionHint = "decisions direct pre-attached",
+                    )
+                    keyframeDiskCache?.let { cache ->
+                        runCatching {
+                            cache.retainKeyframe(
+                                mediaRef = ref,
+                                jpegBytes = snap,
+                                expectedGeneration = genBefore,
+                            )
+                        }
+                    }
+                    val att = ChatImageAttachment(
+                        cameraId = liveCam.id,
+                        frameId = ref.frameId,
+                        mimeType = "image/jpeg",
+                        base64Data = Base64.getEncoder().encodeToString(snap),
+                    )
+                    preAttachedList.add(liveCam to (ref to att))
+                }
+            }
+            if (preAttachedList.isNotEmpty()) {
+                val camLabels = preAttachedList.joinToString("、") { (c, _) -> "「${c.name}」(${c.id})" }
+                val inlineHint = "\n【已前置附带 $camLabels 的实时最新画面：如画面已足以回答住户问题请直接据图 1 步回答，无需重复调用 inspect_camera；仅在需查看其他房间机位或局部放大时再调 inspect_camera】"
+                val lastMsg = messages.last()
+                messages[messages.lastIndex] = lastMsg.copy(
+                    content = lastMsg.content + inlineHint,
+                    images = lastMsg.images + preAttachedList.map { it.second.second },
+                )
+                for ((_, pair) in preAttachedList) {
+                    inspectedEvidenceRefs.add(pair.first)
+                }
+                if (!world.egressPolicy.canSendKeyframes) {
+                    forceNoCloudKeyframesForTurn = true
+                }
+            }
+            if (preCaptureUnavailableCams.isNotEmpty()) {
+                val unavailLabels = preCaptureUnavailableCams.joinToString("、") { "「${it.name}」(${it.id})" }
+                val unavailHint = "\n【已实时尝试抓拍 $unavailLabels，当前无可用实时画面（摄像头离线或暂无帧返回）；请直接如实告知住户目前看不到实时画面，切勿猜测画面内容，也不要说「马上查看/请稍等」】"
+                val lastMsg = messages.last()
+                messages[messages.lastIndex] = lastMsg.copy(
+                    content = lastMsg.content + unavailHint,
+                )
+            }
         }
         // Ambient camera voice NEVER receives adult RBAC/profile privilege (unauthenticated room microphone!),
         // but an explicit wake-word comfort command ("小爱帮我关灯") can bypass passive 30m manual-override cooldown
@@ -2442,11 +2715,21 @@ class ButlerHarness(
                 turnLoopState.forceTextFinalization || isFinalizerStep -> finalizerTools
                 else -> initialStepTools
             }
-            // Strip prior-step base64 images AND WAV audio before follow-up tool steps so multi-step loops never re-upload media!
+            // Strip prior-step base64 images AND cloud WAV audio before follow-up tool steps so multi-step loops
+            // never re-upload large media; retain local on-device raw voice (~52 tokens, zero network egress) on the
+            // turn's user message when no text transcript exists so multi-step voice commands keep full intent!
             if (step > 1) {
+                val preserveLocalRawAudio = llmBackend.isLocalOnDevice &&
+                    inputChannel.isAmbientAudio &&
+                    audioAttachment != null &&
+                    messages.lastOrNull()?.role != ChatRole.USER
                 for (i in 0 until (messages.size - 1)) {
-                    if (messages[i].images.isNotEmpty() || messages[i].audio != null) {
-                        messages[i] = messages[i].copy(images = emptyList(), audio = null)
+                    val keepAudioHere = preserveLocalRawAudio && messages[i].audio != null
+                    if (messages[i].images.isNotEmpty() || (messages[i].audio != null && !keepAudioHere)) {
+                        messages[i] = messages[i].copy(
+                            images = emptyList(),
+                            audio = if (keepAudioHere) messages[i].audio else null,
+                        )
                     }
                 }
             }
@@ -2461,16 +2744,25 @@ class ButlerHarness(
                 break
             }
             if (isFinalizerStep) {
-                messages.add(
-                    ChatMessage(
-                        role = ChatRole.USER,
-                        content = if (isPassiveObserver && callerRole.canApproveIrreversible) {
-                            "已到本轮最后一步。有新情况时记录情景，否则调用 finish_turn。"
-                        } else {
-                            "已到本轮最后一步，请调用 finish_turn 收尾。"
-                        },
-                    ),
-                )
+                val finalizerPrompt = if (isPassiveObserver && callerRole.canApproveIrreversible) {
+                    "已到本轮最后一步。有新情况时记录情景，否则调用 finish_turn。"
+                } else {
+                    "已到本轮最后一步，请调用 finish_turn 收尾。"
+                }
+                // Merge into an existing trailing USER message (e.g. `stepFollowUpImages` from `inspect_camera` on
+                // the penultimate step) so attached frames stay on the last USER turn and are never hidden!
+                if (messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
+                    messages[messages.lastIndex] = messages.last().copy(
+                        content = messages.last().content + "\n" + finalizerPrompt,
+                    )
+                } else {
+                    messages.add(
+                        ChatMessage(
+                            role = ChatRole.USER,
+                            content = finalizerPrompt,
+                        ),
+                    )
+                }
             }
 
             publishProgress(
@@ -2486,6 +2778,10 @@ class ButlerHarness(
             )
             val llmStepStartMs = System.currentTimeMillis()
             val liveEgressPolicy = engine.worldSummary().egressPolicy
+            val stepEgressPolicy = liveEgressPolicy.copy(
+                allowKeyframeEgress = liveEgressPolicy.allowKeyframeEgress && !forceNoCloudKeyframesForTurn,
+                allowAudioAsrEgress = liveEgressPolicy.allowAudioAsrEgress && !forceNoCloudAudioForTurn,
+            )
             val resp = llmBackend.complete(
                 ChatCompletionRequest(
                     messages = messages.toList(),
@@ -2493,7 +2789,7 @@ class ButlerHarness(
                     reasoningEffort = effectiveReasoningEffort,
                     maxTokens = if (!directUserRequest.isNullOrBlank()) 2048 else 4096,
                     profile = InferenceCallProfile.NORMAL_BUTLER,
-                    egressPolicy = liveEgressPolicy,
+                    egressPolicy = stepEgressPolicy,
                     systemPrefixHash = assembled.systemPrefixHash,
                     isDirectUserTurn = !directUserRequest.isNullOrBlank(),
                 ),
@@ -2694,6 +2990,9 @@ class ButlerHarness(
                     resultsByCallId[id] = toolName to toolOut.text
                     durationByCallId[id] = elapsed
                     stepFollowUpImages.addAll(toolOut.followUpImages)
+                    if (toolOut.localOnlyImage) {
+                        forceNoCloudKeyframesForTurn = true
+                    }
                     if (toolName == "inspect_camera" && toolOut.hasVisualContent) {
                         hadSuccessfulCameraInspect = true
                         val origCall = readOnlyCalls.firstOrNull { it.id == id }
@@ -3166,8 +3465,10 @@ class ButlerHarness(
                             val describer = visionDescriber
                             val canLocalVision = (fastQaRouter != null && fastQaRouter.hardwareProfile()?.mtmdVisionReady == true) ||
                                 localVisionDescriber != null
+                            val canAttachDirect = llmBackend.supportsVision &&
+                                (llmBackend.isLocalOnDevice || egressPolicy.canSendKeyframes)
                             when {
-                                llmBackend.supportsVision && egressPolicy.canSendKeyframes -> {
+                                canAttachDirect -> {
                                     val attachment = ChatImageAttachment(
                                         cameraId = camId,
                                         frameId = inspectRef.frameId,
@@ -3183,6 +3484,7 @@ class ButlerHarness(
                                         evidenceBytesSize = snap.size,
                                         evidenceRef = inspectRef,
                                         hasVisualContent = true,
+                                        localOnlyImage = !egressPolicy.canSendKeyframes,
                                     )
                                 }
                                 describer != null && egressPolicy.canSendKeyframes -> {
@@ -4082,6 +4384,7 @@ class ButlerHarness(
         val evidenceBytesSize: Int? = null,
         val evidenceRef: MediaRef? = null,
         val hasVisualContent: Boolean = false,
+        val localOnlyImage: Boolean = false,
     )
 
     private suspend fun attachProactiveVisionAndPortraits(
@@ -5369,6 +5672,94 @@ class ButlerHarness(
                 window.entries.removeIf { (nowMs - it.value) >= SHORT_DEDUP_WINDOW_MS }
             }
             window[key] = nowMs
+        }
+
+        internal fun findExplicitMentionedRooms(
+            userRequest: String,
+            world: com.miloco.core.domain.WorldSummaryView,
+        ): Set<String> {
+            val text = userRequest.trim()
+            if (text.isEmpty()) return emptySet()
+            val lower = text.lowercase()
+            val mentioned = LinkedHashSet<String>()
+            for (r in world.topology.rooms) {
+                val rName = r.name.trim()
+                if ((rName.length >= 2 && rName in text) || (r.id.length >= 3 && r.id.lowercase() in lower)) {
+                    mentioned.add(r.id)
+                }
+            }
+            // Common Chinese room family aliases (e.g. "卧室" when rooms are named "主卧"/"次卧", "门口" -> "玄关")
+            if ("卧室" in text) {
+                world.topology.rooms.filter { "卧" in it.name || "bed" in it.id.lowercase() }
+                    .forEach { mentioned.add(it.id) }
+            }
+            if ("门口" in text || "门外" in text || "入户" in text) {
+                world.topology.rooms.filter { "玄关" in it.name || "门" in it.name || "entrance" in it.id.lowercase() }
+                    .forEach { mentioned.add(it.id) }
+            }
+            return mentioned
+        }
+
+        /**
+         * Deterministically resolves up to 2 enabled, non-shuttered cameras for direct-chat on-demand pre-turn vision:
+         * 1. Scans ALL topology rooms & cameras (including disabled/shuttered ones!) first; if the user explicitly
+         *    named a room/camera, strictly returns ONLY eligible cameras covering that target (returns emptyList if
+         *    the named room has no enabled open camera — NEVER falls back to an unrelated room's camera!).
+         * 2. Otherwise prefers the camera covering `sourceRoomId`.
+         * 3. Otherwise, if the home has exactly 1 enabled open camera, returns it.
+         * 4. Otherwise returns emptyList() so System-2 chooses explicitly via `inspect_camera`.
+         */
+        internal fun resolveTargetCamerasForDirectVision(
+            userRequest: String,
+            sourceRoomId: String?,
+            world: com.miloco.core.domain.WorldSummaryView,
+            isCameraShutterClosed: (String) -> Boolean,
+        ): List<com.miloco.core.domain.CameraSpec> {
+            val text = userRequest.trim()
+            val lower = text.lowercase()
+            val enabledOpen = world.topology.cameras.filter { it.enabled && !isCameraShutterClosed(it.id) }
+            if (enabledOpen.isEmpty()) return emptyList()
+
+            val mentionedRoomIds = findExplicitMentionedRooms(text, world)
+            val mentionedCamIds = LinkedHashSet<String>()
+            for (c in world.topology.cameras) {
+                val cName = c.name.trim()
+                val shortCamName = cName
+                    .removeSuffix("全景摄像头")
+                    .removeSuffix("摄像头")
+                    .removeSuffix("全景相机")
+                    .removeSuffix("相机")
+                    .removeSuffix("全景")
+                    .removeSuffix("监控")
+                    .trim()
+                if ((cName.length >= 2 && cName in text) ||
+                    (shortCamName.length >= 2 && shortCamName in text) ||
+                    (c.id.length >= 4 && c.id.lowercase() in lower)
+                ) {
+                    mentionedCamIds.add(c.id)
+                }
+            }
+            if (mentionedRoomIds.isNotEmpty() || mentionedCamIds.isNotEmpty()) {
+                val matched = enabledOpen.filter { cam ->
+                    cam.id in mentionedCamIds ||
+                        cam.primaryRoom in mentionedRoomIds ||
+                        cam.visibleRooms.any { it in mentionedRoomIds }
+                }
+                return matched.take(2)
+            }
+            // If user explicitly mentions a generic room noun that isn't in topology (e.g. "厨房/卧室/阳台/卫生间"),
+            // never silently fall back to attaching an unrelated room's camera!
+            val genericUnmappedRoomMentioned = listOf("卧室", "主卧", "次卧", "客卧", "儿童房", "客厅", "书房", "厨房", "阳台", "卫生间", "浴室", "厕所", "餐厅", "玄关", "门口", "车库")
+                .any { it in text }
+            if (genericUnmappedRoomMentioned) return emptyList()
+
+            if (!sourceRoomId.isNullOrBlank()) {
+                val roomMatch = enabledOpen.firstOrNull { it.primaryRoom == sourceRoomId }
+                    ?: enabledOpen.firstOrNull { sourceRoomId in it.visibleRooms }
+                if (roomMatch != null) return listOf(roomMatch)
+            }
+            if (enabledOpen.size == 1) return enabledOpen
+            return emptyList()
         }
     }
 }

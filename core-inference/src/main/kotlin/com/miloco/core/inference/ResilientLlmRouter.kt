@@ -417,14 +417,40 @@ class ResilientLlmRouter(
         healthRef.set(LlmHealthStatus(state = LlmHealthState.HEALTHY, model = next.primaryModel, updatedAtMs = clockMs()))
     }
 
+    private fun isLocalOnlyByLivePolicy(): Boolean {
+        val fb = localFallbackBackend ?: return false
+        if (!fb.isLocalOnDevice) return false
+        val pol = liveEgressPolicyProvider?.invoke() ?: return false
+        return pol.zeroEgress || !pol.allowTextStateEgress
+    }
+
     override val backendName: String
         get() = "resilient-gateway(${configRef.get().orderedModels.joinToString("->")})"
 
+    override val isLocalOnDevice: Boolean
+        get() = isLocalOnlyByLivePolicy()
+
+    override val prefersLocalInference: Boolean
+        get() {
+            if (isLocalOnlyByLivePolicy()) return true
+            val fb = localFallbackBackend ?: return false
+            if (!fb.prefersLocalInference) return false
+            val h = healthRef.get()
+            return h.state == LlmHealthState.RECOVERABLE_BACKOFF && h.retryAfterMs > clockMs()
+        }
+
     override val supportsVision: Boolean
-        get() = ProviderDialects.modelSupportsVision(configRef.get().primaryModel)
+        get() = if (isLocalOnlyByLivePolicy()) {
+            localFallbackBackend?.supportsVision == true
+        } else {
+            ProviderDialects.modelSupportsVision(configRef.get().primaryModel)
+        }
 
     override val supportsAudio: Boolean
         get() {
+            if (isLocalOnlyByLivePolicy()) {
+                return localFallbackBackend?.supportsAudio == true
+            }
             val now = clockMs()
             val cfg = configRef.get()
             val active = cfg.orderedModels.filter { (quotaCooldownUntilMs[it] ?: 0L) <= now }

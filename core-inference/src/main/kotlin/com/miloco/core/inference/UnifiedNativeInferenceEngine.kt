@@ -291,6 +291,32 @@ class UnifiedNativeInferenceEngine(
         return out
     }
 
+    override fun completeLocalMultimodal(
+        prompt: String,
+        imageJpegs: List<ByteArray>,
+        audioPcm16k: ByteArray?,
+        thermalStage: ThermalStage,
+    ): String? {
+        val validAudio = audioPcm16k?.takeIf { it.size >= 2 }
+        if (imageJpegs.isEmpty() && validAudio == null) {
+            return completeLocal(prompt, thermalStage)
+        }
+        if (!nativeReady || prompt.isBlank() || thermalStage == ThermalStage.CRITICAL) return null
+        val imagesArray = if (imageJpegs.isEmpty()) null else imageJpegs.toTypedArray()
+        val out = runCatching {
+            nativeCompleteLocalMultimodal(
+                formattedPrompt = prompt,
+                imageJpegs = imagesArray,
+                audioPcm16k = validAudio,
+                throttled = thermalStage == ThermalStage.THROTTLED,
+            )
+        }.getOrNull()
+        if (out != null) {
+            refreshProfileSnapshot()
+        }
+        return out
+    }
+
     override fun close() {
         if (!nativeReady) return
         runCatching {
@@ -360,6 +386,13 @@ class UnifiedNativeInferenceEngine(
 
     private external fun nativeCompleteLocal(
         formattedPrompt: String,
+        throttled: Boolean,
+    ): String?
+
+    private external fun nativeCompleteLocalMultimodal(
+        formattedPrompt: String,
+        imageJpegs: Array<ByteArray>?,
+        audioPcm16k: ByteArray?,
         throttled: Boolean,
     ): String?
 
@@ -577,10 +610,20 @@ class UnifiedLocalChatBackend(
     private val thermalStageProvider: () -> ThermalStage = { ThermalStage.NORMAL },
 ) : com.miloco.core.domain.InferenceBackend {
     override val backendName: String = "local:unified-native-gguf"
-    // `completeLocal()` accepts text prompts only (multimodal frames/audio run through `evaluateFastQa` / shared KV);
-    // reporting false ensures `ResilientLlmRouter` never silently drops image/audio attachments on local failover.
-    override val supportsVision: Boolean = false
-    override val supportsAudio: Boolean = false
+    override val isLocalOnDevice: Boolean = true
+    override val prefersLocalInference: Boolean = true
+    override val supportsVision: Boolean
+        get() {
+            val hw = engine.hardwareProfile()
+            val modelName = hw.loadedButlerModelFile ?: hw.loadedJevModelFile
+            return hw.nativeLibraryLoaded && hw.mtmdVisionReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelName)
+        }
+    override val supportsAudio: Boolean
+        get() {
+            val hw = engine.hardwareProfile()
+            val modelName = hw.loadedButlerModelFile ?: hw.loadedJevModelFile
+            return hw.nativeLibraryLoaded && hw.mtmdAudioReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelName)
+        }
 
     override suspend fun complete(
         request: com.miloco.core.domain.ChatCompletionRequest,
@@ -599,14 +642,31 @@ class UnifiedLocalChatBackend(
         val activeModelName = hwBefore.loadedButlerModelFile ?: hwBefore.loadedJevModelFile
         val activeContextTokens = hwBefore.loadedContextTokens.takeIf { it > 0 }
             ?: if (SupervisorIsolatedInferenceClient.isGemma4ModelFile(activeModelName)) 32_768 else 4_096
-        val formattedPrompt = SupervisorIsolatedInferenceClient.formatPromptForModel(
+        val canVision = hwBefore.mtmdVisionReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(activeModelName)
+        val canAudio = hwBefore.mtmdAudioReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(activeModelName)
+        val formatted = SupervisorIsolatedInferenceClient.formatMultimodalPromptForModel(
             request = request,
             modelFileName = activeModelName,
             maxContextTokens = activeContextTokens,
+            allowVisionMedia = canVision,
+            allowAudioMedia = canAudio,
         )
+        val formattedPrompt = formatted.prompt
+        val hasMedia = formatted.imageJpegs.isNotEmpty() || formatted.audioPcm16k != null
         val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            engine.completeLocal(formattedPrompt, curThermal)
-        } ?: throw java.io.IOException("Local native completion failed")
+            if (hasMedia) {
+                engine.completeLocalMultimodal(
+                    prompt = formattedPrompt,
+                    imageJpegs = formatted.imageJpegs,
+                    audioPcm16k = formatted.audioPcm16k,
+                    thermalStage = curThermal,
+                )
+            } else {
+                engine.completeLocal(formattedPrompt, curThermal)
+            }
+        } ?: throw java.io.IOException(
+            if (hasMedia) "Local native multimodal completion failed" else "Local native completion failed",
+        )
         val isPostToolStep = request.messages.lastOrNull()?.role == com.miloco.core.domain.ChatRole.TOOL
         if (raw.isBlank() && !isPostToolStep) {
             throw java.io.IOException("Local native completion returned empty output")

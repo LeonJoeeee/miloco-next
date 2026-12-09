@@ -2825,6 +2825,413 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeProbeColdFirst
     return std_to_jstring(env, js.str());
 }
 
+struct ChunksGuard {
+    mtmd_input_chunks * ptr = nullptr;
+    ~ChunksGuard() {
+        if (ptr) mtmd_input_chunks_free(ptr);
+    }
+};
+
+static std::string complete_local_multimodal_locked(
+    const std::string & prompt_in,
+    const std::vector<mtmd_bitmap *> & bitmaps,
+    int n_images,
+    int n_audio,
+    bool throttled
+) {
+    if (!g_state.model || !g_state.ctx || !g_state.mtmd_ctx || prompt_in.empty() || bitmaps.empty()) {
+        return {};
+    }
+    if (n_images > 0 && !g_state.mtmd_supports_vision) {
+        LOGW("LocalChatMM rejected: images provided (%d) but mmproj vision is not ready", n_images);
+        return {};
+    }
+    if (n_audio > 0 && !g_state.mtmd_supports_audio) {
+        LOGW("LocalChatMM rejected: audio provided (%d) but mmproj audio is not ready", n_audio);
+        return {};
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(g_state.model);
+    const char * marker = mtmd_get_marker(g_state.mtmd_ctx);
+    const std::string marker_str = (marker && marker[0]) ? std::string(marker) : std::string(mtmd_default_marker());
+
+    // Pre-mutation validation: count exact media markers and locate the first one BEFORE touching KV!
+    size_t marker_count = 0;
+    size_t first_media_pos = std::string::npos;
+    size_t search_pos = 0;
+    while (true) {
+        size_t found = prompt_in.find(marker_str, search_pos);
+        if (found == std::string::npos) break;
+        if (first_media_pos == std::string::npos) first_media_pos = found;
+        ++marker_count;
+        search_pos = found + marker_str.size();
+    }
+    if (marker_count != bitmaps.size()) {
+        LOGW("LocalChatMM rejected: marker_count=%zu != bitmaps=%zu", marker_count, bitmaps.size());
+        return {};
+    }
+
+    const int32_t max_ctx = static_cast<int32_t>(llama_n_ctx(g_state.ctx));
+    const int32_t max_gen = (max_ctx >= 16384) ? 1280 : 512;
+
+    // Split pure-text prefix (up to the last user turn marker, strictly before the first media marker)
+    // from the multimodal suffix so Layer 1+2+3a pinned in seq_id = 1 is restored with 0ms zero-copy!
+    const std::string user_marker = g_state.is_gemma4_model ? "<|turn>user\n" : "<|im_start|>user\n";
+    size_t split_pos = prompt_in.rfind(user_marker);
+    if (split_pos == std::string::npos || split_pos == 0 || split_pos >= first_media_pos) {
+        split_pos = 0;
+    }
+
+    std::string prefix_str = (split_pos > 0) ? prompt_in.substr(0, split_pos) : std::string();
+    std::string suffix_str = prompt_in.substr(split_pos);
+    std::vector<llama_token> prefix_toks;
+    if (!prefix_str.empty()) {
+        if (!tokenize_string(vocab, prefix_str, /*add_special=*/true, /*parse_special=*/true, prefix_toks) ||
+            prefix_toks.size() < 32) {
+            split_pos = 0;
+            prefix_str.clear();
+            suffix_str = prompt_in;
+            prefix_toks.clear();
+        }
+    }
+
+    // Tokenize the multimodal suffix BEFORE mutating any KV state so oversized/invalid requests leave KV intact!
+    std::vector<const mtmd_bitmap *> cbitmaps(bitmaps.begin(), bitmaps.end());
+    ChunksGuard suffix_chunks;
+    suffix_chunks.ptr = mtmd_input_chunks_init();
+    mtmd_input_text inp_txt;
+    inp_txt.text = suffix_str.c_str();
+    inp_txt.text_len = suffix_str.size();
+    inp_txt.add_special = prefix_toks.empty();
+    inp_txt.parse_special = true;
+    int32_t tok_rc = mtmd_tokenize(g_state.mtmd_ctx, suffix_chunks.ptr, &inp_txt, cbitmaps.data(), cbitmaps.size());
+    if (tok_rc != 0) {
+        LOGW("LocalChatMM rejected: mtmd_tokenize failed rc=%d", tok_rc);
+        return {};
+    }
+
+    size_t suffix_n_tokens = 0;
+    llama_pos suffix_n_pos = 0;
+    const size_t n_chunks = mtmd_input_chunks_size(suffix_chunks.ptr);
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const mtmd_input_chunk * ch = mtmd_input_chunks_get(suffix_chunks.ptr, ci);
+        suffix_n_tokens += mtmd_input_chunk_get_n_tokens(ch);
+        suffix_n_pos += mtmd_input_chunk_get_n_pos(ch);
+    }
+    if (suffix_n_tokens == 0 ||
+        prefix_toks.size() + static_cast<size_t>(suffix_n_pos) + static_cast<size_t>(max_gen) + 16 > static_cast<size_t>(max_ctx)) {
+        LOGW("LocalChatMM rejected: budget overflow prefix=%zu suffix_pos=%d max_gen=%d max_ctx=%d",
+             prefix_toks.size(), static_cast<int>(suffix_n_pos), max_gen, max_ctx);
+        return {};
+    }
+
+    configure_threads_locked(throttled, true);
+    auto t_prefill_start = std::chrono::steady_clock::now();
+    llama_memory_t mem = llama_get_memory(g_state.ctx);
+    g_state.cached_valid = false;
+
+    const llama_pos n_swa = g_state.is_gemma4_model ? 512 : 0;
+    const size_t pin_len = prefix_toks.size();
+    const size_t think_marker_pos = prompt_in.find("<|think|>");
+    const bool prompt_is_think = g_state.is_gemma4_model &&
+        think_marker_pos != std::string::npos &&
+        think_marker_pos < 64;
+    const std::string tool_resp_end = "<tool_response|><turn|>\n";
+    const bool is_tool_followup_user = prefix_str.size() >= tool_resp_end.size() &&
+        prefix_str.compare(prefix_str.size() - tool_resp_end.size(), tool_resp_end.size(), tool_resp_end) == 0;
+    const bool preserve_nothink_pin = g_state.is_gemma4_model &&
+        prompt_is_think &&
+        !g_state.pinned_chat_prefix_toks.empty() &&
+        !g_state.pinned_prefix_is_think &&
+        g_state.loaded_n_seq_max >= 2 &&
+        (pin_len + static_cast<size_t>(suffix_n_pos) + g_state.pinned_chat_prefix_toks.size() + static_cast<size_t>(max_gen) + 64 < static_cast<size_t>(max_ctx));
+    const bool allow_pin_update = !preserve_nothink_pin &&
+        !is_tool_followup_user &&
+        pin_len >= 32 &&
+        g_state.loaded_n_seq_max >= 2;
+
+    size_t common_seq0 = 0;
+    if (pin_len > 0 && g_state.seq0_is_chat && !g_state.active_chat_kv_toks.empty() && mem) {
+        const size_t lim = std::min(g_state.active_chat_kv_toks.size(), pin_len);
+        while (common_seq0 < lim && g_state.active_chat_kv_toks[common_seq0] == prefix_toks[common_seq0]) {
+            ++common_seq0;
+        }
+        if (common_seq0 > 0 && n_swa > 0) {
+            const llama_pos swa_min_0 = llama_memory_seq_pos_min(mem, 0);
+            const bool swa_ok = (swa_min_0 == 0) ||
+                (swa_min_0 > 0 && static_cast<llama_pos>(common_seq0) >= n_swa &&
+                 swa_min_0 <= static_cast<llama_pos>(common_seq0) - n_swa);
+            if (!swa_ok) common_seq0 = 0;
+        }
+    }
+
+    size_t common_seq1 = 0;
+    if (pin_len > 0 && g_state.loaded_n_seq_max >= 2 && !g_state.pinned_chat_prefix_toks.empty() && mem) {
+        const size_t pinned_sz = g_state.pinned_chat_prefix_toks.size();
+        const size_t lim = std::min(pinned_sz, pin_len);
+        while (common_seq1 < lim && g_state.pinned_chat_prefix_toks[common_seq1] == prefix_toks[common_seq1]) {
+            ++common_seq1;
+        }
+        if (common_seq1 > 0) {
+            const llama_pos swa_min_1 = llama_memory_seq_pos_min(mem, 1);
+            if (swa_min_1 < 0) {
+                common_seq1 = 0;
+            } else if (n_swa > 0 && common_seq1 < pinned_sz) {
+                const bool swa_ok = (swa_min_1 == 0) ||
+                    (swa_min_1 > 0 && static_cast<llama_pos>(common_seq1) >= n_swa &&
+                     swa_min_1 <= static_cast<llama_pos>(common_seq1) - n_swa);
+                if (!swa_ok) common_seq1 = 0;
+            }
+        }
+    }
+
+    auto eval_prefix_slice = [&](size_t from, size_t to, llama_pos & pos_out) -> bool {
+        if (from >= to) {
+            pos_out = static_cast<llama_pos>(from);
+            return true;
+        }
+        std::vector<llama_token> slice(prefix_toks.begin() + static_cast<std::ptrdiff_t>(from),
+                                       prefix_toks.begin() + static_cast<std::ptrdiff_t>(to));
+        return eval_tokens_chunked(g_state.ctx, slice, static_cast<llama_pos>(from), false, pos_out);
+    };
+
+    auto refresh_pin_locked = [&]() {
+        if (!allow_pin_update || !mem) return;
+        llama_memory_seq_rm(mem, 1, -1, -1);
+        llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));
+        g_state.pinned_chat_prefix_toks = prefix_toks;
+        g_state.pinned_prefix_is_think = prompt_is_think;
+        g_state.seq0_shares_pinned_prefix = true;
+    };
+
+    size_t cached_tokens = 0;
+    llama_pos prefix_end_pos = 0;
+    bool prefix_ok = (pin_len == 0);
+
+    // Path A: reuse live seq_id = 0 prefix (e.g. Step-2 inspect_camera followUpImages right after Step-1!)
+    if (!prefix_ok && common_seq0 >= common_seq1 && common_seq0 > 0 && mem) {
+        bool rm_ok = true;
+        if (common_seq0 < g_state.active_chat_kv_toks.size()) {
+            rm_ok = llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_seq0), -1);
+        }
+        if (rm_ok) {
+            // Invalidate active_chat_kv_toks immediately since seq_id = 0 has now been mutated!
+            g_state.active_chat_kv_toks.clear();
+            g_state.seq0_is_chat = false;
+            if (eval_prefix_slice(common_seq0, pin_len, prefix_end_pos)) {
+                if (allow_pin_update &&
+                    (pin_len != g_state.pinned_chat_prefix_toks.size() ||
+                     g_state.pinned_prefix_is_think != prompt_is_think ||
+                     !std::equal(prefix_toks.begin(), prefix_toks.end(), g_state.pinned_chat_prefix_toks.begin()))) {
+                    refresh_pin_locked();
+                } else {
+                    g_state.seq0_shares_pinned_prefix = !preserve_nothink_pin &&
+                        !g_state.pinned_chat_prefix_toks.empty() &&
+                        (common_seq0 >= g_state.pinned_chat_prefix_toks.size());
+                }
+                cached_tokens = common_seq0;
+                prefix_ok = true;
+            }
+        }
+    }
+
+    // Path B: zero-copy restore from pinned seq_id = 1
+    if (!prefix_ok && common_seq1 > 0 && mem) {
+        const size_t pinned_sz = g_state.pinned_chat_prefix_toks.size();
+        clear_seq0_only_locked();
+        llama_memory_seq_cp(mem, 1, 0, -1, -1);
+        bool trim_ok = true;
+        if (common_seq1 < pinned_sz) {
+            trim_ok = llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_seq1), -1);
+        }
+        if (trim_ok && eval_prefix_slice(common_seq1, pin_len, prefix_end_pos)) {
+            if (allow_pin_update && (pin_len > common_seq1 || common_seq1 < pinned_sz)) {
+                refresh_pin_locked();
+            } else {
+                g_state.seq0_shares_pinned_prefix = (common_seq1 == pinned_sz);
+            }
+            cached_tokens = common_seq1;
+            prefix_ok = true;
+        }
+    }
+
+    // Path C: cold prefix eval (preserving hot No-Think seq_id = 1 on occasional Think turns)
+    if (!prefix_ok && preserve_nothink_pin) {
+        clear_seq0_only_locked();
+        cached_tokens = 0;
+        if (eval_prefix_slice(0, pin_len, prefix_end_pos)) {
+            prefix_ok = true;
+        }
+    }
+
+    if (!prefix_ok) {
+        clear_all_kv_locked();
+        cached_tokens = 0;
+        if (eval_prefix_slice(0, pin_len, prefix_end_pos)) {
+            refresh_pin_locked();
+            prefix_ok = true;
+        } else {
+            clear_all_kv_locked();
+            return {};
+        }
+    }
+
+    if (pin_len == 0) {
+        clear_seq0_only_locked();
+        prefix_end_pos = 0;
+    }
+
+    // Evaluate multimodal suffix at n_past = prefix_end_pos on seq_id = 0
+    llama_pos new_n_past = prefix_end_pos;
+    int32_t eval_rc = mtmd_helper_eval_chunks(
+        g_state.mtmd_ctx,
+        g_state.ctx,
+        suffix_chunks.ptr,
+        /*n_past=*/prefix_end_pos,
+        /*seq_id=*/0,
+        static_cast<int32_t>(llama_n_batch(g_state.ctx)),
+        /*logits_last=*/true,
+        &new_n_past
+    );
+
+    if (eval_rc != 0) {
+        LOGW("LocalChatMM mtmd_helper_eval_chunks failed rc=%d (pin_len=%zu); clearing full KV and retrying cleanly",
+             eval_rc, pin_len);
+        clear_all_kv_locked();
+        cached_tokens = 0;
+        bool retry_ok = false;
+        if (pin_len > 0) {
+            llama_pos retry_prefix_pos = 0;
+            if (eval_prefix_slice(0, pin_len, retry_prefix_pos)) {
+                refresh_pin_locked();
+                new_n_past = retry_prefix_pos;
+                int32_t rc2 = mtmd_helper_eval_chunks(
+                    g_state.mtmd_ctx,
+                    g_state.ctx,
+                    suffix_chunks.ptr,
+                    /*n_past=*/retry_prefix_pos,
+                    /*seq_id=*/0,
+                    static_cast<int32_t>(llama_n_batch(g_state.ctx)),
+                    /*logits_last=*/true,
+                    &new_n_past
+                );
+                retry_ok = (rc2 == 0);
+            }
+        }
+        if (!retry_ok) {
+            clear_all_kv_locked();
+            ChunksGuard full_chunks;
+            full_chunks.ptr = mtmd_input_chunks_init();
+            mtmd_input_text full_txt;
+            full_txt.text = prompt_in.c_str();
+            full_txt.text_len = prompt_in.size();
+            full_txt.add_special = true;
+            full_txt.parse_special = true;
+            if (mtmd_tokenize(g_state.mtmd_ctx, full_chunks.ptr, &full_txt, cbitmaps.data(), cbitmaps.size()) == 0) {
+                new_n_past = 0;
+                int32_t rc3 = mtmd_helper_eval_chunks(
+                    g_state.mtmd_ctx,
+                    g_state.ctx,
+                    full_chunks.ptr,
+                    /*n_past=*/0,
+                    /*seq_id=*/0,
+                    static_cast<int32_t>(llama_n_batch(g_state.ctx)),
+                    /*logits_last=*/true,
+                    &new_n_past
+                );
+                retry_ok = (rc3 == 0);
+            }
+        }
+        if (!retry_ok) {
+            clear_all_kv_locked();
+            return {};
+        }
+    }
+
+    auto t_prefill_end = std::chrono::steady_clock::now();
+    long prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_prefill_end - t_prefill_start).count();
+
+    GenerationOutcome res = run_greedy_generation_locked(new_n_past, max_gen, /*allow_mtp=*/true);
+
+    // Multimodal seq_id = 0 contains non-text embeddings after pin_len: never treat seq_id = 0 as reusable
+    // pure-text token history (pinned seq_id = 1 remains warm and untouched for 0ms restore on the next turn!).
+    g_state.active_chat_kv_toks.clear();
+    g_state.seq0_is_chat = false;
+    if (!res.kv_consistent) {
+        clear_seq0_only_locked();
+    }
+
+    g_state.last_chat_prompt_tokens = static_cast<int32_t>(new_n_past);
+    g_state.last_chat_cached_tokens = static_cast<int32_t>(cached_tokens);
+    g_state.last_chat_prefill_ms = prefill_ms;
+    g_state.last_chat_decode_ms = res.decode_ms;
+
+    LOGI("LocalChatMM done: mode=%s imgs=%d audio=%d n_ctx=%d kv=%s prompt=%d cached=%zu new=%d pin=%zu(%s) prefill=%ldms decode=%ldms gen=%d tps=%.1f mtp=%d/%d",
+         prompt_is_think ? "think" : "fast",
+         n_images, n_audio,
+         max_ctx, g_state.kv_cache_type.c_str(),
+         static_cast<int>(new_n_past), cached_tokens,
+         std::max(0, static_cast<int>(new_n_past) - static_cast<int>(cached_tokens)),
+         g_state.pinned_chat_prefix_toks.size(), g_state.pinned_prefix_is_think ? "think" : "fast",
+         prefill_ms, res.decode_ms,
+         res.generated_tokens, res.toks_per_sec, res.mtp_accepted, res.mtp_drafted);
+
+    return res.text;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
+    JNIEnv * env,
+    jobject thiz,
+    jstring jFormattedPrompt,
+    jboolean jThrottled
+);
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocalMultimodal(
+    JNIEnv * env,
+    jobject thiz,
+    jstring jFormattedPrompt,
+    jobjectArray jImageJpegs,
+    jbyteArray jAudioPcm16k,
+    jboolean jThrottled
+) {
+    int n_images = jImageJpegs ? static_cast<int>(env->GetArrayLength(jImageJpegs)) : 0;
+    int n_audio = (jAudioPcm16k && env->GetArrayLength(jAudioPcm16k) >= 2) ? 1 : 0;
+    if (n_images == 0 && n_audio == 0) {
+        return Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
+            env, thiz, jFormattedPrompt, jThrottled
+        );
+    }
+
+    std::lock_guard<std::mutex> lock(g_state.mu);
+    if (!g_state.model || !g_state.ctx) return nullptr;
+
+    std::string prompt = jstring_to_std(env, jFormattedPrompt);
+    if (prompt.empty()) return nullptr;
+
+    BitmapListGuard bitmaps;
+    std::string media_err;
+    if (!extract_media_bitmaps(env, jImageJpegs, jAudioPcm16k, bitmaps, media_err)) {
+        LOGW("LocalChatMM extract_media_bitmaps failed: %s", media_err.c_str());
+        return nullptr;
+    }
+    if (bitmaps.items.empty()) {
+        LOGW("LocalChatMM rejected: non-empty media args produced 0 valid bitmaps");
+        return nullptr;
+    }
+
+    std::string reply = complete_local_multimodal_locked(
+        prompt,
+        bitmaps.items,
+        n_images,
+        n_audio,
+        jThrottled == JNI_TRUE
+    );
+    if (reply.empty()) return nullptr;
+    return std_to_jstring(env, reply);
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     JNIEnv * env,

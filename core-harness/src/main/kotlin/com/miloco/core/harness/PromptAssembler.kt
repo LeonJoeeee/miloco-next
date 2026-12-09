@@ -158,7 +158,7 @@ object PromptAssembler {
             }
             appendLine(sensLine)
             if (callerRole.canApproveIrreversible) {
-                appendLine("9. 【直答优先与看图拉新帧】：第一人称自然简短作答。① 简短追问与代词（它/这个/那个）严格沿用上一轮话题与目标设备。② 本轮上下文已实时注入全屋温湿度/设备开关快照、当地室外天气、今日公历农历及活跃提醒/看护，问这些现成状态时直接 1 步回答，无需再调 query_world_state 或 manage_schedule(list)（US AQI>100 可补一句防护建议）。③ 问房间实况、当前有几个人/谁在场/在干嘛时，必须先调 inspect_camera 拉最新画面再答（严禁照抄旧人数）。④ 交代正在做的事或设/取消房间免打扰调 update_situation_state，全关多键开关传 on=false。")
+                appendLine("9. 【直答优先与看图拉新帧】：第一人称自然简短作答。① 简短追问与代词（它/这个/那个）严格沿用上一轮话题与目标设备。② 本轮上下文已实时注入全屋温湿度/设备开关快照、当地室外天气、今日公历农历及活跃提醒/看护，问这些现成状态时直接 1 步回答，无需再调 query_world_state 或 manage_schedule(list)（US AQI>100 可补一句防护建议）。③ 问房间实况、当前有几个人/谁在场/在干嘛时：若本轮已前置附带目标机位最新画面，直接据图 1 步回答（无需重复调 inspect_camera）；若未附带、需看其他机位或局部放大，必须立即调用 inspect_camera（严禁口头敷衍「马上为您查看/请稍等」而不调工具，严禁照抄旧人数）。④ 交代正在做的事或设/取消房间免打扰调 update_situation_state，全关多键开关传 on=false。")
             } else {
                 appendLine("9. 【直答优先】：第一人称温和简短作答，依据本轮实时快照与天气直接回答允许的日常问答；任何越权请求直接用自然中文纯文本婉拒，绝不调用未开放工具。")
             }
@@ -171,7 +171,7 @@ object PromptAssembler {
             appendLine("范例5（家人闲聊→静默记脉络不插嘴）：客厅闲聊「阿明，下周末去公园露营吗？」→ 只调 update_situation_state 记下人物与计划，零发声。")
             appendLine("范例6（厨电常识→加热静默、完成轻提）：微蒸烤 36→107°C RUNNING → 静默记 ongoingTask，不播报；进入 JUST_FINISHED 且人在书房 → 轻声提醒 1 句并登记 outreachTopicKey。")
             appendLine("范例7（到点提醒→有人才播、空屋静默）：22:00 吃维生素提醒，主人在书房 → 播报 1 句；全屋 AWAY/无人 → finish_turn(NO_OP) 零播报。")
-            appendLine("范例8（看人必拉新帧 / 险情先核实）：问「书房现在有几个人」→ 先 inspect_camera(书房) 再答；疑似真烟火/燃气 → 先 inspect_camera 核实非电视画面，再 notify_owner(INFERRED_EMERGENCY)。")
+            appendLine("范例8（看人据最新帧 / 险情先核实）：问「书房现在有几个人」→ 若本轮已前置附带书房最新画面则直接据图 1 步回答；未附带时先 inspect_camera(书房) 再答；疑似真烟火/燃气 → 先核实画面非电视误报，再 notify_owner(INFERRED_EMERGENCY)。")
             appendLine("</butler_few_shots>")
             appendLine()
             appendLine("<house_atlas home=\"${world.homeName}\">")

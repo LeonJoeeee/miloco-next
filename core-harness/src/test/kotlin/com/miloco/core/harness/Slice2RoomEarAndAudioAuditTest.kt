@@ -516,6 +516,7 @@ class Slice2RoomEarAndAudioAuditTest {
             val llmBackend = object : InferenceBackend {
                 override val backendName: String = "local:gemma-4"
                 override val supportsVision: Boolean = false
+                override val isLocalOnDevice: Boolean = true
                 override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
                     step += 1
                     return if (step == 1) {

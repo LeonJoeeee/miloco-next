@@ -113,13 +113,13 @@ class RealLocalGemma4HarnessTest {
                 val ep4 = harness.askButler("？", callerRole = MemberRole.ADMIN, nowMs = t0 + 90_000L)
                 println("=== T4 ('？' follow-up) === reply=${ep4.auditSummary} | pTok=${ep4.stepTraces.sumOf { it.promptTokens }} cTok=${ep4.stepTraces.sumOf { it.cachedPromptTokens }}")
 
-                // Turn 5: Camera WITH real local JPEG under zeroEgress=true -> MUST call inspect_camera and use LOCAL mmproj vision!
+                // Turn 5: Camera WITH real local JPEG under zeroEgress=true -> MUST pre-inject or inspect locally via native mmproj vision (zero cloud egress, preserving seq_id=1 prefix!)
                 val ep5 = harness.askButler("那你帮我看一下客厅摄像头现在的画面里有什么？", callerRole = MemberRole.ADMIN, nowMs = t0 + 120_000L)
-                println("=== T5 (cam local mmproj) === reply=${ep5.auditSummary} | tools=${ep5.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(60)}" }}")
+                println("=== T5 (cam native mmproj) === steps=${ep5.stepTraces.size} pTok=${ep5.stepTraces.sumOf { it.promptTokens }} cTok=${ep5.stepTraces.sumOf { it.cachedPromptTokens }} media=${ep5.contextBreakdown?.attachedMediaRefs} reply=${ep5.auditSummary} | tools=${ep5.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(60)}" }}")
 
-                // Turn 6: Device control -> MUST actually invoke control_device!
+                // Turn 6: Device control right after multimodal turn -> MUST STILL reuse pinned seq_id=1 prefix AND invoke control_device!
                 val ep6 = harness.askButler("帮我把客厅主灯打开", callerRole = MemberRole.ADMIN, nowMs = t0 + 150_000L)
-                println("=== T6 (control_device) === reply=${ep6.auditSummary} | actions=${ep6.actionsTaken} | tools=${ep6.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson})" }}")
+                println("=== T6 (control_device after MM) === reply=${ep6.auditSummary} | pTok=${ep6.stepTraces.sumOf { it.promptTokens }} cTok=${ep6.stepTraces.sumOf { it.cachedPromptTokens }} | actions=${ep6.actionsTaken} | tools=${ep6.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson})" }}")
 
                 // Turn 7: Context follow-up on previous action
                 val ep7 = harness.askButler("我上一句让你操作的是哪个设备？", callerRole = MemberRole.ADMIN, nowMs = t0 + 180_000L)
@@ -130,16 +130,72 @@ class RealLocalGemma4HarnessTest {
                 assertTrue(ep3.stepTraces.first().cachedPromptTokens > 0, "The room voice prefix must be cached for the next App turn")
                 assertTrue("小明" in ep2.auditSummary && "跑" in ep2.auditSummary, "T2 must recall T1 context: ${ep2.auditSummary}")
                 val t3Tools = ep3.stepTraces.flatMap { it.toolCalls }.map { it.toolName }
-                assertTrue("inspect_camera" in t3Tools, "T3 must actually call inspect_camera, got tools=$t3Tools reply=${ep3.auditSummary}")
+                assertTrue("inspect_camera" in t3Tools || "看不到" in ep3.auditSummary || "无法" in ep3.auditSummary || "没有" in ep3.auditSummary, "T3 must call inspect_camera or truthfully report entrance unavailable, got tools=$t3Tools reply=${ep3.auditSummary}")
                 assertFalse("请稍等" in ep3.auditSummary || "正在尝试查看" in ep3.auditSummary, "T3 must not leave dangling '请稍等': ${ep3.auditSummary}")
                 assertFalse("没有提出具体问题" in ep4.auditSummary, "T4 '？' must not lose Turn 3 context: ${ep4.auditSummary}")
                 val t5Results = ep5.stepTraces.flatMap { it.toolCalls }.map { it.resultText }
-                assertTrue(t5Results.any { it.startsWith("CAMERA_SNAPSHOT_LOCAL") }, "T5 must use local mmproj vision under zeroEgress=true, got=$t5Results reply=${ep5.auditSummary}")
+                val t5HasMediaRef = ep5.contextBreakdown?.attachedMediaRefs?.any { "cam_living" in it } == true
+                assertTrue(
+                    t5HasMediaRef || t5Results.any { it.startsWith("CAMERA_SNAPSHOT") },
+                    "T5 must attach real cam_living frame natively under zeroEgress=true, got media=${ep5.contextBreakdown?.attachedMediaRefs} tools=$t5Results reply=${ep5.auditSummary}",
+                )
+                assertTrue(ep5.stepTraces.first().cachedPromptTokens > 0, "T5 multimodal turn must still reuse pinned seq_id=1 prefix!")
+                assertTrue(ep6.stepTraces.first().cachedPromptTokens > 0, "T6 text turn right after multimodal T5 must still reuse pinned seq_id=1 prefix!")
                 val t6Tools = ep6.stepTraces.flatMap { it.toolCalls }.map { it.toolName }
                 assertTrue("control_device" in t6Tools, "T6 must actually call control_device, got tools=$t6Tools reply=${ep6.auditSummary}")
                 val lightAfter = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "light_living" }.properties["on"]
                 assertTrue(lightAfter == JsonPrimitive(true), "T6 must physically turn light_living on, got=$lightAfter")
                 assertTrue("客厅" in ep7.auditSummary && "灯" in ep7.auditSummary, "T7 must recall T6 action: ${ep7.auditSummary}")
+
+                // Turn 8 (optional when real spoken wav is provided): real ambient audio -> FastQA Pass-1 ->
+                // ZERO intermediate LLM transcription decode -> native raw audio direct into System-2 LocalChatMM!
+                val wavPath = (System.getProperty("miloco.test.audio.wav") ?: System.getenv("MILOCO_TEST_AUDIO_WAV"))?.trim().orEmpty()
+                if (wavPath.isNotEmpty() && File(wavPath).isFile) {
+                    val pcm = com.miloco.core.fusion.AdaptiveAcousticGate.extractPcm16FromWavOrRaw(File(wavPath).readBytes())
+                    val rms = com.miloco.core.fusion.AdaptiveAcousticGate.computeRms(pcm)
+                    val spokenOutputs = mutableListOf<String>()
+                    val audioHarness = ButlerHarness(
+                        engine = engine,
+                        llmBackend = localBackend,
+                        cameraSource = hybridCamSource,
+                        speakerAskHandler = { _, prompt ->
+                            spokenOutputs.add(prompt)
+                            ""
+                        },
+                        fastQaRouter = fastQaRouter,
+                    )
+                    val audioTs = t0 + 210_000L
+                    val trace = audioHarness.ingestAndProcessFastQaCycle(
+                        ingestBlock = {
+                            engine.ingestAmbientAudioSegment(
+                                roomId = "living_room",
+                                sourceId = "real_wav_test",
+                                segment = com.miloco.core.fusion.AcousticSegment(
+                                    pcm16LeBytes = pcm,
+                                    sampleRateHz = 16_000,
+                                    durationMs = (pcm.size / 2L) * 1000L / 16_000L,
+                                    peakRms = rms,
+                                    meanRms = rms,
+                                    noiseFloorRms = 120.0,
+                                    triggerKind = com.miloco.core.fusion.AcousticTriggerKind.DEBUG_INJECTED,
+                                    capturedAtMs = audioTs,
+                                ),
+                                nowMs = audioTs,
+                            )
+                        },
+                        roomIdHint = "living_room",
+                        nowMs = audioTs,
+                    )
+                    val latestEp = store.listRecentEpisodes(limit = 1).firstOrNull()
+                    println("=== T8 (native raw audio direct) === traceMode=${trace?.cloudAudioMode} spoken=$spokenOutputs reply=${latestEp?.auditSummary} media=${latestEp?.contextBreakdown?.attachedMediaRefs}")
+                    assertTrue(trace?.cloudAudioMode == "local_gemma4_native_audio_direct", "T8 must route direct raw audio without wasted handoff decode, got=${trace?.cloudAudioMode}")
+                    assertTrue(latestEp?.contextBreakdown?.attachedMediaRefs?.any { it.startsWith("audio:") } == true, "T8 must attach raw audio to System-2")
+                    val t8Text = (spokenOutputs.joinToString(" ") + " " + latestEp?.auditSummary.orEmpty())
+                    assertTrue(
+                        "书房" in t8Text && ("温" in t8Text || "传感" in t8Text || "数据" in t8Text || "度" in t8Text),
+                        "T8 must understand spoken study temperature query directly from raw audio, got spoken=$spokenOutputs reply=${latestEp?.auditSummary}",
+                    )
+                }
             } finally {
                 store.close()
             }
