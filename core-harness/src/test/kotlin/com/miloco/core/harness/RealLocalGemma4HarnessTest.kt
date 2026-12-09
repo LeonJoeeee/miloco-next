@@ -150,7 +150,8 @@ class RealLocalGemma4HarnessTest {
                 // Turn 8 (optional when real spoken wav is provided): real ambient audio -> FastQA Pass-1 ->
                 // ZERO intermediate LLM transcription decode -> native raw audio direct into System-2 LocalChatMM!
                 val wavPath = (System.getProperty("miloco.test.audio.wav") ?: System.getenv("MILOCO_TEST_AUDIO_WAV"))?.trim().orEmpty()
-                if (wavPath.isNotEmpty() && File(wavPath).isFile) {
+                if (wavPath.isNotEmpty()) {
+                    assertTrue(File(wavPath).isFile, "Explicitly configured MILOCO_TEST_AUDIO_WAV does not exist: $wavPath")
                     val pcm = com.miloco.core.fusion.AdaptiveAcousticGate.extractPcm16FromWavOrRaw(File(wavPath).readBytes())
                     val rms = com.miloco.core.fusion.AdaptiveAcousticGate.computeRms(pcm)
                     val spokenOutputs = mutableListOf<String>()
@@ -187,14 +188,70 @@ class RealLocalGemma4HarnessTest {
                         nowMs = audioTs,
                     )
                     val latestEp = store.listRecentEpisodes(limit = 1).firstOrNull()
-                    println("=== T8 (native raw audio direct) === traceMode=${trace?.cloudAudioMode} spoken=$spokenOutputs reply=${latestEp?.auditSummary} media=${latestEp?.contextBreakdown?.attachedMediaRefs}")
-                    assertTrue(trace?.cloudAudioMode == "local_gemma4_native_audio_direct", "T8 must route direct raw audio without wasted handoff decode, got=${trace?.cloudAudioMode}")
-                    assertTrue(latestEp?.contextBreakdown?.attachedMediaRefs?.any { it.startsWith("audio:") } == true, "T8 must attach raw audio to System-2")
+                    println("=== T8 (warm-KV verbatim audio handoff) === traceMode=${trace?.cloudAudioMode} userPrompt=${latestEp?.userPrompt} spoken=$spokenOutputs reply=${latestEp?.auditSummary} media=${latestEp?.contextBreakdown?.attachedMediaRefs}")
+                    assertTrue(
+                        trace?.cloudAudioMode == "local_gemma4_verbatim_transcript_handoff",
+                        "T8 must transcribe verbatim from warm FastQA KV cache into text System-2, got=${trace?.cloudAudioMode}",
+                    )
+                    val latestPrompt = latestEp?.userPrompt.orEmpty()
+                    assertTrue(
+                        !latestPrompt.contains("用户要求") &&
+                            !latestPrompt.contains("🎤") &&
+                            ("书房" in latestPrompt || "温度" in latestPrompt),
+                        "T8 userPrompt must preserve resident's 1st-person verbatim speech, got=$latestPrompt",
+                    )
                     val t8Text = (spokenOutputs.joinToString(" ") + " " + latestEp?.auditSummary.orEmpty())
                     assertTrue(
                         "书房" in t8Text && ("温" in t8Text || "传感" in t8Text || "数据" in t8Text || "度" in t8Text),
-                        "T8 must understand spoken study temperature query directly from raw audio, got spoken=$spokenOutputs reply=${latestEp?.auditSummary}",
+                        "T8 must understand spoken study temperature query via verbatim handoff, got spoken=$spokenOutputs reply=${latestEp?.auditSummary}",
                     )
+
+                    // Turn 9 (optional when spoken control wav is provided): real ambient voice device control
+                    // AFTER 8 prior turns of history -> MUST actually call control_device & flip device state!
+                    val ctrlWavPath = (System.getProperty("miloco.test.control.wav") ?: System.getenv("MILOCO_TEST_CONTROL_WAV"))?.trim().orEmpty()
+                    if (ctrlWavPath.isNotEmpty()) {
+                        assertTrue(File(ctrlWavPath).isFile, "Explicitly configured MILOCO_TEST_CONTROL_WAV does not exist: $ctrlWavPath")
+                        val ctrlPcm = com.miloco.core.fusion.AdaptiveAcousticGate.extractPcm16FromWavOrRaw(File(ctrlWavPath).readBytes())
+                        val ctrlRms = com.miloco.core.fusion.AdaptiveAcousticGate.computeRms(ctrlPcm)
+                        val ctrlTs = t0 + 240_000L
+                        val ctrlTrace = audioHarness.ingestAndProcessFastQaCycle(
+                            ingestBlock = {
+                                engine.ingestAmbientAudioSegment(
+                                    roomId = "living_room",
+                                    sourceId = "real_wav_ctrl_test",
+                                    segment = com.miloco.core.fusion.AcousticSegment(
+                                        pcm16LeBytes = ctrlPcm,
+                                        sampleRateHz = 16_000,
+                                        durationMs = (ctrlPcm.size / 2L) * 1000L / 16_000L,
+                                        peakRms = ctrlRms,
+                                        meanRms = ctrlRms,
+                                        noiseFloorRms = 120.0,
+                                        triggerKind = com.miloco.core.fusion.AcousticTriggerKind.DEBUG_INJECTED,
+                                        capturedAtMs = ctrlTs,
+                                    ),
+                                    nowMs = ctrlTs,
+                                )
+                            },
+                            roomIdHint = "living_room",
+                            nowMs = ctrlTs,
+                        )
+                        val ctrlEp = store.listRecentEpisodes(limit = 1).firstOrNull()
+                        val ctrlTools = ctrlEp?.stepTraces.orEmpty().flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson})" }
+                        val acAfter = engine.worldSummary().rooms.flatMap { it.devices }.firstOrNull { it.id == "ac_living" }?.properties?.get("on")
+                        println("=== T9 (spoken AC control after 8 turns) === traceMode=${ctrlTrace?.cloudAudioMode} userPrompt=${ctrlEp?.userPrompt} tools=$ctrlTools ac_living.on=$acAfter actions=${ctrlEp?.actionsTaken} reply=${ctrlEp?.auditSummary}")
+                        assertTrue(
+                            ctrlTrace?.cloudAudioMode == "local_gemma4_verbatim_transcript_handoff",
+                            "T9 must use warm-KV verbatim transcript handoff, got=${ctrlTrace?.cloudAudioMode}",
+                        )
+                        assertTrue(
+                            ctrlEp?.stepTraces.orEmpty().flatMap { it.toolCalls }.any { it.toolName == "control_device" },
+                            "T9 must actually call control_device (never verbal-only promise!), got tools=$ctrlTools reply=${ctrlEp?.auditSummary}",
+                        )
+                        assertTrue(
+                            acAfter == JsonPrimitive(true),
+                            "T9 must physically turn ac_living ON, got=$acAfter actions=${ctrlEp?.actionsTaken}",
+                        )
+                    }
                 }
             } finally {
                 store.close()

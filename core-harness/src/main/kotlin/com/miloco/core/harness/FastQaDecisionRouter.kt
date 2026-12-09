@@ -692,14 +692,15 @@ class FastQaDecisionRouter(
 
     /**
      * Generates a verbatim speech transcript directly from the warm shared KV-Cache
-     * ONLY when handing off audio to a text-only backend (`CLOUD_LOCAL_HANDOFF` / non-audio local model).
+     * so System-2 receives the resident's exact words in text space (avoiding raw-audio No-Think
+     * tool-call drop-offs while preserving accurate multi-turn dialogue history and UI display).
      */
     suspend fun generateCachedLocalHandoff(
         cacheEpochId: Long,
-        maxTokens: Int = 128,
+        maxTokens: Int = 160,
     ): CachedCompletionResult? = executor.completeFromCached(
         expectedCacheEpochId = cacheEpochId,
-        continuationPrompt = "请逐字听写上方音频里人说出的原始中文话语（原样输出原话，严禁改写成「用户要求……」等第三人称概括，不要解释，不要寒暄，不超过 120 字）：",
+        continuationPrompt = "请逐字听写上方音频里人说出的原始中文话语（原样输出原话，严禁改写成「用户要求……」等第三人称概括，不要加引号、不要解释、不要寒暄，不超过 120 字）：",
         maxTokens = maxTokens,
         useMtp = true,
     )
@@ -721,6 +722,24 @@ class FastQaDecisionRouter(
     companion object {
         private const val MAX_RECENT_TRACES = 256
         const val MAX_MEMBER_REFERENCES = 4
+
+        private val VERBATIM_PREFIX_REGEX = Regex("""^(原话|住户原话|音频原话|转写|听写|说话内容)\s*[:：]\s*""")
+
+        /**
+         * Strips accidental wrapper quotes or label prefixes from warm-KV verbatim ASR output.
+         */
+        fun sanitizeVerbatimTranscript(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            var cleaned = raw.trim().replace("\r\n", "\n").lines().joinToString(" ") { it.trim() }.trim()
+            cleaned = cleaned.replace(VERBATIM_PREFIX_REGEX, "").trim()
+            val quotePairs = listOf('"' to '"', '\'' to '\'', '“' to '”', '「' to '」', '『' to '』')
+            for ((open, close) in quotePairs) {
+                if (cleaned.length >= 2 && cleaned.first() == open && cleaned.last() == close) {
+                    cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+                }
+            }
+            return cleaned.takeIf { it.isNotEmpty() }
+        }
 
         const val THRESHOLD_NEED_REACT = 0.45f
         const val THRESHOLD_DANGER_CHECK = 0.50f

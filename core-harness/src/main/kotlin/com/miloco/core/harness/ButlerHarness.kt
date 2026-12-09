@@ -1567,8 +1567,46 @@ class ButlerHarness(
                     return FastQaDispatchPlan.Done(trace)
                 }
                 val isLocalSystem2 = llmBackend.prefersLocalInference
-                // Fast-path A (Native Local Audio): strictly require `isLocalOnDevice && supportsAudio` so cloud
-                // failover during temporary backoff can NEVER drop raw audio at the attachment gate!
+                // Fast-path A (Primary — Warm-KV Verbatim Transcript -> Pure-Text Local System-2):
+                // FastQA Pass-1 already prefilled the audio into hot KV (`eval.kvRollbackOk`). Decoding the
+                // resident's exact 1st-person words right off warm KV (~30-130ms GPU / ~250ms NPU) avoids
+                // re-encoding audio in System-2, unlocks 100% reliable No-Think `<|tool_call>` execution even
+                // with multi-turn history (raw-audio No-Think drops tool calls into prose promises!), AND keeps
+                // real verbatim user utterances in conversation history & UI!
+                if (isLocalSystem2 &&
+                    trace.hasAudio &&
+                    eval.kvRollbackOk
+                ) {
+                    val handoff = router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 160)
+                    val handoffText = FastQaDecisionRouter.sanitizeVerbatimTranscript(handoff?.text)
+                    if (handoffText != null &&
+                        !engine.isPerceptionPaused() &&
+                        engine.currentPerceptionGeneration() == perceptionGenBefore
+                    ) {
+                        val escalatedTrace = trace.copy(
+                            decodeMs = handoff?.decodeMs ?: trace.decodeMs,
+                            usedMtp = handoff?.usedMtp ?: trace.usedMtp,
+                            mtpDrafted = handoff?.mtpDrafted ?: trace.mtpDrafted,
+                            mtpAccepted = handoff?.mtpAccepted ?: trace.mtpAccepted,
+                            cloudAudioMode = "local_gemma4_verbatim_transcript_handoff",
+                            note = "${trace.note} -> 复用热 KV 逐字听写原话转交本地 System-2",
+                        )
+                        router.recordTrace(escalatedTrace)
+                        engine.commitGateOnlyCursor(bundle.toSeq)
+                        return FastQaDispatchPlan.HandoffToAskButler(
+                            trace = escalatedTrace,
+                            userRequest = handoffText,
+                            roomId = roomId,
+                            perceptionGenBefore = perceptionGenBefore,
+                            nowMs = nowMs,
+                            preCapturedFrame = preCapturedPass2Frame,
+                            capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                        )
+                    }
+                }
+                // Fallback B (Native Local Audio direct): used ONLY when warm-KV rollback was unavailable or
+                // verbatim transcription returned empty; System-2 automatically upgrades local raw-audio turns
+                // to Think mode so tool calling remains reliable.
                 if (llmBackend.isLocalOnDevice &&
                     trace.hasAudio &&
                     llmBackend.supportsAudio &&
@@ -1584,7 +1622,7 @@ class ButlerHarness(
                         val voiceDisplayLabel = "🎤 ${roomLabel}现场语音 (${durSecs}s)"
                         val escalatedTrace = trace.copy(
                             cloudAudioMode = "local_gemma4_native_audio_direct",
-                            note = "${trace.note} -> 原始语音直通本地 System-2（零冗余转写）",
+                            note = "${trace.note} -> 热 KV 转写不可用，回退原始语音直通本地 System-2",
                         )
                         router.recordTrace(escalatedTrace)
                         engine.commitGateOnlyCursor(bundle.toSeq)
@@ -1597,38 +1635,6 @@ class ButlerHarness(
                             audioAttachment = wavAttachment,
                             preCapturedFrame = preCapturedPass2Frame,
                             capturedLocalOnlyAudio = !world.egressPolicy.canSendAudioAsr,
-                            capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
-                        )
-                    }
-                }
-                // Fallback B (Text-only local model without native audio): verbatim transcript handoff from warm KV.
-                if (isLocalSystem2 &&
-                    trace.hasAudio &&
-                    eval.kvRollbackOk
-                ) {
-                    val handoff = router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 128)
-                    val handoffText = handoff?.text?.trim()?.takeIf { it.isNotEmpty() }
-                    if (handoffText != null &&
-                        !engine.isPerceptionPaused() &&
-                        engine.currentPerceptionGeneration() == perceptionGenBefore
-                    ) {
-                        val escalatedTrace = trace.copy(
-                            decodeMs = handoff.decodeMs,
-                            usedMtp = handoff.usedMtp,
-                            mtpDrafted = handoff.mtpDrafted,
-                            mtpAccepted = handoff.mtpAccepted,
-                            cloudAudioMode = "local_gemma4_full_system2_handoff",
-                            note = "${trace.note} -> 本地复杂意图转交完整 System-2 工具链",
-                        )
-                        router.recordTrace(escalatedTrace)
-                        engine.commitGateOnlyCursor(bundle.toSeq)
-                        return FastQaDispatchPlan.HandoffToAskButler(
-                            trace = escalatedTrace,
-                            userRequest = handoffText,
-                            roomId = roomId,
-                            perceptionGenBefore = perceptionGenBefore,
-                            nowMs = nowMs,
-                            preCapturedFrame = preCapturedPass2Frame,
                             capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
                         )
                     }
@@ -1694,7 +1700,7 @@ class ButlerHarness(
                     trace
                 }
                 router.recordTrace(finalTrace)
-                val handoffText = handoff?.text?.trim()?.takeIf { it.isNotEmpty() }
+                val handoffText = FastQaDecisionRouter.sanitizeVerbatimTranscript(handoff?.text)
                     ?: bundle.renderedContextText.take(1_200)
                 if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGenBefore) {
                     engine.commitGateOnlyCursor(bundle.toSeq)
@@ -2347,7 +2353,7 @@ class ButlerHarness(
             }
             inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank() -> {
                 val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
-                "【来自${roomLabel}的现场语音指令（若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；请自主决定静默执行或调用 ask_via_speaker 在${roomLabel}简短口语回复）】\n${directUserRequest.trim()}"
+                "【来自${roomLabel}的现场语音指令（若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；控设备必须调用 control_device，同房可见动作静默执行，查询/跨房/提醒调用 ask_via_speaker 在${roomLabel}简短口语回复）】\n${directUserRequest.trim()}"
             }
             !directUserRequest.isNullOrBlank() -> expandSlashCommandIfNeeded(
                 rawPrompt = directUserRequest,
@@ -2515,6 +2521,10 @@ class ButlerHarness(
         val effectiveReasoningEffort = when {
             priority == TurnPriority.SAFETY -> "high"
             cleanOverride != null -> cleanOverride
+            // Local Gemma 4 raw-audio direct fallback MUST NOT run No-Think ("low") because audio+history in
+            // No-Think drops tool calls into conversational prose; upgrade to at least "medium" Think mode.
+            isLocalBackend && audioAttachment != null ->
+                if (configuredPref in setOf("medium", "high", "xhigh", "max")) configuredPref else "medium"
             configuredPref in validEfforts -> configuredPref
             decisionsRoutedLocalEffort != null -> decisionsRoutedLocalEffort
             isLocalBackend -> "medium"
@@ -2782,7 +2792,7 @@ class ButlerHarness(
                 allowKeyframeEgress = liveEgressPolicy.allowKeyframeEgress && !forceNoCloudKeyframesForTurn,
                 allowAudioAsrEgress = liveEgressPolicy.allowAudioAsrEgress && !forceNoCloudAudioForTurn,
             )
-            val resp = llmBackend.complete(
+            var resp = llmBackend.complete(
                 ChatCompletionRequest(
                     messages = messages.toList(),
                     tools = stepTools,
@@ -2794,6 +2804,41 @@ class ButlerHarness(
                     isDirectUserTurn = !directUserRequest.isNullOrBlank(),
                 ),
             )
+            // If a direct user turn exhausted its thinking budget before emitting visible output or tool calls,
+            // do ONE concise recovery attempt and feed its output through the unified tool/grounding pipeline!
+            val initialToolsEmpty = stepTools.isEmpty() || resp.toolCalls.isEmpty()
+            if (initialToolsEmpty &&
+                resp.content.isBlank() &&
+                !directUserRequest.isNullOrBlank() &&
+                !resp.reasoningContent.isNullOrBlank() &&
+                turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
+                !turnLoopState.emptyReplyRetried
+            ) {
+                turnLoopState.emptyReplyRetried = true
+                val recoveryEffort = if (isLocalBackend && audioAttachment != null) effectiveReasoningEffort else "low"
+                val retryResp = runCatching {
+                    llmBackend.complete(
+                        ChatCompletionRequest(
+                            messages = messages.toList(),
+                            tools = stepTools,
+                            reasoningEffort = recoveryEffort,
+                            maxTokens = 1024,
+                            profile = InferenceCallProfile.NORMAL_BUTLER,
+                            egressPolicy = stepEgressPolicy,
+                            systemPrefixHash = assembled.systemPrefixHash,
+                            isDirectUserTurn = true,
+                        ),
+                    )
+                }.getOrNull()
+                if (retryResp != null &&
+                    (retryResp.content.isNotBlank() || (stepTools.isNotEmpty() && retryResp.toolCalls.isNotEmpty()))
+                ) {
+                    totalPromptTokens += resp.usage.promptTokens
+                    totalCachedTokens += resp.usage.cachedPromptTokens
+                    totalCompletionTokens += resp.usage.completionTokens
+                    resp = retryResp
+                }
+            }
             val llmStepElapsedMs = (System.currentTimeMillis() - llmStepStartMs).coerceAtLeast(1L)
             lastModelUsed = resp.modelUsed
             totalPromptTokens += resp.usage.promptTokens
@@ -2846,49 +2891,39 @@ class ButlerHarness(
                         toolCalls = emptyList(),
                     ),
                 )
-                // If a direct user turn exhausted its thinking budget before emitting visible output,
-                // do ONE concise non-thinking retry instead of falling back to the background silence placeholder!
-                if (resp.content.isBlank() &&
-                    !directUserRequest.isNullOrBlank() &&
-                    !resp.reasoningContent.isNullOrBlank() &&
-                    turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
-                    !turnLoopState.emptyReplyRetried
-                ) {
-                    turnLoopState.emptyReplyRetried = true
-                    messages.removeAt(messages.lastIndex)
-                    val retryResp = runCatching {
-                        llmBackend.complete(
-                            ChatCompletionRequest(
-                                messages = messages.toList(),
-                                tools = stepTools,
-                                reasoningEffort = "low",
-                                maxTokens = 1024,
-                                profile = InferenceCallProfile.NORMAL_BUTLER,
-                                egressPolicy = engine.worldSummary().egressPolicy,
-                                systemPrefixHash = assembled.systemPrefixHash,
-                                isDirectUserTurn = true,
-                            ),
-                        )
-                    }.getOrNull()
-                    if (retryResp != null && retryResp.content.isNotBlank()) {
-                        lastModelUsed = retryResp.modelUsed
-                        totalPromptTokens += retryResp.usage.promptTokens
-                        totalCachedTokens += retryResp.usage.cachedPromptTokens
-                        totalCompletionTokens += retryResp.usage.completionTokens
-                        messages.add(ChatMessage(role = ChatRole.ASSISTANT, content = retryResp.content))
-                        val inferredDecision = inferDefaultDecision(
-                            pendingWatch = turnLoopState.pendingWatch,
-                            awaitingApproval = turnLoopState.awaitingApprovalQueued,
-                            escalated = turnLoopState.escalatedEmergency,
-                            acted = actionsTaken.size > (resumedWatch?.actionsTaken?.size ?: 0),
-                        )
-                        turnLoopState.explicitFinish = inferredDecision to retryResp.content.trim()
-                        break
-                    }
-                    messages.add(ChatMessage(role = ChatRole.ASSISTANT, content = resp.content))
-                }
                 val rawProse = resp.content.trim()
                 val newActions = actionsTaken.drop(resumedWatch?.actionsTaken?.size ?: 0)
+                // Grounding guard: NEVER silently accept a fake device-control promise (e.g. "好的，我这就打开书房的空调。")
+                // or leaked plain-text tool syntax ("control_device(...)") when 0 tools actually executed!
+                // Give the model ONE corrective in-loop retry (reusing live seq_id=0 KV cache) to emit real tool calls.
+                if (isUnbackedActionClaim(rawProse) &&
+                    !isPassiveObserver &&
+                    !directUserRequest.isNullOrBlank() &&
+                    !turnLoopState.forceTextFinalization &&
+                    stepTools.any { it.name == "control_device" } &&
+                    newActions.isEmpty() &&
+                    !turnLoopState.awaitingApprovalQueued
+                ) {
+                    if (!turnLoopState.unbackedActionRetried && step < totalStepsCap - 1) {
+                        turnLoopState.unbackedActionRetried = true
+                        val retryAudio = if (llmBackend.isLocalOnDevice && audioAttachment != null && canAttachAudioDirectlyToLlm) {
+                            audioAttachment
+                        } else {
+                            null
+                        }
+                        messages.add(
+                            ChatMessage(
+                                role = ChatRole.USER,
+                                content = "【系统校验】你刚才仅输出了口头答应或纯文本函数名，尚未真正发出任何工具调用（本轮实际执行设备动作=0）。若住户要求开关/调节设备、查看画面或设提醒，请立刻发出正式工具调用（例如 control_device）；如果确实无法操作或无需操作，请直接如实说明原因，严禁仅口头承诺或把函数名写成普通文本。",
+                                audio = retryAudio,
+                            ),
+                        )
+                        continue
+                    }
+                    // Fail-honest: even after retry, NEVER speak or show an unbacked actuation promise!
+                    turnLoopState.explicitFinish = TurnDecision.NO_OP to "抱歉，本轮未能成功下发设备控制指令（尚未实际操作设备），请再试一次。"
+                    break
+                }
                 val lastCompletedAction = newActions.lastOrNull { act ->
                     !act.startsWith("QUEUED_APPROVAL:") &&
                         !act.startsWith("RBAC_DENIED:") &&
@@ -3780,6 +3815,7 @@ class ButlerHarness(
         var lastSpokenPrompt: String? = null,
         var hadResidentSpeakerReply: Boolean = false,
         var emptyReplyRetried: Boolean = false,
+        var unbackedActionRetried: Boolean = false,
         var consecutiveDuplicateSteps: Int = 0,
         var forceTextFinalization: Boolean = false,
         val executedControlKeys: MutableSet<String> = HashSet(),
@@ -4050,8 +4086,13 @@ class ButlerHarness(
                         !directUserRequest.isNullOrBlank() &&
                         primaryRoom != null &&
                         (resolveCanonicalRoomId(primaryRoom, world) ?: primaryRoom) == roomId
+                    val hasExecutedDeviceOrScene = state.executedControlKeys.isNotEmpty() || actionsTaken.any {
+                        it.startsWith("scene:") || (it.contains(".") && it.contains("=") && !it.startsWith("QUEUED_APPROVAL:"))
+                    }
                     if (prompt.isEmpty()) {
                         "INVALID_ARGUMENTS: shortPrompt 不能为空"
+                    } else if (!hasExecutedDeviceOrScene && !state.awaitingApprovalQueued && isUnbackedActionClaim(prompt)) {
+                        "REJECTED_UNBACKED_CLAIM: 你尚未执行任何设备控制工具，禁止通过音箱播报已执行或即将执行的承诺，请先调用 control_device！"
                     } else if ((isRoomVoiceBlocked(roomId, nowMs, allowBusyRoomDirectReply = isDirectVoiceReplyToSourceRoom)) && priority != TurnPriority.SAFETY) {
                         state.blockedVoiceRooms.add(roomId)
                         "BLOCKED_QUIET_HOURS: 当前房间处于睡眠/不可语音打扰状态或全屋 SLEEP 模式，非紧急场景禁止音箱发声"
@@ -4362,8 +4403,25 @@ class ButlerHarness(
                     assistantProse.isNotBlank() -> assistantProse
                     else -> "管家已完成本轮态势评估 ($parsedDec)"
                 }
-                state.explicitFinish = parsedDec to summary
-                "TURN_FINISHED: $parsedDec"
+                val hasExecutedDeviceOrScene = state.executedControlKeys.isNotEmpty() || actionsTaken.any {
+                    it.startsWith("scene:") || (it.contains(".") && it.contains("=") && !it.startsWith("QUEUED_APPROVAL:"))
+                }
+                if (!directUserRequest.isNullOrBlank() &&
+                    !hasExecutedDeviceOrScene &&
+                    !state.awaitingApprovalQueued &&
+                    isUnbackedActionClaim(summary)
+                ) {
+                    if (!isFinalizerStep && !state.unbackedActionRetried) {
+                        state.unbackedActionRetried = true
+                        "REJECTED_UNBACKED_CLAIM: 你尚未执行任何设备控制工具（实际执行动作=0），禁止在 finish_turn 中声称已打开/关闭/调整设备，请先调用 control_device！"
+                    } else {
+                        state.explicitFinish = TurnDecision.NO_OP to "抱歉，本轮未能成功下发设备控制指令（尚未实际操作设备），请再试一次。"
+                        "TURN_FINISHED_UNBACKED_GUARD: NO_OP"
+                    }
+                } else {
+                    state.explicitFinish = parsedDec to summary
+                    "TURN_FINISHED: $parsedDec"
+                }
             }
 
             else -> "UNKNOWN_TOOL: ${tc.name}"
@@ -5653,6 +5711,33 @@ class ButlerHarness(
         private val CLEAR_SLASH_COMMANDS: Set<String> = setOf("/clear", "/reset", "/清空", "/新对话")
         private val COMPACT_SLASH_COMMANDS: Set<String> = setOf("/compact", "/压缩")
         private const val SHORT_DEDUP_WINDOW_MS: Long = 60_000L
+
+        private val LEAKED_TOOL_SYNTAX_REGEX = Regex(
+            """(?:call:)?\b(control_device|inspect_camera|manage_schedule|manage_semantic_watch|trigger_scene|pin_directive|update_household_profile)\s*[(\{]""",
+        )
+        private val UNBACKED_ACTION_PROMISE_PREFIX_REGEX = Regex(
+            """(我这就|这就为您|这就帮您|这就去|马上为您|马上帮您|正在为您|正在帮您|已为您|已经为您|已帮您|已经帮您|已经把|已把|这就把|马上把)""",
+        )
+        private val UNBACKED_ACTION_VERB_REGEX = Regex(
+            """(打开|开启|关闭|关掉|调到|调至|调整|调节|设为|设置|切换|调高|调低|启动|停止)""",
+        )
+        private val UNBACKED_ACK_DONE_REGEX = Regex(
+            """(?:好的|行|没问题|收到|明白)[^。！？\n]{0,18}(?:已|已经)(?:打开|开启|关闭|关掉|调到|调至|调好|关好|开好|设为|设置)""",
+        )
+        private val UNBACKED_ACTION_EXCLUSION_REGEX = Regex(
+            """(刚才|之前|上次|已经开着|本来就|原本就|已是|目前是|当前是|无法|未能|没找到|离线|不支持|请您|请问|是否需要|要不要|暂不能|权限|确认)""",
+        )
+
+        internal fun isUnbackedActionClaim(rawProse: String): Boolean {
+            val trimmed = rawProse.trim()
+            if (trimmed.isEmpty()) return false
+            if (LEAKED_TOOL_SYNTAX_REGEX.containsMatchIn(trimmed)) return true
+            if (trimmed.length > 140) return false
+            if (UNBACKED_ACTION_EXCLUSION_REGEX.containsMatchIn(trimmed)) return false
+            return UNBACKED_ACK_DONE_REGEX.containsMatchIn(trimmed) ||
+                (UNBACKED_ACTION_PROMISE_PREFIX_REGEX.containsMatchIn(trimmed) &&
+                    UNBACKED_ACTION_VERB_REGEX.containsMatchIn(trimmed))
+        }
 
         private fun isWithinShortDedupWindow(
             window: ConcurrentHashMap<String, Long>,

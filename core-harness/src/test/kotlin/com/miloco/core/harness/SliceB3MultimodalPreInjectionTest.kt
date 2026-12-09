@@ -33,6 +33,8 @@ class SliceB3MultimodalPreInjectionTest {
         pNeedVision: Float = 0.92f,
         pNeedThink: Float = 0.12f,
         pNeedReact: Float = 0.96f,
+        kvRollbackOk: Boolean = true,
+        cachedTranscript: String = "管家，帮我把客厅空调关掉。",
     ): Pair<FastQaExecutor, () -> Int> {
         var cachedContCalls = 0
         val exec = object : FastQaExecutor {
@@ -72,7 +74,7 @@ class SliceB3MultimodalPreInjectionTest {
                     ok = true,
                     cacheEpochId = 7L,
                     basePos = 100,
-                    kvRollbackOk = true,
+                    kvRollbackOk = kvRollbackOk,
                     prefillMs = 15L,
                     fastQaMs = 10L,
                     answers = ans,
@@ -86,7 +88,7 @@ class SliceB3MultimodalPreInjectionTest {
                 useMtp: Boolean,
             ): CachedCompletionResult {
                 cachedContCalls += 1
-                return CachedCompletionResult(ok = true, text = "fallback transcript")
+                return CachedCompletionResult(ok = true, text = cachedTranscript)
             }
 
             override suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse? = null
@@ -228,7 +230,7 @@ class SliceB3MultimodalPreInjectionTest {
     }
 
     @Test
-    fun ambientAudioFeedsRawVoiceDirectlyToLocalSystem2WithZeroIntermediateLlmDecode() = runTest {
+    fun ambientAudioFallbackFeedsRawVoiceDirectlyToLocalSystem2WhenKvRollbackUnavailable() = runTest {
         val store = MilocoStore.openInMemory()
         try {
             val engine = MilocoEngine.createWithMock(store, SchedulerConfig(periodicTickSecs = 60))
@@ -244,12 +246,17 @@ class SliceB3MultimodalPreInjectionTest {
                     capturedRequests.add(request)
                     return ChatCompletionResponse(
                         modelUsed = backendName,
-                        content = "好的，已帮您关闭空调。",
+                        content = "客厅现在 24 度，湿度 52%。",
                         finishReason = "stop",
                     )
                 }
             }
-            val (exec, cachedContCount) = stubFastQaExecutor(pNeedVision = 0.05f, pNeedThink = 0.08f, pNeedReact = 0.97f)
+            val (exec, cachedContCount) = stubFastQaExecutor(
+                pNeedVision = 0.05f,
+                pNeedThink = 0.08f,
+                pNeedReact = 0.97f,
+                kvRollbackOk = false,
+            )
             val harness = ButlerHarness(
                 engine = engine,
                 llmBackend = localMultimodalBackend,
@@ -278,7 +285,7 @@ class SliceB3MultimodalPreInjectionTest {
                 nowMs = 1_765_300_100_000L,
             )
             assertNotNull(trace)
-            assertEquals(0, cachedContCount(), "Must skip wasted generateCachedLocalHandoff LLM decode when local System-2 supports native audio!")
+            assertEquals(0, cachedContCount(), "Must skip generateCachedLocalHandoff when kvRollbackOk=false and fall back directly to local native audio!")
             assertEquals(1, capturedRequests.size, "System-2 must receive the ambient audio turn directly")
             val userMsg = capturedRequests.single().messages.last { it.role == ChatRole.USER }
             assertNotNull(userMsg.audio, "Raw WAV audio must be attached directly to System-2 user turn")
@@ -365,7 +372,7 @@ class SliceB3MultimodalPreInjectionTest {
                             probabilities = mapOf(q.options.first() to p, q.options.last() to (1f - p)),
                         )
                     }
-                    return FastQaEvaluationResult(ok = true, cacheEpochId = 9L, basePos = 80, kvRollbackOk = true, answers = ans)
+                    return FastQaEvaluationResult(ok = true, cacheEpochId = 9L, basePos = 80, kvRollbackOk = false, answers = ans)
                 }
                 override suspend fun completeFromCached(expectedCacheEpochId: Long, continuationPrompt: String, maxTokens: Int, useMtp: Boolean): CachedCompletionResult {
                     cachedContCalls += 1
