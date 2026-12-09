@@ -2095,6 +2095,10 @@ class SupervisorIsolatedInferenceClient(
                     accChars += est
                 }
                 staticPrefix + keptRev.asReversed()
+            } else if (request.profile == com.miloco.core.domain.InferenceCallProfile.DREAMING_BATCH) {
+                // Compaction/dreaming batches on compact 4K devices must retain all batch messages
+                // rather than silently slicing history down to the last 2 turns before deleting SQLite rows.
+                historyAndTurn
             } else {
                 // Compact 4K mode omits Few-Shots and folds static house context into SYSTEM above.
                 val lastUserGlobalIdx = historyAndTurn.indexOfLast { it.value.role == ChatRole.USER }

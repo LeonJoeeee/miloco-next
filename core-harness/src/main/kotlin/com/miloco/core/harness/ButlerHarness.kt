@@ -18,6 +18,7 @@ import com.miloco.core.domain.ChatToolSpec
 import com.miloco.core.domain.CommandActor
 import com.miloco.core.domain.CommandOutcome
 import com.miloco.core.domain.ConversationNote
+import com.miloco.core.domain.CooldownSummary
 import com.miloco.core.domain.DecisionRoute
 import com.miloco.core.domain.DecisionTrace
 import com.miloco.core.domain.DecisionVector
@@ -65,6 +66,7 @@ import com.miloco.core.domain.TurnPriority
 import com.miloco.core.domain.VisionDescriber
 import com.miloco.core.domain.WakeReason
 import com.miloco.core.domain.WatchTriggerFilter
+import com.miloco.core.domain.WorldSummaryView
 import com.miloco.core.domain.booleanOrNullCompat
 import com.miloco.core.fusion.HostSpeakerEchoGuard
 import com.miloco.core.fusion.KernelSafetyGrant
@@ -299,7 +301,7 @@ class ButlerHarness(
     val fastQaRouter: FastQaDecisionRouter? = null,
     private val localVisionDescriber: (suspend (jpegBytes: ByteArray, cameraLabel: String, userQuestion: String?) -> String?)? = null,
     private val echoGuardProvider: () -> HostSpeakerEchoGuard? = { null },
-    private val maxLiveSessionTokens: Int = 12_000,
+    private val maxLiveSessionTokens: Int = SessionCompactor.DEFAULT_MAX_LIVE_SESSION_TOKENS,
     private val maxAgentSteps: Int = 8,
     private val maxDailyProactiveVisionFrames: Int = 180,
     private val volatileAudioCache: VolatileSessionAudioCache = VolatileSessionAudioCache(),
@@ -344,6 +346,7 @@ class ButlerHarness(
 
     init {
         engine.registerSessionAudio(volatileAudioCache, llmBackend::resetSessionKvCache)
+        fastQaRouter?.let { engine.registerSessionKvResetter(it::resetNativeCache) }
         // Wire live WebSocket alert emission so `companion_ws_push` delivers real WS events to clients & UI!
         riskRouter.addOrReplaceChannel(
             object : NotificationChannel {
@@ -1096,9 +1099,23 @@ class ButlerHarness(
     private fun pcmAttachment(pcm: ByteArray, durationMs: Long) =
         ChatAudioAttachment(format = "pcm16", base64Data = Base64.getEncoder().encodeToString(pcm), durationMs = durationMs)
 
-    private suspend fun releaseCompactedAudio(retiredIds: Set<String>) {
-        volatileAudioCache.deleteAudios(retiredIds)
-        llmBackend.resetSessionKvCache()
+    private fun compactionAudioLookup(nowMs: Long): (SessionTurnEntry) -> ChatAudioAttachment? {
+        val generation = volatileAudioCache.currentGeneration()
+        return { turn ->
+            turn.audioRefId?.takeIf {
+                !engine.isPerceptionPaused() && volatileAudioCache.currentGeneration() == generation
+            }?.let { volatileAudioCache.readAudioPcm(it, nowMs) }?.let { pcmAttachment(it, turn.audioDurationMs) }
+        }
+    }
+
+    private suspend fun compactIfOverBudget(world: WorldSummaryView, cooldowns: List<CooldownSummary>, nowMs: Long) {
+        SessionCompactor.compactIfOverBudget(
+            store = engine.store, world = world, activeWatches = watchRegistry.listActiveWatches(),
+            activeCooldowns = cooldowns, maxLiveSessionTokens = maxLiveSessionTokens, nowMs = nowMs,
+            llmBackend = llmBackend, audioLookup = compactionAudioLookup(nowMs),
+            audioCache = volatileAudioCache,
+            onCompacted = { volatileAudioCache.deleteAudios(it, nowMs) },
+        )
     }
 
     private sealed interface FastQaDispatchPlan {
@@ -1131,6 +1148,19 @@ class ButlerHarness(
         ) : FastQaDispatchPlan
         data class HandoffToWakeTurn(
             val trace: DecisionTrace,
+            val bundleToSeq: Long,
+            val nowMs: Long,
+        ) : FastQaDispatchPlan
+        data class HandoffToLocalSharedKvFallback(
+            val router: FastQaDecisionRouter,
+            val failTrace: DecisionTrace,
+            val failNote: String,
+            val userRequest: String,
+            val roomId: String,
+            val wavAttachment: ChatAudioAttachment?,
+            val turnAudio: RetainedTurnAudio?,
+            val audioGen: Long,
+            val perceptionGenBefore: Long,
             val bundleToSeq: Long,
             val nowMs: Long,
         ) : FastQaDispatchPlan
@@ -1207,6 +1237,36 @@ class ButlerHarness(
                 nowMs = plan.nowMs,
             )
             plan.trace
+        }
+        is FastQaDispatchPlan.HandoffToLocalSharedKvFallback -> {
+            // Executed strictly outside `fastQaMutex` so acquiring `slowLaneMutex` inside `askButlerWithPreCapturedFrame`
+            // can never AB-BA deadlock with `/clear` (which acquires `slowLaneMutex` -> `fastQaMutex`).
+            runCatching {
+                askButlerWithPreCapturedFrame(
+                    userRequest = plan.userRequest,
+                    callerRole = MemberRole.MEMBER,
+                    nowMs = plan.nowMs,
+                    inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                    sourceRoomId = plan.roomId,
+                    audioAttachment = plan.wavAttachment,
+                    turnAudio = plan.turnAudio,
+                    expectedAudioGeneration = plan.audioGen,
+                    expectedPerceptionGen = plan.perceptionGenBefore,
+                    decisionTraceOverride = plan.failTrace,
+                )
+            }.onFailure {
+                saveFastQaEpisode(
+                    roomId = plan.roomId,
+                    decision = TurnDecision.NO_OP,
+                    auditSummary = "${plan.failNote}（云端兜底亦不可用）",
+                    actionsTaken = listOf("local_shared_kv_failed"),
+                    modelUsed = "local:${plan.router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
+                    trace = plan.failTrace,
+                    nowMs = plan.nowMs,
+                )
+                engine.commitButlerCursorUpTo(plan.bundleToSeq, WakeReason.ImmediateWake(listOf(plan.bundleToSeq)), plan.nowMs)
+            }
+            plan.failTrace
         }
         is FastQaDispatchPlan.HandoffToCloudNativeAudio -> {
             val beforeEpId = engine.store.listRecentEpisodes(limit = 1).firstOrNull()?.episodeId
@@ -1682,19 +1742,17 @@ class ButlerHarness(
                         )
                     }
                 }
-                return FastQaDispatchPlan.Done(
-                    executeLocalSharedKvTurn(
-                        router = router,
-                        bundle = bundle,
-                        roomId = roomId,
-                        world = world,
-                        baseTrace = trace,
-                        cacheEpochId = eval.cacheEpochId,
-                        consumedPcm = consumedPcm,
-                        audioGen = audioGen,
-                        perceptionGenBefore = perceptionGenBefore,
-                        nowMs = nowMs,
-                    ),
+                return executeLocalSharedKvTurn(
+                    router = router,
+                    bundle = bundle,
+                    roomId = roomId,
+                    world = world,
+                    baseTrace = trace,
+                    cacheEpochId = eval.cacheEpochId,
+                    consumedPcm = consumedPcm,
+                    audioGen = audioGen,
+                    perceptionGenBefore = perceptionGenBefore,
+                    nowMs = nowMs,
                 )
             }
 
@@ -1791,7 +1849,7 @@ class ButlerHarness(
         audioGen: Long,
         perceptionGenBefore: Long,
         nowMs: Long,
-    ): DecisionTrace {
+    ): FastQaDispatchPlan {
         val canonicalRoomId = resolveCanonicalRoomId(roomId, world) ?: roomId
         val roomLabel = world.topology.roomName(canonicalRoomId)
         val sortedRooms = world.rooms.sortedBy { if (it.roomId == canonicalRoomId) 0 else 1 }
@@ -1827,7 +1885,7 @@ class ButlerHarness(
             volatileAudioCache.currentGeneration() != audioGen
         ) {
             engine.commitGateOnlyCursor(bundle.toSeq)
-            return baseTrace.copy(note = "${baseTrace.note} (感知在本地生成期间暂停，已取消控家与播报)")
+            return FastQaDispatchPlan.Done(baseTrace.copy(note = "${baseTrace.note} (感知在本地生成期间暂停，已取消控家与播报)"))
         }
         if (comp == null || !comp.ok) {
             val failNote = "本地共享 KV 续写失败 (${comp?.error ?: "null"})"
@@ -1843,31 +1901,19 @@ class ButlerHarness(
                 } else {
                     null
                 }
-                runCatching {
-                    askButlerWithPreCapturedFrame(
-                        userRequest = bundle.renderedContextText.take(1_200),
-                        callerRole = MemberRole.MEMBER,
-                        nowMs = nowMs,
-                        inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
-                        sourceRoomId = roomId,
-                        audioAttachment = wavAttachment,
-                        turnAudio = audio,
-                        expectedAudioGeneration = audioGen,
-                        expectedPerceptionGen = perceptionGenBefore,
-                        decisionTraceOverride = failTrace,
-                    )
-                }.onFailure {
-                    saveFastQaEpisode(
-                        roomId = roomId,
-                        decision = TurnDecision.NO_OP,
-                        auditSummary = "$failNote（云端兜底亦不可用）",
-                        actionsTaken = listOf("local_shared_kv_failed"),
-                        modelUsed = "local:${router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
-                        trace = failTrace,
-                        nowMs = nowMs,
-                    )
-                    engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
-                }
+                return FastQaDispatchPlan.HandoffToLocalSharedKvFallback(
+                    router = router,
+                    failTrace = failTrace,
+                    failNote = failNote,
+                    userRequest = bundle.renderedContextText.take(1_200),
+                    roomId = roomId,
+                    wavAttachment = wavAttachment,
+                    turnAudio = audio,
+                    audioGen = audioGen,
+                    perceptionGenBefore = perceptionGenBefore,
+                    bundleToSeq = bundle.toSeq,
+                    nowMs = nowMs,
+                )
             } else if (!baseTrace.hasAudio && comp?.error == "cache_epoch_mismatch") {
                 // Another higher-priority turn invalidated seq_id=0 KV concurrently; advance gate only cleanly.
                 engine.commitGateOnlyCursor(bundle.toSeq)
@@ -1883,7 +1929,7 @@ class ButlerHarness(
                 )
                 engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
             }
-            return failTrace
+            return FastQaDispatchPlan.Done(failTrace)
         }
 
         val finalTrace = baseTrace.copy(
@@ -2035,7 +2081,7 @@ class ButlerHarness(
             nowMs = nowMs,
         )
         engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
-        return finalTrace
+        return FastQaDispatchPlan.Done(finalTrace)
     }
 
     private suspend fun updateRoomSituationFromFastQa(
@@ -2403,15 +2449,7 @@ class ButlerHarness(
         val cachedWeather = runCatching {
             engine.store.getKv<com.miloco.core.domain.HouseholdWeatherSnapshot>(WeatherService.KV_HOUSEHOLD_WEATHER)
         }.getOrNull()?.takeIf { WeatherService.matchesProfileLocation(it, householdProfile) }
-        SessionCompactor.compactIfOverBudget(
-            store = engine.store,
-            world = world,
-            activeWatches = watchRegistry.listActiveWatches(),
-            activeCooldowns = ov.activeCooldowns,
-            maxLiveSessionTokens = maxLiveSessionTokens,
-            onCompacted = ::releaseCompactedAudio,
-            nowMs = nowMs,
-        )
+        compactIfOverBudget(world, ov.activeCooldowns, nowMs)
         val handoverBriefing = engine.store.getHandoverBriefing()
         val priorTurns = engine.store.listSessionTurns()
 
@@ -3540,15 +3578,7 @@ class ButlerHarness(
         )
         val updatedWorld = engine.worldSummary()
         val updatedOv = engine.overview(nowMs)
-        SessionCompactor.compactIfOverBudget(
-            store = engine.store,
-            world = updatedWorld,
-            activeWatches = watchRegistry.listActiveWatches(),
-            activeCooldowns = updatedOv.activeCooldowns,
-            maxLiveSessionTokens = maxLiveSessionTokens,
-            onCompacted = ::releaseCompactedAudio,
-            nowMs = nowMs,
-        )
+        compactIfOverBudget(updatedWorld, updatedOv.activeCooldowns, nowMs)
         return record
     }
 
@@ -3776,8 +3806,13 @@ class ButlerHarness(
                 if (q.isEmpty()) {
                     "EMPTY_QUERY"
                 } else {
-                    val allowAdultPrivate = callerRole.canApproveIrreversible && !inputChannel.isAmbientAudio
-                    val hits = runCatching { engine.store.searchMemoriesFts(q, limit = 8) }.getOrDefault(emptyList())
+                    val allowAdultPrivate = callerRole.canApproveIrreversible && inputChannel.isAppChat
+                    // Unconsolidated session archives feed Dreaming. Replaying one through this tool would
+                    // let a new chat recover details from before its /clear boundary.
+                    val hits = runCatching {
+                        engine.store.searchMemoriesFts(q, limit = 8, nowMs = nowMs,
+                            includeAdultOnly = allowAdultPrivate, includeEpisodeArchives = false)
+                    }.getOrDefault(emptyList())
                         .filter { room.isNullOrBlank() || it.roomId == null || it.roomId == room }
                         .filter { entry ->
                             // Child / Guest / unauthenticated ambient audio callers cannot retrieve adult
@@ -3787,7 +3822,10 @@ class ButlerHarness(
                     if (hits.isEmpty()) {
                         "NO_MEMORY_MATCH"
                     } else {
-                        hits.joinToString("\n") { "- [${it.tier} ${it.memoryId}] ${it.content}" }
+                        val privateRecall = hits.any { it.adultOnly || it.tier == com.miloco.core.domain.MemoryTier.WORKING.name }
+                        hits.joinToString("\n", prefix = if (privateRecall) "$APP_PRIVATE_MEMORY_RECEIPT\n" else "") {
+                            "- [${it.tier} ${it.memoryId}] ${it.content}"
+                        }
                     }
                 }
             })
@@ -4824,12 +4862,23 @@ class ButlerHarness(
                 "RBAC_DENIED:slash:$head",
             )
         } else if (isClear) {
-            val clearedCount = engine.clearLiveSessionContext()
-            Triple(
-                TurnDecision.ACTED,
-                "已清空当前对话上下文（清除 $clearedCount 轮活跃历史与交接摘要；长期家庭档案、家规、定时提醒与历史记录均已保留）。下一句将以全新轻装上下文开始。",
-                "session:clear($clearedCount)",
+            val boundary = EpisodeRecord(
+                episodeId = epId, roomId = sourceRoomId, state = EpisodeState.CLOSED, decision = TurnDecision.ACTED,
+                triggerEventId = "session:clear", actionsTaken = listOf("session:clear"), userPrompt = "/clear",
+                auditSummary = "已开启全新对话：清空当前会话历史、交接简报、情景闲聊脉络、内存语音缓存与本地推理 KV 缓存（长期记忆、家规与提醒已保留）。",
+                modelUsed = "system:slash-command", createdAtMs = nowMs, updatedAtMs = nowMs,
             )
+            // Direct turns already own the slow lane. Wait for any in-flight FastQA observation
+            // before clearing its notes and worker, in the same lock order as normal observations.
+            fastQaMutex.withLock {
+                situationMutex.withLock {
+                    val key = situationKvKey(activeHomeScopeId())
+                    withContext(NonCancellable) {
+                        engine.clearLiveSessionContext(situationKey = key, boundary = boundary, nowMs = nowMs)
+                    }
+                }
+            }
+            return boundary
         } else {
             val arg = parts.getOrNull(1)?.lowercase()
             val keepTail = when {
@@ -4839,25 +4888,35 @@ class ButlerHarness(
             }
             val world = engine.worldSummary()
             val ov = engine.overview(nowMs)
+            var releasedAudio = 0
             val outcome = SessionCompactor.forceCompactNow(
                 store = engine.store,
                 world = world,
                 activeWatches = watchRegistry.listActiveWatches(),
                 activeCooldowns = ov.activeCooldowns,
                 keepTailTurns = keepTail,
-                onCompacted = ::releaseCompactedAudio,
+                llmBackend = llmBackend,
+                audioLookup = compactionAudioLookup(nowMs),
+                audioCache = volatileAudioCache,
+                onCompacted = { releasedAudio = volatileAudioCache.deleteAudios(it, nowMs) },
                 nowMs = nowMs,
             )
             if (outcome == null) {
                 Triple(
                     TurnDecision.NO_OP,
-                    "当前活跃会话历史已经很精简（无可压缩的旧轮次），无需再压缩。如需彻底重新开始，可发送 /clear。",
+                    "本次未压缩旧轮次，释放 0 段语音，未写入 EPISODE_ARCHIVE。可发送 /clear 开启全新会话。",
                     "session:compact(noop)",
                 )
             } else {
+                val method = when {
+                    !outcome.briefing.compactedByLlm -> "确定性提取（降级）"
+                    outcome.usedFallback -> "LLM 语义压缩（部分内容使用确定性提取）"
+                    else -> "LLM 语义压缩"
+                }
+                val archive = if (outcome.archiveWritten) "已写入 EPISODE_ARCHIVE" else "无可归档要点，未写入 EPISODE_ARCHIVE"
                 Triple(
                     TurnDecision.ACTED,
-                    "已完成对话上下文压缩：归档 ${outcome.compactedTurns} 轮旧对话至交接摘要与长期检索记忆，保留最近 ${outcome.remainingTurns} 轮活跃上下文（估算 ${outcome.tokensBefore} → ${outcome.tokensAfter} tokens）。",
+                    "$method 完成，已压缩 ${outcome.compactedTurns} 轮，保留 ${outcome.remainingTurns} 轮，释放 $releasedAudio 段语音。$archive。",
                     "session:compact(${outcome.compactedTurns}->${outcome.remainingTurns})",
                 )
             }

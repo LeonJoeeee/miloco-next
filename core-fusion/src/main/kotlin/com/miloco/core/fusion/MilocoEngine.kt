@@ -12,6 +12,7 @@ import com.miloco.core.domain.DeviceCommand
 import com.miloco.core.domain.DeviceInfo
 import com.miloco.core.domain.DriverAuthHealth
 import com.miloco.core.domain.EgressPolicy
+import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.FusedContextPacket
 import com.miloco.core.domain.GateDecision
 import com.miloco.core.domain.GateModel
@@ -94,6 +95,12 @@ sealed interface WsEvent {
     @SerialName("wake_completed")
     data class WakeCompleted(val packet: FusedContextPacket) : WsEvent {
         override val seqHint: Long get() = packet.toSeq
+    }
+
+    @Serializable
+    @SerialName("session_cleared")
+    data class SessionCleared(val boundaryId: String) : WsEvent {
+        override val seqHint: Long get() = 0L
     }
 
     @Serializable
@@ -350,6 +357,10 @@ class MilocoEngine private constructor(
 
     fun registerSessionAudio(cache: VolatileSessionAudioCache, resetKv: suspend () -> Unit) {
         sessionAudioCaches.addIfAbsent(cache)
+        registerSessionKvResetter(resetKv)
+    }
+
+    fun registerSessionKvResetter(resetKv: suspend () -> Unit) {
         sessionKvResetters.addIfAbsent(resetKv)
     }
 
@@ -358,16 +369,22 @@ class MilocoEngine private constructor(
         sessionAudioCaches.forEach { it.bumpGenerationAndPurgeAll() }
     }
 
-    suspend fun clearLiveSessionContext(): Int {
+    suspend fun clearLiveSessionContext(
+        situationKey: String? = null,
+        boundary: EpisodeRecord? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
         val cleared = stateMutex.withLock {
             // Do NOT bump perceptionGenerationCounter here: `/clear` clears chat history and RAM audio clips
             // without pausing live MIoT camera workers (which check perceptionGenerationCounter for proactive vision).
+            val count = store.clearLiveSessionContext(situationKey, boundary, nowMs, blackboard.worldSummary().appliances)
             purgeSessionPcm()
-            store.clearLiveSessionContext()
+            count
         }
         // A native decode can still own the inference mutex. Never wait for it under the engine state lock,
         // and isolate worker disconnects so clearing/importing never aborts subsequent state cleanup.
         sessionKvResetters.forEach { runCatching { it() } }
+        if (boundary != null) _wsEvents.tryEmit(WsEvent.SessionCleared(boundary.episodeId))
         return cleared
     }
 

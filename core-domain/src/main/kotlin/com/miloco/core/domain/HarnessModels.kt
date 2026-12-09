@@ -1,7 +1,10 @@
 package com.miloco.core.domain
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 
 @Serializable
@@ -122,6 +125,10 @@ enum class ButlerInputChannel {
      */
     val isAmbientAudio: Boolean
         get() = this == VOICE_CAMERA || this == AMBIENT_AUDIO
+
+    /** Direct personal chat surfaces; callers still check the resident's authorization separately. */
+    val isAppChat: Boolean
+        get() = this == TEXT_CHAT || this == WEB_VOICE
 }
 
 @Serializable
@@ -169,6 +176,16 @@ enum class MemoryTier {
     CANDIDATE,
     CONFIRMED,
     OVERRIDE_CONSTRAINT,
+}
+
+@Serializable
+enum class MemoryCategory {
+    USER_PREFERENCE,
+    ROOM_HABIT,
+    HOUSEHOLD_SCHEDULE,
+    HOUSEHOLD_RULE,
+    EPISODE_ARCHIVE,
+    GENERAL,
 }
 
 @Serializable
@@ -287,6 +304,69 @@ data class DeferredReminderOccurrence(
     val reason: String = "DEFERRED_ABSENT",
 )
 
+private val deviceIdToken = Regex("""[\w.:-]+""")
+private val runningAppliance = Regex("RUNNING|运行中|正在运行|正在加热|加热中|烘烤中|烹饪中|工作中", RegexOption.IGNORE_CASE)
+private val finishedAppliance = Regex("JUST_FINISHED|刚刚?完成|已完成|刚刚?结束", RegexOption.IGNORE_CASE)
+private fun applianceStatement(label: String, id: String, phase: String) = Regex(
+    """(?:$label)\s*(?:\[$id\]|\($id\)|（$id）)?\s*[:：]?\s*(?:状态为|处于)?(?:$phase)""", RegexOption.IGNORE_CASE,
+)
+// A restored board may predate the first live hardware sample. Only keep the recognized device/phase statement.
+private val legacyKitchenTask = applianceStatement(
+    """(?:厨房)?(?:厨电|微蒸烤|蒸箱|烤箱|微波炉|电饭[煲锅]|洗碗机|空气炸锅|电磁炉|电压力锅|烤面包机|咖啡机|热?水壶|oven|microwave|dishwasher|rice_cooker|kettle)(?:插座)?""",
+    """[\w.:-]{1,64}""", "${runningAppliance.pattern}|${finishedAppliance.pattern}",
+)
+private val applianceReading = Regex("""(?:\s*[,，、/]\s*|\s+)(腔温|目标(?:温度)?|功率)\s*[:：=为]?\s*(-?\d{1,6}(?:\.\d+)?)\s*(°C|℃|度|W|瓦)""", RegexOption.IGNORE_CASE)
+
+/** A precise device ID wins over its display name, which can be shared by several appliances. */
+fun List<ApplianceState>.activeApplianceForTask(task: String): ApplianceState? {
+    val ids = deviceIdToken.findAll(task).map { it.value }.toSet()
+    val matches = filter { it.deviceId in ids }.ifEmpty {
+        filter { it.deviceName.isNotBlank() && it.deviceName in task }
+    }
+    return matches.singleOrNull()?.takeIf {
+        when (it.phase) {
+            AppliancePhase.RUNNING -> runningAppliance.containsMatchIn(task)
+            AppliancePhase.JUST_FINISHED -> finishedAppliance.containsMatchIn(task)
+            AppliancePhase.IDLE -> false
+        }
+    }
+}
+
+private fun clearApplianceTask(task: String, appliances: List<ApplianceState>): String? {
+    val appliance = appliances.activeApplianceForTask(task)
+    val statement = if (appliance == null) {
+        if (appliances.isNotEmpty()) return null
+        legacyKitchenTask
+    } else {
+        val id = Regex.escape(appliance.deviceId)
+        val name = Regex.escape(appliance.deviceName.ifBlank { appliance.deviceId })
+        val phase = if (appliance.phase == AppliancePhase.RUNNING) runningAppliance else finishedAppliance
+        applianceStatement("$name|$id", id, phase.pattern)
+    }
+    val match = statement.find(task) ?: return appliance?.let {
+        // Its identity and phase are known, but conversational prose around them cannot be kept verbatim.
+        "${it.deviceName.ifBlank { it.deviceId }}[${it.deviceId}] ${it.phase.name}"
+    }
+    return buildString {
+        append(match.value)
+        var offset = match.range.last + 1
+        while (offset < task.length) {
+            val reading = applianceReading.matchAt(task, offset) ?: break
+            val (_, metric, value, unit) = reading.groupValues
+            val watts = metric == "功率"
+            val live = when (metric) {
+                "功率" -> appliance?.powerW
+                "腔温" -> appliance?.temperatureC
+                else -> appliance?.targetTempC
+            }
+            if (watts == (unit == "瓦" || unit.equals("W", ignoreCase = true)) &&
+                (appliance == null || (live != null && kotlin.math.abs(live - value.toDouble()) < 0.5))
+            ) append(reading.value)
+            offset = reading.range.last + 1
+        }
+    }
+}
+
 @Serializable
 data class LivingSituationState(
     val homeScopeId: String = "home_default",
@@ -323,19 +403,46 @@ data class LivingSituationState(
         )
     }
 
+    fun clearEphemeralChatContext(nowMs: Long, appliances: List<ApplianceState> = emptyList()): LivingSituationState {
+        val current = pruneExpired(nowMs)
+        return current.copy(
+            roomSituations = current.roomSituations.mapValues { (_, room) ->
+                // Keep the DND deadline, physical counts and timestamps. All three free-text fields come from chat.
+                room.copy(activitySummary = "", presentPeople = emptyList(), residentDndReason = null)
+            },
+            conversationNotes = emptyList(),
+            ongoingTasks = current.ongoingTasks.mapNotNull { task -> clearApplianceTask(task, appliances) }.distinct(),
+            recentOutreach = current.recentOutreach.map { it.copy(summary = "") },
+            updatedAtMs = nowMs,
+        )
+    }
+
     fun renderForPrompt(
         nowMs: Long,
         includePrivateConversations: Boolean = true,
     ): String {
         val pruned = pruneExpired(nowMs)
+        if (!includePrivateConversations) {
+            val rows = pruned.roomSituations.values.sortedBy { it.roomId }.mapNotNull { room ->
+                val signals = buildList {
+                    if (room.occupancyState in listOf("PRESENT", "RECENTLY_LEFT", "ABSENT")) add(room.occupancyState)
+                    val count = room.peopleCountEstimate
+                    if (count in listOf("0", "1", "2", "3+")) add("人数 $count")
+                    if (room.isSleeping == true) add("有人休息")
+                    if (room.okToVoiceInterrupt == false) add("暂缓语音打扰")
+                    room.residentDndUntilMs?.let { until ->
+                        add("免打扰剩余 ${1L + (until - nowMs - 1L) / 60_000L} 分钟")
+                    }
+                }
+                if (signals.isEmpty()) null else "${room.roomName.ifBlank { room.roomId }}：${signals.joinToString("，")}"
+            }
+            return if (rows.isEmpty()) "" else rows.joinToString("\n", prefix = "当前房间在场与免打扰状态：\n")
+        }
         val activeRooms = pruned.roomSituations.values
             .filter { it.presentPeople.isNotEmpty() || it.activitySummary.isNotBlank() || it.occupancyState == "PRESENT" || it.residentDndUntilMs != null }
             .sortedBy { it.roomId }
-        val notes = if (includePrivateConversations) pruned.conversationNotes else emptyList()
+        val notes = pruned.conversationNotes
         if (activeRooms.isEmpty() && notes.isEmpty() && pruned.ongoingTasks.isEmpty() && pruned.recentOutreach.isEmpty()) {
-            return ""
-        }
-        if (!includePrivateConversations) {
             return ""
         }
         return buildString {
@@ -379,6 +486,8 @@ data class LivingSituationState(
     }
 }
 
+// Omitting the new default values also preserves the canonical checksum of typed pre-v3 home snapshots.
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class MemoryEntry(
     val memoryId: String,
@@ -395,6 +504,14 @@ data class MemoryEntry(
     val overrideCount14d: Int = 0,
     val expiresAtMs: Long? = null,
     val updatedAtMs: Long,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val category: MemoryCategory = MemoryCategory.GENERAL,
+    val subjectName: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val adultOnly: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val sourceNoteIds: List<String> = emptyList(),
+    val consolidatedByDreamingAtMs: Long? = null,
 )
 
 @Serializable
@@ -502,6 +619,7 @@ data class EpisodeRecord(
     val audioRefId: String? = null,
     val audioDurationMs: Long = 0L,
     val audioTranscriptHint: String? = null,
+    val triggerEventId: String? = null,
 )
 
 @Serializable
@@ -573,13 +691,67 @@ data class SessionTurnEntry(
     val audioTranscriptHint: String? = null,
 )
 
+/** Includes historical card wording and the actual tool receipts; an ambient denial issues no card. */
+fun containsAppApprovalGuidance(text: String): Boolean {
+    val guidance = text.replace("未向手机 App 发送任何核身卡片", "")
+    return "[App核身]" in guidance || "核身卡" in guidance || "审批卡" in guidance ||
+        "已转交成年住户" in guidance || "已推至住户端等待成年" in guidance ||
+        "QUEUED_FOR_ADULT_APPROVAL" in guidance || "ALREADY_QUEUED_FOR_APPROVAL" in guidance
+}
+
+private val explicitPrivateInstructionRegex = Regex(
+    """私密|保密|私下交代|别告诉|不要告诉|别跟.{0,6}说|不要跟.{0,6}说|别对.{0,6}说|不要对.{0,6}说|别说出去|不要说出去|仅限成年|(?:仅限|只在).{0,8}App|adult.?only""",
+    RegexOption.IGNORE_CASE,
+)
+
+fun containsExplicitPrivateInstruction(text: String): Boolean = explicitPrivateInstructionRegex.containsMatchIn(text)
+
+// Pre-v3 compaction mixed these generated snapshot rows into the open-commitment field.
+private val legacyUnclosedSnapshot = Regex(
+    """^\s*(?:[-*]\s*)?(?:(?:仍在开启中的设备|在场房间|活跃人工接管退让)\s*[:：]|当前无悬而未决的开启家电或挂起任务[，,]|全屋模式\s*[:：=])""",
+)
+
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class HandoverBriefing(
     val updatedAtMs: Long,
+    @JsonNames("compactedUpToTurnSeq")
     val compactedThroughTurnSeq: Long,
-    val unclosedStatesSummary: String,
-    val timelineHighlights: String,
-)
+    val unclosedStatesSummary: String = "",
+    val timelineHighlights: String = "",
+    val publicSessionSummary: String = "",
+    val publicOpenCommitments: String = "",
+    val adultAppOnlyNotes: String = "",
+    val compactedByLlm: Boolean = false,
+    val compactedTurnCount: Int = 0,
+) {
+    fun renderForChannel(inputChannel: ButlerInputChannel): String {
+        val appChat = inputChannel.isAppChat
+        val privateLines = adultAppOnlyNotes.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        fun section(label: String, content: String): String? {
+            val visible = if (appChat) content else content.lineSequence().filterNot { line ->
+                containsAppApprovalGuidance(line) || containsExplicitPrivateInstruction(line) || privateLines.any { it in line }
+            }.joinToString("\n")
+            return visible.trim().takeIf(String::isNotEmpty)?.let { "$label\n$it" }
+        }
+        val structured = compactedTurnCount > 0 || compactedByLlm ||
+            publicSessionSummary.isNotBlank() || publicOpenCommitments.isNotBlank() || adultAppOnlyNotes.isNotBlank()
+        return if (structured) {
+            listOfNotNull(
+                section("前序对话摘要：", publicSessionSummary),
+                section("未闭环跨时段约定：", publicOpenCommitments),
+                if (appChat) section("成年住户 App 私密交代：", adultAppOnlyNotes) else null,
+            ).joinToString("\n")
+        } else {
+            val commitments = unclosedStatesSummary.lineSequence()
+                .filterNot(legacyUnclosedSnapshot::containsMatchIn).joinToString("\n")
+            listOfNotNull(
+                section("未闭环跨时段状态:", commitments),
+                section("前序关键时间脉络:", timelineHighlights),
+            ).joinToString("\n")
+        }
+    }
+}
 
 @Serializable
 enum class ReminderScheduleKind {

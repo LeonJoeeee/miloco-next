@@ -52,6 +52,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,11 +80,14 @@ import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.LiveButlerProgress
 import com.miloco.core.domain.TurnDecision
+import com.miloco.core.storage.ChatEpisodePage
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
 private val tracePrettyJson = Json {
@@ -114,7 +118,8 @@ fun friendlyModelDisplayLabel(rawModel: String?): String {
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun MiButlerChatScreen(
-    episodes: List<EpisodeRecord>,
+    chatPage: ChatEpisodePage,
+    loadHistoryPage: suspend (offset: Int) -> ChatEpisodePage?,
     butlerThinking: Boolean,
     pendingUserMessage: String?,
     failedUserMessage: String? = null,
@@ -142,8 +147,30 @@ fun MiButlerChatScreen(
     modifier: Modifier = Modifier,
 ) {
     var showRoomEarSheet by remember { mutableStateOf(false) }
-    val chatEpisodes = remember(episodes) {
-        episodes.filter { !it.userPrompt.isNullOrBlank() || it.audioRefId != null }.sortedBy { it.createdAtMs }
+    val chatEpisodes = chatPage.episodes.asReversed()
+    val boundaryId = chatPage.boundaryId
+    var showHistory by remember(boundaryId) { mutableStateOf(false) }
+    var history by remember(boundaryId) { mutableStateOf(emptyList<EpisodeRecord>()) }
+    var historyLoading by remember(boundaryId) { mutableStateOf(false) }
+    var historyLoadFailed by remember(boundaryId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun loadOlderHistory() {
+        if (historyLoading) return
+        historyLoading = true
+        historyLoadFailed = false
+        scope.launch {
+            try {
+                val page = loadHistoryPage(history.size)
+                if (page == null) historyLoadFailed = true
+                else if (page.boundaryId == boundaryId) history = (history + page.episodes).distinctBy { it.episodeId }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                historyLoadFailed = true
+            } finally {
+                historyLoading = false
+            }
+        }
     }
     val playingAudioId by HostRuntime.playingAudioRefId.collectAsState()
     val listState = rememberLazyListState()
@@ -156,7 +183,7 @@ fun MiButlerChatScreen(
     // or when already following near the bottom so long replies always open at their end.
     // Wait until chat history or a live turn exists before marking initialScrollDone so the empty greeting
     // never prematurely locks the viewport at the oldest message before SQLite history arrives.
-    LaunchedEffect(chatEpisodes.size, butlerThinking, failedUserMessage) {
+    LaunchedEffect(chatEpisodes.lastOrNull()?.episodeId, boundaryId, butlerThinking, failedUserMessage) {
         val hasContent = chatEpisodes.isNotEmpty() || butlerThinking || !failedUserMessage.isNullOrBlank()
         val totalItems = listState.layoutInfo.totalItemsCount
         if (hasContent && totalItems > 0) {
@@ -421,7 +448,47 @@ fun MiButlerChatScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
-            if (chatEpisodes.isEmpty() && !butlerThinking) {
+            if (chatPage.historyCount > 0) {
+                item(key = "audit_toggle") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = {
+                            showHistory = !showHistory
+                            if (showHistory && history.isEmpty()) loadOlderHistory()
+                        }) {
+                            Text(if (showHistory) "收起历史审计记录" else "查看清空前的历史审计记录 (${chatPage.historyCount} 条)")
+                        }
+                    }
+                }
+            }
+            if (showHistory) {
+                if (history.size < chatPage.historyCount) {
+                    item(key = "audit_older") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = ::loadOlderHistory, enabled = !historyLoading) {
+                                Text(when {
+                                    historyLoading -> "正在读取历史记录…"
+                                    historyLoadFailed -> "读取失败，点此重试"
+                                    else -> "查看更多历史记录"
+                                })
+                            }
+                        }
+                    }
+                }
+                items(history.asReversed(), key = { "turn_${it.episodeId}" }) { ep ->
+                    ChatEpisodeTurn(ep, playingAudioId, nowTickMs, perceptionPaused, engineeringMode, onOpenCameraSettings)
+                }
+            }
+            if (boundaryId != null) {
+                item(key = "clear_$boundaryId") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Surface(shape = RoundedCornerShape(999.dp), color = MiColors.CardSoft) {
+                            Text("已开启全新会话", Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                fontSize = 12.sp, color = MiColors.TextSecondary)
+                        }
+                    }
+                }
+            }
+            if (boundaryId == null && chatEpisodes.isEmpty() && !butlerThinking) {
                 item(key = "empty_greeting") {
                     Column(
                         modifier = Modifier
@@ -487,43 +554,7 @@ fun MiButlerChatScreen(
             }
 
             items(chatEpisodes, key = { "turn_${it.episodeId}" }) { ep ->
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    val audioId = ep.audioRefId
-                    if (audioId == null) {
-                        UserChatPill(text = ep.userPrompt.orEmpty())
-                    } else {
-                        val available = remember(audioId, nowTickMs, perceptionPaused, playingAudioId) {
-                            !perceptionPaused && HostRuntime.hasSessionAudio(audioId)
-                        }
-                        val playing = playingAudioId == audioId
-                        val label = when {
-                            !available -> "语音已过期"
-                            playing -> "⏹ 播放中..."
-                            else -> String.format(Locale.ROOT, "▶ 现场语音 %.1fs", ep.audioDurationMs / 1_000.0)
-                        }
-                        UserChatPill(
-                            text = ep.audioTranscriptHint ?: if (ep.contextBreakdown?.inputChannel == ButlerInputChannel.AMBIENT_AUDIO.name) {
-                                ""
-                            } else ep.userPrompt.orEmpty(),
-                            audioLabel = label,
-                            audioAvailable = available,
-                            onAudioClick = {
-                                if (playing) HostRuntime.stopSessionAudioPlayback()
-                                else HostRuntime.playSessionAudio(audioId, ep.audioDurationMs)
-                            },
-                        )
-                    }
-                    ButlerProseReply(
-                        episode = ep,
-                        onOpenCameraSettings = onOpenCameraSettings,
-                    )
-                    if (engineeringMode) {
-                        InlineEngineeringContextCard(episode = ep)
-                    }
-                }
+                ChatEpisodeTurn(ep, playingAudioId, nowTickMs, perceptionPaused, engineeringMode, onOpenCameraSettings)
             }
 
             if (butlerThinking) {
@@ -602,16 +633,16 @@ fun MiButlerChatScreen(
             if (!butlerThinking && draftInput.trimStart().startsWith("/")) {
                 val query = draftInput.trim().lowercase()
                 val slashOptions = listOf(
-                    Triple("/clear", "清空上下文", "清除活跃对话历史，保留长期记忆"),
-                    Triple("/compact", "压缩历史", "将旧轮次压缩为交接摘要省 Token"),
-                    Triple("/init", "家庭建档", "初始化或补充家庭成员与习惯"),
-                ).filter { (cmd, _, _) -> query == "/" || cmd.startsWith(query) }
+                    "/clear" to "新会话",
+                    "/compact" to "压缩历史",
+                    "/init" to "家庭建档",
+                ).filter { (cmd, _) -> cmd.startsWith(query) }
                 if (slashOptions.isNotEmpty()) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        slashOptions.forEach { (cmd, title, _) ->
+                        slashOptions.forEach { (cmd, title) ->
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MiColors.CardSoft,
@@ -963,6 +994,44 @@ private fun InlineEngineeringContextCard(episode: EpisodeRecord) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ChatEpisodeTurn(
+    episode: EpisodeRecord,
+    playingAudioId: String?,
+    nowMs: Long,
+    perceptionPaused: Boolean,
+    engineeringMode: Boolean,
+    onOpenCameraSettings: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        val audioId = episode.audioRefId
+        if (audioId == null) {
+            episode.userPrompt?.takeIf { it.isNotBlank() }?.let { UserChatPill(text = it) }
+        } else {
+            val available = remember(audioId, nowMs, perceptionPaused, playingAudioId) {
+                !perceptionPaused && HostRuntime.hasSessionAudio(audioId)
+            }
+            val playing = playingAudioId == audioId
+            UserChatPill(
+                text = episode.audioTranscriptHint ?: if (episode.contextBreakdown?.inputChannel == ButlerInputChannel.AMBIENT_AUDIO.name) {
+                    ""
+                } else episode.userPrompt.orEmpty(),
+                audioLabel = when {
+                    !available -> "语音已过期"
+                    playing -> "⏹ 播放中..."
+                    else -> String.format(Locale.ROOT, "▶ 现场语音 %.1fs", episode.audioDurationMs / 1_000.0)
+                },
+                audioAvailable = available,
+                onAudioClick = {
+                    if (playing) HostRuntime.stopSessionAudioPlayback() else HostRuntime.playSessionAudio(audioId, episode.audioDurationMs)
+                },
+            )
+        }
+        ButlerProseReply(episode = episode, onOpenCameraSettings = onOpenCameraSettings)
+        if (engineeringMode) InlineEngineeringContextCard(episode = episode)
     }
 }
 

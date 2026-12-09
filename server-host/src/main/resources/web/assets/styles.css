@@ -643,6 +643,29 @@ body.keyboard-open .main-nav {
   gap: 18px;
 }
 
+.chat-audit-button,
+.chat-session-divider {
+  align-self: center;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.chat-audit-button {
+  padding: 7px 12px;
+}
+
+.chat-audit-button:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.chat-session-divider {
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--code-bg);
+  font-size: 12px;
+}
+
 .msg-row {
   display: flex;
   flex-direction: column;

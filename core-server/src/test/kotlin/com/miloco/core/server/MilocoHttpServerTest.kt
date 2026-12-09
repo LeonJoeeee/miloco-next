@@ -13,6 +13,7 @@ import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.harness.ButlerHarness
 import com.miloco.core.harness.ScriptedButlerBackend
 import com.miloco.core.miot.HomeAssistantDriver
+import com.miloco.core.storage.ChatEpisodePage
 import com.miloco.core.storage.HomeSnapshotPayload
 import com.miloco.core.storage.MilocoStore
 import com.miloco.core.storage.VolatileSessionAudioCache
@@ -43,6 +44,35 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class MilocoHttpServerTest {
+    @Test
+    fun chatPageSeparatesClearedAuditHistoryAndEnforcesTheEpisodeRole() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val harness = ButlerHarness(engine, ScriptedButlerBackend())
+            val registry = McpTokenRegistry()
+            val security = HostSecurityManager(store, registry)
+            val member = security.issueWebBrowserSession(memberId = "member", role = MemberRole.MEMBER).second
+            val child = security.issueWebBrowserSession(memberId = "child", role = MemberRole.CHILD).second
+            application { configureMilocoModule(engine, harness, mcpTokenRegistry = registry, securityManager = security) }
+            val old = harness.askButler("今天的票订好了")
+            val boundary = harness.askButler("/clear")
+            val fresh = harness.askButler("下午好")
+            val route = "/api/episodes?scope=chat"
+            suspend fun page(url: String): ChatEpisodePage {
+                val response = client.get(url) { header(HttpHeaders.Cookie, "miloco_sid=$member") }
+                assertEquals(HttpStatusCode.OK, response.status)
+                return MilocoStore.json.decodeFromString<ChatEpisodePage>(response.bodyAsText())
+            }
+            val current = page(route)
+            assertEquals(boundary.episodeId, current.boundaryId)
+            assertEquals(1, current.historyCount)
+            assertEquals(listOf(fresh.episodeId), current.episodes.map { it.episodeId })
+            val history = "$route&historyOffset=0"
+            assertEquals(listOf(old.episodeId), page(history).episodes.map { it.episodeId })
+            assertEquals(HttpStatusCode.Forbidden, client.get(history) { header(HttpHeaders.Cookie, "miloco_sid=$child") }.status)
+        }
+    }
+
     @Test
     fun sessionRecordingRequiresAuthenticatedAdultEvenWithoutPasscode() = testApplication {
         MilocoStore.openInMemory().use { store ->

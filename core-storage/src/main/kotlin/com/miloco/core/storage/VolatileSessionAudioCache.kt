@@ -24,6 +24,11 @@ class VolatileSessionAudioCache(
 
     fun currentGeneration(): Long = generation.get()
 
+    /** Serializes final persistence of a transcript with privacy revocation of its source generation. */
+    internal fun runIfCurrentGeneration(expected: Long, commit: () -> Boolean): Boolean = synchronized(lock) {
+        generation.get() == expected && commit()
+    }
+
     fun retainAudio(
         audioId: String,
         pcm16LeBytes: ByteArray,
@@ -64,8 +69,9 @@ class VolatileSessionAudioCache(
             audioId in clips
         }
 
-    fun deleteAudios(ids: Collection<String>) = synchronized(lock) {
-        ids.forEach(::removeClip)
+    fun deleteAudios(ids: Collection<String>, nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+        pruneExpired(nowMs)
+        ids.count(::removeClip)
     }
 
     fun purgeAll() {
@@ -82,8 +88,10 @@ class VolatileSessionAudioCache(
         return next
     }
 
-    private fun removeClip(id: String) {
-        clips.remove(id)?.let { totalBytes -= it.pcm.size }
+    private fun removeClip(id: String): Boolean {
+        val clip = clips.remove(id) ?: return false
+        totalBytes -= clip.pcm.size
+        return true
     }
 
     private fun pruneExpired(nowMs: Long) {

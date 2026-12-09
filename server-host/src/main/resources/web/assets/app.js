@@ -32,6 +32,8 @@ const HOUSE_MODE_LABELS = {
 };
 
 const SLASH_COMMANDS = [
+  { cmd: '/clear', aliases: ['/reset', '/清空', '/新对话'], desc: '开启全新会话，保留历史审计记录', local: false },
+  { cmd: '/compact', aliases: ['/压缩'], desc: '将旧轮次提炼为交接简报，可指定保留轮数', local: false },
   { cmd: '/init', aliases: ['/initialize', '/初始化', '/建档'], desc: '开始或增量更新 3 分钟管家入职建档访谈', local: false },
   { cmd: '/profile', aliases: ['/档案', '/家庭档案'], desc: '打开「家庭档案与常客认识」（添加人物与参考照）', local: true },
   { cmd: '/mind', aliases: ['/心智', '/认知'], desc: '打开工程模式「心智状态」实时认知板', local: true },
@@ -82,7 +84,11 @@ const state = {
     speaking: false,
     error: null,
   },
-  chatItems: [], // { id, clientRequestId, role, text, status, phaseLabel, episode }
+  chatPage: { episodes: [], boundaryId: null, historyCount: 0 },
+  chatItems: [], // Browser-only notes and pending requests. Completed episodes come from chatPage.
+  chatHistory: [],
+  showChatHistory: false,
+  loadingChatHistory: false,
   pendingDeviceBusy: new Set(),
   recording: false,
   mediaRecorder: null,
@@ -218,11 +224,11 @@ async function bootstrapAll() {
     refreshCamerasLive(),
     refreshAiSettings(),
     refreshEpisodesAndEvents(),
+    refreshChatPage(),
     refreshSituation(),
     refreshSmartData(),
   ]);
 
-  seedInitialChatFromEpisodes();
   renderAll();
   connectWebSocket();
 }
@@ -307,15 +313,49 @@ async function refreshSmartData() {
   if (bill.status === 'fulfilled') state.billing = bill.value;
 }
 
-function seedInitialChatFromEpisodes() {
-  if (state.chatItems.length > 0) return;
-  const chatEps = [...state.episodes]
-    .filter(e => e.userPrompt && e.userPrompt.trim().length > 0)
-    .reverse()
-    .slice(-12);
-  for (const ep of chatEps) {
-    state.chatItems.push({ id: `u_${ep.episodeId}`, role: 'user', text: ep.userPrompt });
-    state.chatItems.push({ id: `a_${ep.episodeId}`, role: 'assistant', text: ep.auditSummary, status: 'done', episode: ep });
+const chatPageUrl = '/api/episodes?scope=chat&limit=50';
+let chatRevision = 0;
+
+function setChatBoundary(boundaryId) {
+  state.chatPage = { episodes: [], boundaryId, historyCount: 0 };
+  state.chatHistory = [];
+  state.showChatHistory = false;
+  state.loadingChatHistory = false;
+  state.chatItems = [];
+}
+
+async function refreshChatPage() {
+  const revision = ++chatRevision;
+  const page = await apiJson(chatPageUrl);
+  if (revision !== chatRevision) return false;
+  const changedBoundary = (page.boundaryId || null) !== state.chatPage.boundaryId;
+  if (changedBoundary) setChatBoundary(page.boundaryId || null);
+  if (!changedBoundary && state.chatItems.some(item => item.status === 'pending')) return false;
+  const previous = state.chatPage;
+  state.chatPage = { episodes: page.episodes, boundaryId: page.boundaryId || null, historyCount: page.historyCount };
+  return changedBoundary || previous.historyCount !== page.historyCount || previous.episodes.length !== page.episodes.length ||
+    page.episodes.some((ep, i) => ep.episodeId !== previous.episodes[i]?.episodeId || ep.updatedAtMs !== previous.episodes[i]?.updatedAtMs);
+}
+
+async function loadOlderChatHistory() {
+  if (state.loadingChatHistory) return;
+  const boundaryId = state.chatPage.boundaryId;
+  state.loadingChatHistory = true;
+  renderChatMessagesFull(false);
+  try {
+    const page = await apiJson(`${chatPageUrl}&historyOffset=${state.chatHistory.length}`);
+    if (boundaryId !== state.chatPage.boundaryId) return;
+    if (page.boundaryId !== boundaryId) {
+      await refreshChatPage();
+      return;
+    }
+    state.chatPage.historyCount = page.historyCount;
+    state.chatHistory.push(...page.episodes);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    if (boundaryId === state.chatPage.boundaryId) state.loadingChatHistory = false;
+    renderChatMessagesFull(false);
   }
 }
 
@@ -323,21 +363,8 @@ async function refreshEpisodesAndChatFromServer() {
   const prevTopId = state.episodes[0]?.episodeId || null;
   const prevTopTrace = state.decisionsOverview?.traces?.[0]?.traceId || null;
   const prevAccel = state.decisionsOverview?.hardware?.activeAccelerator || '';
-  await refreshEpisodesAndEvents();
-  const knownEpIds = new Set(state.chatItems.filter(x => x.episode).map(x => x.episode.episodeId));
-  const hasPending = state.chatItems.some(x => x.status === 'pending');
-  if (!hasPending) {
-    const newChatEps = [...state.episodes]
-      .filter(e => e.userPrompt && e.userPrompt.trim().length > 0 && !knownEpIds.has(e.episodeId))
-      .reverse();
-    if (newChatEps.length) {
-      for (const ep of newChatEps) {
-        state.chatItems.push({ id: `u_${ep.episodeId}`, role: 'user', text: ep.userPrompt });
-        state.chatItems.push({ id: `a_${ep.episodeId}`, role: 'assistant', text: ep.auditSummary, status: 'done', episode: ep });
-      }
-      renderChatMessagesFull();
-    }
-  }
+  const [, chat] = await Promise.allSettled([refreshEpisodesAndEvents(), refreshChatPage()]);
+  if (chat.status === 'fulfilled' && chat.value) renderChatMessagesFull(!state.showChatHistory);
   const curTopTrace = state.decisionsOverview?.traces?.[0]?.traceId || null;
   const curAccel = state.decisionsOverview?.hardware?.activeAccelerator || '';
   if (curAccel !== prevAccel) {
@@ -362,6 +389,7 @@ function connectWebSocket() {
     state.wsConnected = true;
     wsRetryMs = 1000;
     updateHealthDot();
+    refreshChatPage().then(changed => { if (changed) renderChatMessagesFull(); }).catch(() => {});
   };
   ws.onclose = () => {
     state.wsConnected = false;
@@ -379,6 +407,15 @@ function connectWebSocket() {
 
 function handleWsEvent(msg) {
   const type = msg.type;
+  if (type === 'session_cleared') {
+    ++chatRevision;
+    if (state.chatPage.boundaryId !== msg.boundaryId) {
+      setChatBoundary(msg.boundaryId);
+      renderChatMessagesFull();
+    }
+    refreshEpisodesAndChatFromServer();
+    return;
+  }
   if (type === 'butler_progress') {
     const reqId = msg.clientRequestId || msg.progress?.clientRequestId;
     if (!reqId) return;
@@ -473,6 +510,7 @@ document.addEventListener('visibilitychange', async () => {
       settleAssistantItem(pending, matched);
     }
   }
+  await refreshEpisodesAndChatFromServer();
   connectWebSocket();
 });
 
@@ -874,15 +912,58 @@ function friendlyToolShort(name) {
   return m[name] || name;
 }
 
-function renderChatMessagesFull() {
+function episodeChatItems(ep) {
+  const items = [];
+  const prompt = ep.audioTranscriptHint || ep.userPrompt || (ep.audioRefId ? '现场语音' : '');
+  if (prompt) items.push({ role: 'user', text: prompt, sentAtMs: ep.createdAtMs });
+  items.push({ role: 'assistant', text: ep.auditSummary, status: 'done', episode: ep, sentAtMs: ep.createdAtMs });
+  return items;
+}
+
+function renderChatMessagesFull(scrollToEnd = true) {
   const wrap = document.getElementById('chatMessages');
   const empty = document.getElementById('chatEmptyState');
-  empty.hidden = state.chatItems.length > 0;
+  const { episodes, boundaryId, historyCount } = state.chatPage;
+  empty.hidden = Boolean(boundaryId || episodes.length || state.chatItems.length);
   wrap.innerHTML = '';
-  for (const item of state.chatItems) {
+  if (boundaryId) {
+    if (historyCount) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'chat-audit-button';
+      toggle.setAttribute('aria-expanded', String(state.showChatHistory));
+      toggle.textContent = state.showChatHistory ? '收起历史审计记录' : `查看清空前的历史审计记录 (${historyCount} 条)`;
+      toggle.onclick = () => {
+        state.showChatHistory = !state.showChatHistory;
+        if (state.showChatHistory && !state.chatHistory.length) loadOlderChatHistory();
+        else renderChatMessagesFull(false);
+      };
+      wrap.appendChild(toggle);
+    }
+    if (state.showChatHistory) {
+      if (state.chatHistory.length < historyCount) {
+        const older = document.createElement('button');
+        older.type = 'button';
+        older.className = 'chat-audit-button';
+        older.disabled = state.loadingChatHistory;
+        older.textContent = state.loadingChatHistory ? '正在读取历史记录…' : '查看更多历史记录';
+        older.onclick = loadOlderChatHistory;
+        wrap.appendChild(older);
+      }
+      for (const ep of [...state.chatHistory].reverse()) {
+        for (const item of episodeChatItems(ep)) wrap.appendChild(createChatRowEl(item));
+      }
+    }
+    const divider = document.createElement('span');
+    divider.className = 'chat-session-divider';
+    divider.textContent = '已开启全新会话';
+    wrap.appendChild(divider);
+  }
+  const activeItems = [...episodes].reverse().flatMap(episodeChatItems).concat(state.chatItems);
+  for (const item of activeItems.sort((a, b) => a.sentAtMs - b.sentAtMs)) {
     wrap.appendChild(createChatRowEl(item));
   }
-  scrollChatToBottom(false);
+  if (scrollToEnd) scrollChatToBottom(false);
 }
 
 function createChatRowEl(item) {
@@ -916,15 +997,18 @@ function settleAssistantItem(item, episode, errorText = null) {
   if (episode) {
     state.episodes = [episode, ...state.episodes.filter(e => e.episodeId !== episode.episodeId)].slice(0, 30);
     state.selectedEpisodeId = episode.episodeId;
+    // Invalidate in-flight reads and discard replies whose optimistic row was retired by a later clear.
+    ++chatRevision;
+    if (state.chatItems.includes(item)) {
+      if (episode.triggerEventId === 'session:clear' || episode.actionsTaken?.includes('session:clear')) {
+        setChatBoundary(episode.episodeId);
+      } else {
+        state.chatItems = state.chatItems.filter(x => x !== item && x.id !== `u_${item.clientRequestId}`);
+        state.chatPage.episodes = [episode, ...state.chatPage.episodes.filter(e => e.episodeId !== episode.episodeId)];
+      }
+    }
   }
-  const row = document.querySelector(`[data-req-id="${CSS.escape(item.clientRequestId)}"]`);
-  if (row) {
-    row.innerHTML = buildAssistantInnerHtml(item);
-    bindReceiptClick(row);
-  } else {
-    renderChatMessagesFull();
-  }
-  scrollChatToBottom(true);
+  renderChatMessagesFull();
   if (state.engOpen) renderEngineeringBody();
 }
 
@@ -996,8 +1080,9 @@ function executePickedSlashCommand(item) {
 
 function appendLocalAssistantNote(userCmdText, markdownText) {
   const reqId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const userItem = { id: `u_${reqId}`, role: 'user', text: userCmdText };
-  const asstItem = { id: `a_${reqId}`, clientRequestId: reqId, role: 'assistant', status: 'done', text: markdownText, episode: null };
+  const sentAtMs = Date.now();
+  const userItem = { id: `u_${reqId}`, role: 'user', text: userCmdText, sentAtMs };
+  const asstItem = { id: `a_${reqId}`, clientRequestId: reqId, role: 'assistant', status: 'done', text: markdownText, sentAtMs };
   state.chatItems.push(userItem, asstItem);
   document.getElementById('chatEmptyState').hidden = true;
   const wrap = document.getElementById('chatMessages');
@@ -1061,7 +1146,8 @@ async function sendChatMessage(rawText, inputChannel = 'TEXT_CHAT') {
   const isInitSlash = matchedSlash?.cmd === '/init';
 
   const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const userItem = { id: `u_${clientRequestId}`, role: 'user', text };
+  const sentAtMs = Date.now();
+  const userItem = { id: `u_${clientRequestId}`, role: 'user', text, sentAtMs };
   const asstItem = {
     id: `a_${clientRequestId}`,
     clientRequestId,
@@ -1069,7 +1155,7 @@ async function sendChatMessage(rawText, inputChannel = 'TEXT_CHAT') {
     status: 'pending',
     phaseLabel: '正在理解意图…',
     userText: text,
-    sentAtMs: Date.now(),
+    sentAtMs,
   };
 
   state.chatItems.push(userItem, asstItem);
@@ -1096,7 +1182,8 @@ async function sendChatMessage(rawText, inputChannel = 'TEXT_CHAT') {
     if (isInitSlash) {
       localStorage.setItem('miloco_onboard_dismissed', '1');
     }
-    await Promise.allSettled([refreshWorldAndOverview(), refreshSituation()]);
+    const [, , chat] = await Promise.allSettled([refreshWorldAndOverview(), refreshSituation(), refreshChatPage()]);
+    if (chat.status === 'fulfilled' && chat.value) renderChatMessagesFull(!state.showChatHistory);
     renderApprovalBanner();
     renderOnboardingBanner();
     if (state.tab === 'devices') renderDevicesView();
@@ -1462,7 +1549,8 @@ function renderEngineeringBody(forceRebuildEyes = false) {
       body.querySelector('#engTurnEffortSel')?.addEventListener('change', (ev) => { state.nextTurnReasoningEffort = ev.target.value; });
       return;
     }
-    const selEp = state.episodes.find(e => e.episodeId === state.selectedEpisodeId) || state.episodes[0];
+    const selEp = [...state.episodes, ...state.chatPage.episodes, ...state.chatHistory]
+      .find(e => e.episodeId === state.selectedEpisodeId) || state.episodes[0];
     state.selectedEpisodeId = selEp.episodeId;
 
     const chipsHtml = `<div class="eng-ep-strip">${state.episodes.slice(0, 12).map(e => {

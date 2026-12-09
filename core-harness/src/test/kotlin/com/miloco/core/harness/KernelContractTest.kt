@@ -82,7 +82,7 @@ class KernelContractTest {
 
             assertEquals(DecisionRoute.SILENT_MEMORIZE, trace.route)
             assertEquals(note, trace.recordedNote)
-            assertTrue(store.searchMemoriesFts("三亚", 5).any { note in it.content && it.roomId == "study" })
+            assertTrue(store.searchMemoriesFts("三亚", 5, nowMs = NOW + 500L).any { note in it.content && it.roomId == "study" })
             assertTrue(store.listRecentEpisodes().isEmpty())
             assertTrue(driver.commands.isEmpty())
             assertTrue(spoken.isEmpty())

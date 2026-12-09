@@ -25,7 +25,9 @@ import com.miloco.core.domain.Salience
 import com.miloco.core.domain.ScheduledReminder
 import com.miloco.core.domain.SessionTurnEntry
 import com.miloco.core.domain.WorldSummaryView
+import com.miloco.core.domain.activeApplianceForTask
 import com.miloco.core.domain.booleanOrNullCompat
+import com.miloco.core.domain.containsAppApprovalGuidance
 import com.miloco.core.storage.MilocoStore
 import java.time.Instant
 import java.time.ZoneId
@@ -53,9 +55,8 @@ data class AssembledPrompt(
  *    `<house_atlas>` (static topology & device capabilities ONLY — zero volatile `0.1°C` live numbers!),
  *    `<family_profiles>`, `<pinned_directives>`, `<taboos_and_lessons>`, `<established_routines>`.
  * 2. **Layer 2 · `HandoverBriefing` (~1k-2k tokens, updated only upon compaction)**:
- *    Carries unclosed cross-hour/overnight states (who is in which room, running appliances, active watches)
- *    plus 24-48h chronological highlights across compactions.
- * 3. **Layer 3 · Append-Only Live Session Stream (`0 -> 48k` tokens)**:
+ *    Carries conversation facts and open commitments. The current turn supplies all live physical state.
+ * 3. **Layer 3 · Append-Only Live Session Stream**:
  *    All prior `SessionTurnEntry` (`USER` event delta -> `ASSISTANT` actions/notes, with historical images
  *    slimmed to 1-line captions) remain immutable in prefix so `95%+` of tokens hit Prefix KV-Cache,
  *    followed by the current turn's newly appended event delta.
@@ -153,13 +154,14 @@ object PromptAssembler {
         disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
         callerRole: MemberRole = MemberRole.ADMIN,
     ): StaticLayer1Parts {
-        val constraints = memories
+        val publicMemories = memories.filterNot { it.adultOnly }
+        val constraints = publicMemories
             .filter { it.tier == MemoryTier.OVERRIDE_CONSTRAINT }
             .sortedBy { it.memoryId }
-        val userTold = memories
+        val userTold = publicMemories
             .filter { it.tier == MemoryTier.CONFIRMED && it.sourceKind == MemorySourceKind.USER_TOLD }
             .sortedBy { it.memoryId }
-        val confirmedHabits = memories
+        val confirmedHabits = publicMemories
             .filter { it.tier == MemoryTier.CONFIRMED && it.sourceKind != MemorySourceKind.USER_TOLD }
             .sortedBy { it.memoryId }
 
@@ -359,16 +361,20 @@ object PromptAssembler {
         // Strictly adult-only (`ADMIN`/`MEMBER`) so passive adult conversations stored in shared session history
         // NEVER leak into `CHILD` or `GUEST` direct chats!
         // Compaction owns the persistent boundary. Rendering a moving tail would invalidate audio KV.
-        val replayTurns = if (callerRole.canApproveIrreversible) priorSessionTurns else emptyList()
+        val replayTurns = when {
+            !callerRole.canApproveIrreversible -> emptyList()
+            inputChannel.isAppChat -> priorSessionTurns
+            else -> priorSessionTurns.filterNot { it.hasPrivateMemoryRecall || it.hasExplicitPrivateInstruction }
+        }
         val historyForChannel = replayTurns.map { turn ->
-            val hasApprovalReceipt = turn.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
+            val hasApprovalReceipt = turn.toolExchanges.any { containsAppApprovalGuidance(it.resultSummary) }
             val hasApprovalGuidance = containsAppApprovalGuidance(turn.assistantSummaryText)
             // Older turns lost their channel tag, but a queued App card or its guidance still identifies the source.
             val isLegacyApproval = turn.inputChannel == null &&
                 (hasApprovalReceipt || (turn.directRequestForReplay() != null && hasApprovalGuidance))
             val channel = turn.inputChannel ?: ButlerInputChannel.TEXT_CHAT.name.takeIf { isLegacyApproval }
-            val hideApprovalGuidance = inputChannel.isAmbientAudio && channel == ButlerInputChannel.TEXT_CHAT.name &&
-                (hasApprovalReceipt || hasApprovalGuidance)
+            val appOrigin = channel == ButlerInputChannel.TEXT_CHAT.name || channel == ButlerInputChannel.WEB_VOICE.name
+            val hideApprovalGuidance = !inputChannel.isAppChat && appOrigin && (hasApprovalReceipt || hasApprovalGuidance)
             val tag = channelTag(channel, turn.sourceRoomId, world)
             val taggedDelta = if (tag == null) turn.userDeltaText else {
                 val tagged = turn.userDeltaText.lineSequence().joinToString("\n") { line ->
@@ -378,23 +384,22 @@ object PromptAssembler {
             }
             turn.copy(
                 userDeltaText = taggedDelta,
+                audioRefId = turn.audioRefId.takeUnless { hideApprovalGuidance },
+                audioTranscriptHint = turn.audioTranscriptHint.takeUnless { hideApprovalGuidance },
                 toolExchanges = if (hideApprovalGuidance) {
-                    turn.toolExchanges.filterNot { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
+                    turn.toolExchanges.filterNot { containsAppApprovalGuidance(it.resultSummary) }
                 } else turn.toolExchanges,
                 assistantSummaryText = if (hideApprovalGuidance) "" else turn.assistantSummaryText,
             )
         }
         if (callerRole.canApproveIrreversible) {
             if (handoverBriefing != null) {
-                val briefingText = buildString {
-                    appendLine("【交接班滚动简报 (更新于 ${zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))})】")
-                    appendLine("未闭环跨时段状态:")
-                    appendLine(handoverBriefing.unclosedStatesSummary.historyFor(inputChannel))
-                    appendLine("前序关键时间脉络:")
-                    appendLine(handoverBriefing.timelineHighlights.historyFor(inputChannel))
-                }.trim()
-                out.add(ChatMessage(role = ChatRole.USER, content = briefingText))
-                out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接力交接班简报中的全部未闭环状态与前序时间脉络。"))
+                val body = handoverBriefing.renderForChannel(inputChannel)
+                if (body.isNotBlank()) {
+                    val time = zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))
+                    out.add(ChatMessage(role = ChatRole.USER, content = "【交接班滚动简报 (更新于 $time)】\n$body"))
+                    out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接续前序对话和待办。设备现状以本轮快照为准。"))
+                }
             }
 
             for (turn in historyForChannel) {
@@ -435,7 +440,7 @@ object PromptAssembler {
 
         val persistentPrefixEnd = out.lastIndex
         val visibleSituation = livingSituation.takeIf { callerRole.canApproveIrreversible }
-        val liveSitBlock = visibleSituation?.renderForPrompt(nowMs).orEmpty()
+        val liveSitBlock = visibleSituation?.renderForPrompt(nowMs, includePrivateConversations = inputChannel.isAppChat).orEmpty()
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
         val fullTimeLabel = ChineseCalendarHelper.formatDateTimeWithLunar(nowMs, householdZone)
@@ -604,7 +609,8 @@ object PromptAssembler {
                     appendLine("当前已启用语义看护: $watchLine")
                 }
             }
-            val activeApps = uncoveredAppliances(world.appliances, visibleSituation?.ongoingTasks.orEmpty())
+            val visibleTasks = if (inputChannel.isAppChat) visibleSituation?.ongoingTasks.orEmpty() else emptyList()
+            val activeApps = uncoveredAppliances(world.appliances, visibleTasks)
             if (activeApps.isNotEmpty()) {
                 val appLine = activeApps.joinToString("；") { a ->
                     val tempPart = a.temperatureC?.let { " 腔温${"%.0f".format(it)}°C" }.orEmpty()
@@ -715,9 +721,6 @@ object PromptAssembler {
         com.miloco.core.domain.DeviceCategory.WATER_LEAK_DETECTOR,
         com.miloco.core.domain.DeviceCategory.CAMERA,
     )
-    private val idToken = Regex("""[\w.:-]+""")
-    private val runningTask = Regex("RUNNING|运行中|正在运行|正在加热|加热中|烘烤中|烹饪中")
-    private val finishedTask = Regex("JUST_FINISHED|刚刚?完成|已完成")
     private val cavityTemperature = Regex("""腔温\s*[:：=为]?\s*(-?\d+(?:\.\d+)?)\s*(?:°C|℃|度)""")
     private val targetTemperature = Regex("""目标\s*[:：=为]?\s*(-?\d+(?:\.\d+)?)\s*(?:°C|℃|度)""")
 
@@ -725,34 +728,26 @@ object PromptAssembler {
         val active = appliances.filter { it.phase != AppliancePhase.IDLE }
         if (active.isEmpty() || tasks.isEmpty()) return active
         val covered = tasks.mapNotNull { task ->
-            val ids = idToken.findAll(task).map { it.value }.toSet()
-            val matched = appliances.filter { it.deviceId in ids }.ifEmpty {
-                appliances.filter { it.deviceName.isNotBlank() && it.deviceName in task }
-            }
-            // A free-text task with an ambiguous name or stale/missing telemetry cannot stand in for live telemetry.
-            val appliance = matched.singleOrNull() ?: return@mapNotNull null
-            val samePhase = when (appliance.phase) {
-                AppliancePhase.RUNNING -> runningTask.containsMatchIn(task)
-                AppliancePhase.JUST_FINISHED -> finishedTask.containsMatchIn(task)
-                AppliancePhase.IDLE -> false
-            }
+            val appliance = appliances.activeApplianceForTask(task) ?: return@mapNotNull null
             val notedTemp = cavityTemperature.find(task)?.groupValues?.get(1)?.toDoubleOrNull()
             val liveTemp = appliance.temperatureC
             val sameTemp = liveTemp == null || (notedTemp != null && liveTemp.roundToInt() == notedTemp.roundToInt())
             val notedTarget = targetTemperature.find(task)?.groupValues?.get(1)?.toDoubleOrNull()
             val liveTarget = appliance.targetTempC
             val sameTarget = liveTarget == null || (notedTarget != null && liveTarget.roundToInt() == notedTarget.roundToInt())
-            appliance.deviceId.takeIf { samePhase && sameTemp && sameTarget }
+            appliance.deviceId.takeIf { sameTemp && sameTarget }
         }.toSet()
         return active.filterNot { it.deviceId in covered }
     }
 
     internal fun directRequestSummary(turn: SessionTurnEntry): String? = turn.directRequestForReplay()
 
+    private val residentDialogue = Regex("""(?m)^住户对话[:：]\s*""")
+
     private fun SessionTurnEntry.directRequestForReplay(): String? {
-        val storedRequest = userDeltaText.lineSequence()
-            .lastOrNull { it.startsWith("住户对话:") }
-            ?.removePrefix("住户对话:")?.trim()?.takeIf(String::isNotEmpty)
+        val storedRequest = residentDialogue.find(userDeltaText)?.let {
+            userDeltaText.substring(it.range.last + 1).trim().takeIf(String::isNotEmpty)
+        }
         return when (inputChannel) {
             ButlerInputChannel.TEXT_CHAT.name, ButlerInputChannel.AMBIENT_AUDIO.name,
             ButlerInputChannel.VOICE_CAMERA.name, ButlerInputChannel.WEB_VOICE.name ->
@@ -772,184 +767,5 @@ object PromptAssembler {
         ButlerInputChannel.WEB_VOICE.name -> "[App语音]"
         ButlerInputChannel.PASSIVE_OBSERVER.name -> "[旁听记录]"
         else -> null
-    }
-
-    private fun String.historyFor(channel: ButlerInputChannel): String =
-        if (channel.isAmbientAudio) lineSequence().filterNot(::containsAppApprovalGuidance).joinToString("\n") else this
-
-    private fun containsAppApprovalGuidance(text: String): Boolean =
-        "未向" !in text && (
-            "[App核身]" in text || "核身卡" in text || "审批卡" in text || "已转交成年住户" in text || "已推至住户端等待成年" in text
-            )
-}
-
-/**
- * Online Session Compactor (`docs/architecture.md` §4.1):
- * When the continuous Append-Only `session_turns` stream exceeds `maxLiveSessionTokens` (default `48,000` tokens,
- * ~1.5-3 full days of household events), distills the older half into a structured `HandoverBriefing`
- * (preserving 100% of unclosed room occupancy, powered-on appliances, active watches, and cooldowns)
- * and archives an L2/L3 episodic summary in SQLite `memories` (`FTS5`) so cross-hour/overnight causality never breaks!
- */
-object SessionCompactor {
-    private val tsFormatter: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.of("Asia/Shanghai"))
-
-    data class CompactOutcome(
-        val compactedTurns: Int,
-        val remainingTurns: Int,
-        val tokensBefore: Int,
-        val tokensAfter: Int,
-        val briefing: HandoverBriefing,
-    )
-
-    suspend fun compactIfOverBudget(
-        store: MilocoStore,
-        world: WorldSummaryView,
-        activeWatches: List<EpisodeRecord>,
-        activeCooldowns: List<CooldownSummary>,
-        maxLiveSessionTokens: Int = 12_000,
-        nowMs: Long = System.currentTimeMillis(),
-        onCompacted: suspend (Set<String>) -> Unit = {},
-    ): HandoverBriefing? {
-        val turns = store.listSessionTurns()
-        val totalTokens = turns.sumOf { it.estimatedTokens }
-        if (turns.size < 2 || (totalTokens <= maxLiveSessionTokens && turns.size <= 12)) {
-            return null
-        }
-
-        // Compact older turns down to a lean <= 8-turn live tail (preventing DB/KV bloat on mobile NPU
-        // from slowing prefill & per-token attention bandwidth while preserving recent multi-turn memory).
-        val splitCount = maxOf(turns.size / 2, turns.size - 8).coerceIn(1, turns.size - 1)
-        return compactTurnsSlice(
-            store = store,
-            turns = turns,
-            splitCount = splitCount,
-            onCompacted = onCompacted,
-            world = world,
-            activeWatches = activeWatches,
-            activeCooldowns = activeCooldowns,
-            nowMs = nowMs,
-        ).briefing
-    }
-
-    /**
-     * Explicit user-triggered `/compact`: immediately distills older session turns into a structured
-     * [HandoverBriefing] + searchable FTS5 archive, keeping at most [keepTailTurns] freshest turns.
-     */
-    suspend fun forceCompactNow(
-        store: MilocoStore,
-        world: WorldSummaryView,
-        activeWatches: List<EpisodeRecord>,
-        activeCooldowns: List<CooldownSummary>,
-        keepTailTurns: Int = 2,
-        nowMs: Long = System.currentTimeMillis(),
-        onCompacted: suspend (Set<String>) -> Unit = {},
-    ): CompactOutcome? {
-        val turns = store.listSessionTurns()
-        if (turns.isEmpty()) return null
-        val boundedKeep = keepTailTurns.coerceIn(0, turns.size)
-        val splitCount = (turns.size - boundedKeep).coerceAtLeast(if (boundedKeep == 0) turns.size else 0)
-        if (splitCount <= 0) return null
-        return compactTurnsSlice(
-            store = store,
-            turns = turns,
-            splitCount = splitCount,
-            onCompacted = onCompacted,
-            world = world,
-            activeWatches = activeWatches,
-            activeCooldowns = activeCooldowns,
-            nowMs = nowMs,
-        )
-    }
-
-    private suspend fun compactTurnsSlice(
-        store: MilocoStore,
-        turns: List<SessionTurnEntry>,
-        splitCount: Int,
-        world: WorldSummaryView,
-        activeWatches: List<EpisodeRecord>,
-        activeCooldowns: List<CooldownSummary>,
-        nowMs: Long,
-        onCompacted: suspend (Set<String>) -> Unit,
-    ): CompactOutcome {
-        val tokensBefore = turns.sumOf { it.estimatedTokens }
-        val toCompact = turns.take(splitCount)
-        val remaining = turns.drop(splitCount)
-        val cutoffSeq = toCompact.last().turnSeq
-        val prevBriefing = store.getHandoverBriefing()
-
-        val unclosed = buildString {
-            val occupiedRooms = world.rooms.filter { it.occupancy?.status == OccupancyStatus.OCCUPIED }
-            if (occupiedRooms.isNotEmpty()) {
-                occupiedRooms.forEach { r ->
-                    val mins = ((nowMs - (r.occupancy?.lastActivityMs ?: nowMs)) / 60_000L).coerceAtLeast(0L)
-                    appendLine("- 在场房间: ${r.roomName}(${r.roomId}) 有人 (距上次动作 ${mins}m)")
-                }
-            }
-            val activeDevices = world.rooms.flatMap { it.devices }.filter { d ->
-                (d.properties["on"] as? JsonPrimitive)?.booleanOrNullCompat() == true
-            }
-            if (activeDevices.isNotEmpty()) {
-                appendLine("- 仍在开启中的设备: ${activeDevices.joinToString(", ") { "${it.name}(${it.id})" }}")
-            }
-            if (activeWatches.isNotEmpty()) {
-                activeWatches.forEach { w ->
-                    appendLine("- 未完结挂起待办 [${w.episodeId}]: ${w.goal ?: w.auditSummary}")
-                }
-            }
-            if (activeCooldowns.isNotEmpty()) {
-                activeCooldowns.forEach { cd ->
-                    appendLine("- 活跃人工接管退让: ${cd.deviceId}.${cd.property} (${cd.reason})")
-                }
-            }
-            if (isEmpty()) {
-                appendLine("- 当前无悬而未决的开启家电或挂起任务，全屋模式=${world.houseMode}")
-            }
-        }.trim()
-
-        val highlights = buildString {
-            if (prevBriefing != null) {
-                prevBriefing.timelineHighlights.lines().takeLast(6).forEach { appendLine(it) }
-            }
-            for (t in toCompact) {
-                val ts = tsFormatter.format(Instant.ofEpochMilli(t.createdAtMs))
-                val hasAppApproval = t.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
-                val approvalMarker = if (hasAppApproval) "[App核身] " else ""
-                val userReq = PromptAssembler.directRequestSummary(t)?.replace('\n', ' ')?.take(48)
-                val replyFirst = t.assistantSummaryText.lines().firstOrNull().orEmpty().take(80)
-                val body = if (!userReq.isNullOrBlank()) "问「$userReq」→ $replyFirst" else replyFirst
-                appendLine("- [$ts ${t.episodeId}] $approvalMarker$body")
-            }
-        }.trim().lines().takeLast(24).joinToString("\n")
-
-        val briefing = HandoverBriefing(
-            updatedAtMs = nowMs,
-            compactedThroughTurnSeq = cutoffSeq,
-            unclosedStatesSummary = unclosed,
-            timelineHighlights = highlights,
-        )
-        // Archive compacted slice into L2/L3 FTS5 searchable episodic diary BEFORE deleting source session_turns
-        // so a write failure never discards turns without archiving!
-        store.saveMemoryEntry(
-            MemoryEntry(
-                memoryId = "diary_${cutoffSeq}_${nowMs % 100_000}",
-                tier = MemoryTier.WORKING,
-                sourceKind = MemorySourceKind.OBSERVED,
-                content = "阶段家庭情景归档 (#1..#$cutoffSeq): $highlights",
-                expiresAtMs = nowMs + 30L * 86_400_000L, // Retain 30 days in searchable FTS5 archive
-                updatedAtMs = nowMs,
-            ),
-        )
-        store.saveHandoverBriefing(briefing)
-        store.deleteSessionTurnsUpTo(cutoffSeq)
-        onCompacted(toCompact.mapNotNull { it.audioRefId }.toSet() - remaining.mapNotNull { it.audioRefId }.toSet())
-        val tokensAfter = remaining.sumOf { it.estimatedTokens } + PromptAssembler.estimateTokens(unclosed) + PromptAssembler.estimateTokens(highlights)
-        return CompactOutcome(
-            compactedTurns = toCompact.size,
-            remainingTurns = remaining.size,
-            tokensBefore = tokensBefore,
-            tokensAfter = tokensAfter,
-            briefing = briefing,
-        )
     }
 }

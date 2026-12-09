@@ -1274,9 +1274,12 @@ fun Application.configureMilocoModule(
         }
 
         get("/api/episodes") {
-            respondGuarded(call) {
-                val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 200) ?: 30
-                engine.store.listRecentEpisodes(limit)
+            val query = call.request.queryParameters
+            val limit = query["limit"]?.toIntOrNull()?.coerceIn(1, 200) ?: 30
+            if (query["scope"] == "chat") {
+                respondGuarded(call) { engine.store.readChatEpisodePage(limit, query["historyOffset"]?.toIntOrNull()) }
+            } else {
+                respondGuarded(call) { engine.store.listRecentEpisodes(limit) }
             }
         }
 
@@ -1755,6 +1758,7 @@ fun Application.configureMilocoModule(
                             is WsEvent.EventIngested -> if (wsEv.event.mediaRef != null || wsEv.event.modality == Modality.AUDIO) return@collect
                             is WsEvent.EventAnnotated -> return@collect
                             is WsEvent.WakeCompleted -> return@collect
+                            is WsEvent.SessionCleared -> return@collect
                             is WsEvent.ButlerProgress -> return@collect
                             is WsEvent.CameraStatusUpdated -> return@collect
                             else -> Unit

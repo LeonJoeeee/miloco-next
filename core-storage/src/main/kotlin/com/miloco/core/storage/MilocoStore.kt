@@ -1,10 +1,12 @@
 package com.miloco.core.storage
 
 import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import com.miloco.core.domain.ActionLedgerEntry
 import com.miloco.core.domain.ActionLedgerStatus
+import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.CooldownSummary
 import com.miloco.core.domain.DeviceInfo
 import com.miloco.core.domain.EgressPolicy
@@ -17,7 +19,9 @@ import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.HostRunState
 import com.miloco.core.domain.HouseMode
 import com.miloco.core.domain.HouseholdRoster
+import com.miloco.core.domain.LivingSituationState
 import com.miloco.core.domain.MediaRef
+import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.MemorySourceKind
 import com.miloco.core.domain.MemoryTier
@@ -39,6 +43,7 @@ import com.miloco.core.domain.SpatialTopology
 import com.miloco.core.domain.StorageMaintenanceReport
 import com.miloco.core.domain.TokenBillingSummary
 import com.miloco.core.domain.TokenUsageRecord
+import com.miloco.core.domain.TurnDecision
 import java.io.Closeable
 import java.io.File
 import java.security.MessageDigest
@@ -60,6 +65,29 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+
+/** A bounded newest-first UI page. The previous conversation is fetched only when the resident expands it. */
+@Serializable
+data class ChatEpisodePage(
+    val episodes: List<EpisodeRecord> = emptyList(),
+    val boundaryId: String? = null,
+    val historyCount: Int = 0,
+)
+
+private const val CLEAR_CANDIDATE = "(instr(record_json, '\"session:clear') > 0)"
+private const val CLEAR_BOUNDARY = "(json_extract(record_json, '$.triggerEventId') = 'session:clear' OR " +
+    "EXISTS (SELECT 1 FROM json_each(episodes.record_json, '$.actionsTaken') WHERE value = 'session:clear'))"
+private const val CHAT_CONTENT = "(nullif(trim(json_extract(record_json, '$.userPrompt')), '') IS NOT NULL OR " +
+    "json_extract(record_json, '$.audioRefId') IS NOT NULL)"
+private val legacyClearCommands = setOf("/clear", "/reset", "/清空", "/新对话")
+private val legacyClearReceipt = Regex("""session:clear\([0-9]+\)""")
+
+private fun EpisodeRecord.marksClearBoundary(): Boolean {
+    if (triggerEventId == "session:clear" || "session:clear" in actionsTaken) return true
+    val command = userPrompt?.trim()?.takeWhile { !it.isWhitespace() }?.lowercase()
+    return decision == TurnDecision.ACTED && modelUsed == "system:slash-command" &&
+        command in legacyClearCommands && actionsTaken.any(legacyClearReceipt::matches)
+}
 
 @Serializable
 data class HomeSnapshotPayload(
@@ -94,6 +122,12 @@ data class MemorySearchHit(
     val tier: String,
     val roomId: String?,
     val content: String,
+    val category: MemoryCategory = MemoryCategory.GENERAL,
+    val subjectName: String? = null,
+    val adultOnly: Boolean = false,
+    val sourceNoteIds: List<String> = emptyList(),
+    val consolidatedByDreamingAtMs: Long? = null,
+    val expiresAtMs: Long? = null,
 )
 
 /**
@@ -110,6 +144,9 @@ class MilocoStore private constructor(
     private val dbMutex = Mutex()
 
     companion object {
+        private const val MEMORY_HIT_COLUMNS = """m.memory_id, m.tier, m.room_id, m.content,
+            m.category, m.subject_name, m.adult_only, m.source_note_ids_json, m.consolidated_by_dreaming_at_ms, m.expires_at_ms"""
+
         val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
@@ -314,6 +351,40 @@ class MilocoStore private constructor(
         }
     }
 
+    private fun migrateMemoryColumns() = inTransaction {
+        val columns = buildSet {
+            connection.prepare("PRAGMA table_info(memories)").use { stmt ->
+                while (stmt.step()) add(stmt.getText(1))
+            }
+        }
+        val backfills = mutableListOf<String>()
+        fun addColumn(name: String, declaration: String, legacyValue: String? = null) {
+            if (name in columns) return
+            connection.execSQL("ALTER TABLE memories ADD COLUMN $name $declaration")
+            if (legacyValue != null) backfills += "$name = $legacyValue"
+        }
+        addColumn("entry_json", "TEXT")
+        addColumn("expires_at_ms", "INTEGER", "json_extract(entry_json, '$.expiresAtMs')")
+        addColumn("category", "TEXT NOT NULL DEFAULT 'GENERAL'", "coalesce(json_extract(entry_json, '$.category'), 'GENERAL')")
+        addColumn("subject_name", "TEXT", "json_extract(entry_json, '$.subjectName')")
+        addColumn("adult_only", "INTEGER NOT NULL DEFAULT 0", "coalesce(json_extract(entry_json, '$.adultOnly'), 0)")
+        addColumn("source_note_ids_json", "TEXT NOT NULL DEFAULT '[]'", "coalesce(json_extract(entry_json, '$.sourceNoteIds'), '[]')")
+        addColumn("consolidated_by_dreaming_at_ms", "INTEGER", "json_extract(entry_json, '$.consolidatedByDreamingAtMs')")
+        if (backfills.isNotEmpty()) {
+            connection.execSQL("UPDATE memories SET ${backfills.joinToString()} WHERE json_valid(entry_json)")
+            classifyLegacyEpisodeArchivesRaw()
+        }
+    }
+
+    /** The old compactor generated both this ID form and this content prefix. Ordinary WORKING notes keep their tier/privacy. */
+    private fun classifyLegacyEpisodeArchivesRaw() {
+        connection.execSQL("""
+            UPDATE memories SET category = 'EPISODE_ARCHIVE', adult_only = 1
+            WHERE tier = 'WORKING' AND category = 'GENERAL' AND memory_id GLOB 'diary_[0-9]*_[0-9]*'
+              AND instr(content, '阶段家庭情景归档 (#1..#') = 1
+        """.trimIndent())
+    }
+
     private fun initSchemaSync() {
         // Set incremental auto_vacuum BEFORE creating tables on fresh DBs so 7x24 hosts reclaim space safely!
         runCatching { connection.execSQL("PRAGMA auto_vacuum = INCREMENTAL;") }
@@ -393,11 +464,17 @@ class MilocoStore private constructor(
                 room_id TEXT,
                 content TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                entry_json TEXT
+                entry_json TEXT,
+                expires_at_ms INTEGER,
+                category TEXT NOT NULL DEFAULT 'GENERAL',
+                subject_name TEXT,
+                adult_only INTEGER NOT NULL DEFAULT 0,
+                source_note_ids_json TEXT NOT NULL DEFAULT '[]',
+                consolidated_by_dreaming_at_ms INTEGER
             );
             """.trimIndent(),
         )
-        runCatching { connection.execSQL("ALTER TABLE memories ADD COLUMN entry_json TEXT;") }
+        migrateMemoryColumns()
         connection.execSQL(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -420,6 +497,9 @@ class MilocoStore private constructor(
             );
             """.trimIndent(),
         )
+        // SQLite orders equal index keys by rowid. Both partial indexes support an indexed rowid range scan.
+        connection.execSQL("CREATE INDEX IF NOT EXISTS idx_session_boundaries ON episodes($CLEAR_CANDIDATE) WHERE $CLEAR_CANDIDATE = 1")
+        connection.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_timeline ON episodes($CHAT_CONTENT) WHERE $CHAT_CONTENT = 1")
         connection.execSQL(
             """
             CREATE TABLE IF NOT EXISTS pending_emergencies (
@@ -958,17 +1038,39 @@ class MilocoStore private constructor(
         )
     }
 
-    suspend fun saveMemoryEntry(entry: MemoryEntry) = dbMutex.withLock {
+    suspend fun saveMemoryEntry(entry: MemoryEntry) = saveMemoryEntriesAtomic(listOf(entry))
+
+    suspend fun saveMemoryEntriesAtomic(upserts: List<MemoryEntry>, deleteIds: Collection<String> = emptyList()) = dbMutex.withLock {
         inTransaction {
-            upsertMemoryEntryRaw(entry)
+            saveMemoryEntriesRaw(upserts, deleteIds)
         }
+    }
+
+    private fun saveMemoryEntriesRaw(upserts: List<MemoryEntry>, deleteIds: Collection<String> = emptyList()) {
+        // A replacement wins if the same ID is also retired as a source note in this batch.
+        for (id in deleteIds) {
+            connection.prepare("DELETE FROM memories WHERE memory_id = ?").use { stmt ->
+                stmt.bindText(1, id)
+                stmt.step()
+            }
+            connection.prepare("DELETE FROM memories_fts WHERE memory_id = ?").use { stmt ->
+                stmt.bindText(1, id)
+                stmt.step()
+            }
+        }
+        upserts.forEach(::upsertMemoryEntryRaw)
     }
 
     private fun upsertMemoryEntryRaw(entry: MemoryEntry) {
         val segmented = segmentCjkForFtsIndex(entry.content)
         val entryJson = json.encodeToString(MemoryEntry.serializer(), entry)
         connection.prepare(
-            "INSERT OR REPLACE INTO memories (memory_id, tier, room_id, content, updated_at_ms, entry_json) VALUES (?, ?, ?, ?, ?, ?)",
+            """
+            INSERT OR REPLACE INTO memories (
+                memory_id, tier, room_id, content, updated_at_ms, entry_json, expires_at_ms, category,
+                subject_name, adult_only, source_note_ids_json, consolidated_by_dreaming_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
         ).use { stmt ->
             stmt.bindText(1, entry.memoryId)
             stmt.bindText(2, entry.tier.name)
@@ -977,6 +1079,12 @@ class MilocoStore private constructor(
             stmt.bindText(4, entry.content)
             stmt.bindLong(5, entry.updatedAtMs)
             stmt.bindText(6, entryJson)
+            entry.expiresAtMs?.let { stmt.bindLong(7, it) } ?: stmt.bindNull(7)
+            stmt.bindText(8, entry.category.name)
+            entry.subjectName?.let { stmt.bindText(9, it) } ?: stmt.bindNull(9)
+            stmt.bindLong(10, if (entry.adultOnly) 1L else 0L)
+            stmt.bindText(11, json.encodeToString(entry.sourceNoteIds))
+            entry.consolidatedByDreamingAtMs?.let { stmt.bindLong(12, it) } ?: stmt.bindNull(12)
             stmt.step()
         }
         connection.prepare("DELETE FROM memories_fts WHERE memory_id = ?").use { stmt ->
@@ -995,74 +1103,83 @@ class MilocoStore private constructor(
         }
     }
 
-    suspend fun deleteMemory(memoryId: String) = dbMutex.withLock {
-        inTransaction<Unit> {
-            connection.prepare("DELETE FROM memories WHERE memory_id = ?").use { stmt ->
-                stmt.bindText(1, memoryId)
-                stmt.step()
-            }
-            connection.prepare("DELETE FROM memories_fts WHERE memory_id = ?").use { stmt ->
-                stmt.bindText(1, memoryId)
-                stmt.step()
-            }
-        }
-    }
+    suspend fun deleteMemory(memoryId: String) = saveMemoryEntriesAtomic(emptyList(), listOf(memoryId))
+
+    private fun readMemoryHit(stmt: SQLiteStatement) = MemorySearchHit(
+        memoryId = stmt.getText(0),
+        tier = stmt.getText(1),
+        roomId = if (stmt.isNull(2)) null else stmt.getText(2),
+        content = stmt.getText(3),
+        category = MemoryCategory.valueOf(stmt.getText(4)),
+        subjectName = if (stmt.isNull(5)) null else stmt.getText(5),
+        adultOnly = stmt.getLong(6) != 0L,
+        sourceNoteIds = json.decodeFromString<List<String>>(stmt.getText(7)),
+        consolidatedByDreamingAtMs = if (stmt.isNull(8)) null else stmt.getLong(8),
+        expiresAtMs = if (stmt.isNull(9)) null else stmt.getLong(9),
+    )
 
     suspend fun listMemories(tier: MemoryTier? = null, nowMs: Long = System.currentTimeMillis()): List<MemoryEntry> = dbMutex.withLock {
-        val sql = if (tier != null) {
-            "SELECT memory_id, tier, room_id, content, updated_at_ms, entry_json FROM memories WHERE tier = ? ORDER BY updated_at_ms DESC"
-        } else {
-            "SELECT memory_id, tier, room_id, content, updated_at_ms, entry_json FROM memories ORDER BY updated_at_ms DESC"
-        }
+        val tierFilter = if (tier == null) "" else "AND m.tier = ?"
+        val sql = """
+            SELECT $MEMORY_HIT_COLUMNS, m.updated_at_ms, m.entry_json FROM memories m
+            WHERE (m.expires_at_ms IS NULL OR m.expires_at_ms > ?) $tierFilter ORDER BY m.updated_at_ms DESC
+        """.trimIndent()
         connection.prepare(sql).use { stmt ->
-            if (tier != null) stmt.bindText(1, tier.name)
+            stmt.bindLong(1, nowMs)
+            if (tier != null) stmt.bindText(2, tier.name)
             val out = ArrayList<MemoryEntry>()
             while (stmt.step()) {
-                val entryJson = if (stmt.isNull(5)) null else stmt.getText(5)
+                val hit = readMemoryHit(stmt)
+                val entryJson = if (stmt.isNull(11)) null else stmt.getText(11)
                 val parsed = if (!entryJson.isNullOrBlank()) {
                     json.decodeFromString(MemoryEntry.serializer(), entryJson)
                 } else {
                     MemoryEntry(
-                        memoryId = stmt.getText(0),
-                        tier = runCatching { MemoryTier.valueOf(stmt.getText(1)) }.getOrDefault(MemoryTier.CONFIRMED),
-                        roomId = if (stmt.isNull(2)) null else stmt.getText(2),
-                        content = stmt.getText(3),
-                        updatedAtMs = stmt.getLong(4),
+                        memoryId = hit.memoryId,
+                        tier = runCatching { MemoryTier.valueOf(hit.tier) }.getOrDefault(MemoryTier.CONFIRMED),
+                        roomId = hit.roomId,
+                        content = hit.content,
+                        updatedAtMs = stmt.getLong(10),
                     )
                 }
-                if (parsed.expiresAtMs == null || parsed.expiresAtMs!! > nowMs) {
-                    out.add(parsed)
-                }
+                out.add(parsed.copy(
+                    category = hit.category,
+                    subjectName = hit.subjectName,
+                    adultOnly = hit.adultOnly,
+                    sourceNoteIds = hit.sourceNoteIds,
+                    consolidatedByDreamingAtMs = hit.consolidatedByDreamingAtMs,
+                    expiresAtMs = hit.expiresAtMs,
+                ))
             }
             out
         }
     }
 
     suspend fun pruneExpiredMemories(nowMs: Long = System.currentTimeMillis()): Int = dbMutex.withLock {
-        val all = ArrayList<String>()
-        connection.prepare("SELECT memory_id, entry_json FROM memories WHERE entry_json IS NOT NULL").use { stmt ->
-            while (stmt.step()) {
-                val parsed = json.decodeFromString(MemoryEntry.serializer(), stmt.getText(1))
-                if (parsed.expiresAtMs != null && parsed.expiresAtMs!! <= nowMs) {
-                    all.add(stmt.getText(0))
+        inTransaction {
+            val expired = buildList {
+                connection.prepare("SELECT memory_id FROM memories WHERE expires_at_ms <= ?").use { stmt ->
+                    stmt.bindLong(1, nowMs)
+                    while (stmt.step()) add(stmt.getText(0))
                 }
             }
+            saveMemoryEntriesRaw(emptyList(), expired)
+            expired.size
         }
-        if (all.isNotEmpty()) {
-            inTransaction {
-                for (id in all) {
-                    connection.prepare("DELETE FROM memories WHERE memory_id = ?").use { s -> s.bindText(1, id); s.step() }
-                    connection.prepare("DELETE FROM memories_fts WHERE memory_id = ?").use { s -> s.bindText(1, id); s.step() }
-                }
-            }
-        }
-        all.size
     }
 
     suspend fun saveEpisode(record: EpisodeRecord) = dbMutex.withLock {
+        saveEpisodeRaw(record)
+    }
+
+    private fun saveEpisodeRaw(record: EpisodeRecord): Boolean {
         val encoded = json.encodeToString(EpisodeRecord.serializer(), record)
-        connection.prepare(
-            "INSERT OR REPLACE INTO episodes (episode_id, room_id, state, updated_at_ms, record_json) VALUES (?, ?, ?, ?, ?)",
+        return connection.prepare(
+            """
+            INSERT INTO episodes (episode_id, room_id, state, updated_at_ms, record_json) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(episode_id) DO UPDATE SET room_id = excluded.room_id, state = excluded.state,
+                updated_at_ms = excluded.updated_at_ms, record_json = excluded.record_json
+            """.trimIndent(),
         ).use { stmt ->
             stmt.bindText(1, record.episodeId)
             val epRoom = record.roomId
@@ -1076,7 +1193,7 @@ class MilocoStore private constructor(
 
     suspend fun listRecentEpisodes(limit: Int = 20): List<EpisodeRecord> = dbMutex.withLock {
         connection.prepare(
-            "SELECT record_json FROM episodes ORDER BY updated_at_ms DESC LIMIT ?",
+            "SELECT record_json FROM episodes ORDER BY updated_at_ms DESC, rowid DESC LIMIT ?",
         ).use { stmt ->
             stmt.bindLong(1, limit.toLong())
             val out = ArrayList<EpisodeRecord>()
@@ -1094,7 +1211,7 @@ class MilocoStore private constructor(
      */
     suspend fun listRecentChatEpisodes(limit: Int = 50): List<EpisodeRecord> = dbMutex.withLock {
         connection.prepare(
-            "SELECT record_json FROM episodes ORDER BY updated_at_ms DESC",
+            "SELECT record_json FROM episodes ORDER BY updated_at_ms DESC, rowid DESC",
         ).use { stmt ->
             val out = ArrayList<EpisodeRecord>(limit.coerceAtMost(64))
             while (stmt.step() && out.size < limit) {
@@ -1103,6 +1220,52 @@ class MilocoStore private constructor(
             }
             out
         }
+    }
+
+    private fun latestChatBoundaryRaw(): Pair<String, Long>? =
+        connection.prepare(
+            "SELECT record_json, rowid FROM episodes WHERE $CLEAR_CANDIDATE = 1 ORDER BY rowid DESC",
+        ).use { stmt ->
+            while (stmt.step()) {
+                val candidate = json.decodeFromString(EpisodeRecord.serializer(), stmt.getText(0))
+                if (candidate.marksClearBoundary()) return@use candidate.episodeId to stmt.getLong(1)
+            }
+            null
+        }
+
+    /** Persisted insertion order survives wall-clock adjustments and updates to an existing watch/episode. */
+    suspend fun readChatEpisodePage(limit: Int = 50, historyOffset: Int? = null): ChatEpisodePage = dbMutex.withLock {
+        val boundary = latestChatBoundaryRaw()
+        if (boundary == null && historyOffset != null) return@withLock ChatEpisodePage()
+
+        // Count ordinary chat using its partial index, without fetching potentially large inference traces.
+        // An older marker-only record can appear in the second index and is checked against its exact fields.
+        fun selectChats(columns: String, history: Boolean): String {
+            val side = if (history) "<" else ">"
+            val range = "rowid $side ?1"
+            return """
+                SELECT $columns FROM episodes WHERE $CHAT_CONTENT = 1 AND $range
+                UNION ALL
+                SELECT $columns FROM episodes WHERE $CLEAR_CANDIDATE = 1 AND NOT $CHAT_CONTENT AND $CLEAR_BOUNDARY AND $range
+            """.trimIndent()
+        }
+        val historyCount = if (boundary == null) 0 else connection.prepare(
+            "SELECT COUNT(*) FROM (${selectChats("1", history = true)})",
+        ).use { stmt ->
+            stmt.bindLong(1, boundary.second)
+            stmt.step()
+            stmt.getLong(0).toInt()
+        }
+        val rows = selectChats("record_json, rowid AS insertion_order", historyOffset != null)
+        val episodes = connection.prepare(
+            "$rows ORDER BY insertion_order DESC LIMIT ?2 OFFSET ?3",
+        ).use { stmt ->
+            stmt.bindLong(1, boundary?.second ?: Long.MIN_VALUE)
+            stmt.bindLong(2, limit.coerceIn(1, 200).toLong())
+            stmt.bindLong(3, historyOffset?.coerceAtLeast(0)?.toLong() ?: 0L)
+            buildList { while (stmt.step()) add(json.decodeFromString(EpisodeRecord.serializer(), stmt.getText(0))) }
+        }
+        ChatEpisodePage(episodes, boundary?.first, historyCount)
     }
 
     /**
@@ -1326,27 +1489,72 @@ class MilocoStore private constructor(
     }
 
     suspend fun deleteSessionTurnsUpTo(maxTurnSeqInclusive: Long) = dbMutex.withLock {
+        deleteSessionTurnsUpToRaw(maxTurnSeqInclusive)
+    }
+
+    private fun deleteSessionTurnsUpToRaw(maxTurnSeqInclusive: Long) =
         connection.prepare("DELETE FROM session_turns WHERE turn_seq <= ?").use { stmt ->
             stmt.bindLong(1, maxTurnSeqInclusive)
             stmt.step()
         }
-    }
 
     /**
-     * Clears only the live conversation context (`session_turns` + `handover_briefing`) for `/clear`,
-     * leaving long-term `HouseholdProfile`, `memories`, `scheduled_reminders`, `semantic_watches`, and
-     * historical `episodes` audit logs completely intact.
+     * Model inference runs outside the database lock. Commit only if the exact prefix still exists,
+     * so a slow completion cannot restore a cleared session or archive the same turns twice.
      */
-    suspend fun clearLiveSessionContext(): Int = dbMutex.withLock {
-        var cleared = 0
-        inTransaction {
-            connection.prepare("SELECT COUNT(*) FROM session_turns").use { stmt ->
-                if (stmt.step()) cleared = stmt.getLong(0).toInt()
+    suspend fun commitSessionCompaction(
+        briefing: HandoverBriefing,
+        archive: MemoryEntry?,
+        expectedTurns: List<SessionTurnEntry>,
+        audioCache: VolatileSessionAudioCache? = null,
+        expectedAudioGeneration: Long? = null,
+    ): Boolean = dbMutex.withLock {
+        val cutoff = briefing.compactedThroughTurnSeq
+        require(expectedTurns.isNotEmpty() && expectedTurns.last().turnSeq == cutoff &&
+            briefing.compactedTurnCount == expectedTurns.size)
+        fun commit(): Boolean = inTransaction {
+            val matches = connection.prepare(
+                "SELECT turn_seq, episode_id FROM session_turns WHERE turn_seq <= ? ORDER BY turn_seq",
+            ).use { stmt ->
+                stmt.bindLong(1, cutoff)
+                expectedTurns.all { turn ->
+                    stmt.step() && stmt.getLong(0) == turn.turnSeq && stmt.getText(1) == turn.episodeId
+                } && !stmt.step()
             }
-            connection.execSQL("DELETE FROM session_turns;")
-            connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
+            if (!matches) return@inTransaction false
+            if (archive != null) saveMemoryEntriesRaw(listOf(archive))
+            upsertKvRaw("handover_briefing", json.encodeToString(briefing))
+            deleteSessionTurnsUpToRaw(cutoff)
+            true
         }
-        cleared
+        // DB mutex first, then cache monitor. Nothing in this synchronous transaction takes the DB mutex again.
+        if (audioCache != null && expectedAudioGeneration != null) {
+            audioCache.runIfCurrentGeneration(expectedAudioGeneration, ::commit)
+        } else {
+            commit()
+        }
+    }
+
+    /** Commits the live turn, briefing, home-scoped situation and UI audit boundary as one unit. */
+    suspend fun clearLiveSessionContext(
+        situationKey: String? = null,
+        boundary: EpisodeRecord? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        appliances: List<ApplianceState> = emptyList(),
+    ): Int = dbMutex.withLock {
+        inTransaction {
+            connection.execSQL("DELETE FROM session_turns;")
+            val cleared = queryChangesRaw()
+            connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
+            if (situationKey != null) {
+                readKvRaw(situationKey)?.let { raw ->
+                    val current = json.decodeFromString<LivingSituationState>(raw)
+                    upsertKvRaw(situationKey, json.encodeToString(current.clearEphemeralChatContext(nowMs, appliances)))
+                }
+            }
+            if (boundary != null) saveEpisodeRaw(boundary)
+            cleared
+        }
     }
 
     suspend fun saveHandoverBriefing(briefing: HandoverBriefing) {
@@ -1356,30 +1564,32 @@ class MilocoStore private constructor(
     suspend fun getHandoverBriefing(): HandoverBriefing? =
         getKv<HandoverBriefing>("handover_briefing")
 
-    suspend fun searchMemoriesFts(query: String, limit: Int = 10): List<MemorySearchHit> = dbMutex.withLock {
+    suspend fun searchMemoriesFts(
+        query: String,
+        limit: Int = 8,
+        nowMs: Long = System.currentTimeMillis(),
+        includeAdultOnly: Boolean = true,
+        includeEpisodeArchives: Boolean = true,
+    ): List<MemorySearchHit> = dbMutex.withLock {
         val normalizedQuery = transformCjkFtsQuery(query)
         connection.prepare(
             """
-            SELECT memory_id, tier, room_id, raw_content
-            FROM memories_fts
+            SELECT $MEMORY_HIT_COLUMNS
+            FROM memories_fts JOIN memories m ON m.memory_id = memories_fts.memory_id
             WHERE memories_fts MATCH ?
+              AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?)
+              AND (? = 1 OR m.adult_only = 0)
+              AND (? = 1 OR m.category <> 'EPISODE_ARCHIVE')
             LIMIT ?
             """.trimIndent(),
         ).use { stmt ->
             stmt.bindText(1, normalizedQuery)
-            stmt.bindLong(2, limit.toLong())
+            stmt.bindLong(2, nowMs)
+            stmt.bindLong(3, if (includeAdultOnly) 1L else 0L)
+            stmt.bindLong(4, if (includeEpisodeArchives) 1L else 0L)
+            stmt.bindLong(5, limit.toLong())
             val out = ArrayList<MemorySearchHit>()
-            while (stmt.step()) {
-                val room = stmt.getText(2).ifEmpty { null }
-                out.add(
-                    MemorySearchHit(
-                        memoryId = stmt.getText(0),
-                        tier = stmt.getText(1),
-                        roomId = room,
-                        content = stmt.getText(3),
-                    ),
-                )
-            }
+            while (stmt.step()) out.add(readMemoryHit(stmt))
             out
         }
     }
@@ -1481,6 +1691,7 @@ class MilocoStore private constructor(
             for (mem in payload.memories) {
                 upsertMemoryEntryRaw(mem)
             }
+            classifyLegacyEpisodeArchivesRaw()
             for (rec in payload.recentOverrides) {
                 val recJson = json.encodeToString(OverrideRecord.serializer(), rec)
                 connection.prepare(
@@ -1891,8 +2102,18 @@ class MilocoStore private constructor(
             }
             deletedWakes = queryChangesRaw()
 
-            connection.prepare("DELETE FROM episodes WHERE state = 'CLOSED' AND updated_at_ms < ?").use { stmt ->
+            // An old watch or a newer audit timestamp may outlive the boundary. Keep the marker while such
+            // earlier records survive, so normal retention can never move them into the resident's fresh chat.
+            val latestBoundaryRow = latestChatBoundaryRaw()?.second
+            connection.prepare("""
+                DELETE FROM episodes WHERE state = 'CLOSED' AND updated_at_ms < ?1
+                  AND (rowid IS NOT ?2 OR NOT EXISTS (
+                      SELECT 1 FROM episodes older WHERE older.rowid < ?2
+                        AND (older.state != 'CLOSED' OR older.updated_at_ms >= ?1)
+                  ))
+            """.trimIndent()).use { stmt ->
                 stmt.bindLong(1, episodeCutoff)
+                if (latestBoundaryRow != null) stmt.bindLong(2, latestBoundaryRow) else stmt.bindNull(2)
                 stmt.step()
             }
             deletedEpisodes = queryChangesRaw()

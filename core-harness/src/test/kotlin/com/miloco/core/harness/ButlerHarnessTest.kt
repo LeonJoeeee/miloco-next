@@ -16,6 +16,7 @@ import com.miloco.core.domain.EmergencyStatus
 import com.miloco.core.domain.EpisodeState
 import com.miloco.core.domain.HouseMode
 import com.miloco.core.domain.InferenceBackend
+import com.miloco.core.domain.InferenceCallProfile
 import com.miloco.core.domain.MediaRef
 import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.MemoryTier
@@ -30,6 +31,7 @@ import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.storage.MilocoStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.async
@@ -100,14 +102,16 @@ class ButlerHarnessTest {
         // 2.5 hours later (150 minutes >> old 10m window!), prior turn ("厨房砂锅开火慢炖老火汤") is STILL in Append-Only session!
         val ep2 = harness.askButler("再确认一下全屋状态", nowMs = t0 + 150 * 60_000L)
         assertEquals(ep1.systemPrefixHash, ep2.systemPrefixHash, "CANDIDATE must never pollute static KV-Cache prefix")
-        val turn2Context = seenRequests.last().messages.joinToString("\n") { it.content }
+        val turn2Context = seenRequests.last { it.profile == InferenceCallProfile.NORMAL_BUTLER }
+            .messages.joinToString("\n") { it.content }
         assertTrue("厨房砂锅开火慢炖老火汤" in turn2Context, "2.5-hour-old causal event must stay in continuous session")
 
-        // Exceeding maxLiveSessionTokens (600 in this test) triggers automatic Compaction into HandoverBriefing + FTS5 diary!
+        // Crossing the overridden budget distills history without freezing the old kettle state.
         harness.askButler("检查下下午有没有其他家电还在开着", nowMs = t0 + 180 * 60_000L)
         val briefing = store.getHandoverBriefing()
         assertTrue(briefing != null, "SessionCompactor must produce HandoverBriefing when live stream exceeds budget")
-        assertTrue("厨房热水壶插座" in briefing.unclosedStatesSummary || "plug_kettle" in briefing.unclosedStatesSummary)
+        assertFalse("仍在开启中的设备" in briefing.unclosedStatesSummary)
+        assertTrue(seenRequests.any { it.profile == InferenceCallProfile.DREAMING_BATCH })
 
         // Adding a USER_TOLD confirmed note MUST immediately update the static system prefix hash!
         harness.memoryManager.recordUserToldNote("今晚爸妈住客卧，夜间走廊灯亮度不超过 15%", nowMs = t0 + 185 * 60_000L)
@@ -2831,7 +2835,7 @@ class ButlerHarnessTest {
         assertEquals(2, store.listSessionTurns().size)
         val briefing = store.getHandoverBriefing()
         assertTrue(briefing != null && "你好第 1 轮" in briefing.timelineHighlights, "Briefing must preserve user facts: ${briefing?.timelineHighlights}")
-        assertEquals(4, llmCalls, "/compact must not invoke LLM")
+        assertEquals(5, llmCalls, "Authorized /compact must attempt one semantic pass before falling back on plain text")
 
         // ADMIN /clear clears remaining session_turns + handover_briefing while preserving directives & reminders!
         val clearEp = harness.askButler("/clear", callerRole = MemberRole.ADMIN, nowMs = t0 + 8_000L)
@@ -2840,7 +2844,7 @@ class ButlerHarnessTest {
         assertEquals(null, store.getHandoverBriefing())
         assertTrue(store.listMemories(nowMs = t0 + 9_000L).any { it.memoryId == "dir_keep_1" })
         assertTrue(store.listScheduledReminders().any { it.reminderId == "rem_keep_1" })
-        assertEquals(4, llmCalls, "/clear must not invoke LLM")
+        assertEquals(5, llmCalls, "/clear must not invoke LLM")
 
         store.close()
     }

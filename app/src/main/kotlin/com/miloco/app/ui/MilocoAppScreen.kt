@@ -133,6 +133,7 @@ import com.miloco.core.domain.TurnDecision
 import com.miloco.core.domain.WorldSummaryView
 import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.fusion.SimulationScenario
+import com.miloco.core.fusion.WsEvent
 import com.miloco.core.harness.AnonymizedEpisodeExporter
 import com.miloco.core.harness.AnonymizedEvalDataset
 import com.miloco.core.harness.ButlerHarness
@@ -150,12 +151,14 @@ import com.miloco.core.server.MiotBridgeStatus
 import com.miloco.core.server.PairCreateRequest
 import com.miloco.core.server.PairCreateResponse
 import com.miloco.core.server.QrStartResponse
+import com.miloco.core.storage.ChatEpisodePage
 import com.miloco.core.storage.MilocoStore
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -250,7 +253,8 @@ fun MilocoAppRoot(
         var recentOverrides by remember { mutableStateOf<List<OverrideRecord>>(emptyList()) }
         var memories by remember { mutableStateOf<List<MemoryEntry>>(emptyList()) }
         var episodes by remember { mutableStateOf<List<EpisodeRecord>>(emptyList()) }
-        var chatEpisodes by remember { mutableStateOf<List<EpisodeRecord>>(emptyList()) }
+        var chatPage by remember { mutableStateOf(ChatEpisodePage()) }
+        val chatReadRevision = remember { AtomicLong() }
         var activityEpisodes by remember { mutableStateOf<List<EpisodeRecord>>(emptyList()) }
         var activeWatchEpisodes by remember { mutableStateOf<List<EpisodeRecord>>(emptyList()) }
         var recentDecisionTraces by remember { mutableStateOf<List<com.miloco.core.domain.DecisionTrace>>(emptyList()) }
@@ -328,6 +332,7 @@ fun MilocoAppRoot(
             // Always read live HostRuntime flows & execute ALL SQLite queries on Dispatchers.IO in one batch
             // so cold start and WebSocket event bursts NEVER stall the Main UI Thread!
             val eng = HostRuntime.engineFlow.value ?: engine ?: return
+            val revision = chatReadRevision.incrementAndGet()
             val bridge = HostRuntime.miotBridgeFlow.value ?: miotBridge
             val sec = HostRuntime.securityManagerFlow.value ?: securityManager
             val h = HostRuntime.harnessFlow.value ?: harness
@@ -339,7 +344,7 @@ fun MilocoAppRoot(
                 val ovr: List<OverrideRecord>,
                 val mems: List<MemoryEntry>,
                 val eps: List<EpisodeRecord>,
-                val chatEps: List<EpisodeRecord>,
+                val chatPage: ChatEpisodePage,
                 val actEps: List<EpisodeRecord>,
                 val props: List<MiHomeRuleProposal>,
                 val hb: HandoverBriefing?,
@@ -367,7 +372,7 @@ fun MilocoAppRoot(
                         ovr = eng.recentOverrides(20),
                         mems = eng.store.listMemories(),
                         eps = eng.store.listRecentEpisodes(30),
-                        chatEps = eng.store.listRecentChatEpisodes(50),
+                        chatPage = eng.store.readChatEpisodePage(),
                         actEps = eng.store.listRecentActivityEpisodes(60),
                         props = h?.memoryManager?.listGovernanceRuleProposals(recordPromptShown = false)
                             ?: eng.store.listRuleProposals(12),
@@ -395,7 +400,7 @@ fun MilocoAppRoot(
             recentOverrides = batch.ovr
             memories = batch.mems
             episodes = batch.eps
-            chatEpisodes = batch.chatEps
+            if (chatReadRevision.get() == revision) chatPage = batch.chatPage
             activityEpisodes = batch.actEps
             activeWatchEpisodes = batch.activeWatches
             recentDecisionTraces = batch.decisionTraces
@@ -449,7 +454,12 @@ fun MilocoAppRoot(
         LaunchedEffect(engine) {
             if (engine != null) {
                 refreshSnapshot()
-                engine.wsEvents.collectLatest { refreshSnapshot() }
+                engine.wsEvents.collectLatest { event ->
+                    if (event is WsEvent.SessionCleared && chatPage.boundaryId != event.boundaryId) {
+                        chatPage = ChatEpisodePage(boundaryId = event.boundaryId)
+                    }
+                    refreshSnapshot()
+                }
             } else {
                 overview = null
                 world = null
@@ -1957,7 +1967,12 @@ fun MilocoAppRoot(
                             val hasUrgentBanner = pendingApprovalsButler.isNotEmpty() ||
                                 (brainSource == ButlerBrainSource.CLOUD_GATEWAY && llmHealth.state == LlmHealthState.CONFIG_ERROR)
                             MiButlerChatScreen(
-                                episodes = chatEpisodes,
+                                chatPage = chatPage,
+                                loadHistoryPage = { offset ->
+                                    withContext(Dispatchers.IO) {
+                                        (HostRuntime.engineFlow.value ?: engine)?.store?.readChatEpisodePage(historyOffset = offset)
+                                    }
+                                },
                                 butlerThinking = butlerThinking,
                                 pendingUserMessage = pendingUserMessage,
                                 failedUserMessage = failedUserMessage,

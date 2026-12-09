@@ -171,7 +171,7 @@ class Slice2RoomEarAndAudioAuditTest {
             assertEquals("主人和家人商量明天飞三亚旅游。", trace.recordedNote)
             assertTrue(trace.note.contains("三亚"), "Trace note must expose recorded silent note preview")
             assertTrue(spoken.isEmpty(), "SILENT_MEMORIZE must stay 100% silent")
-            val ftsHits = store.searchMemoriesFts("三亚", limit = 5)
+            val ftsHits = store.searchMemoriesFts("三亚", limit = 5, nowMs = 30_100L)
             assertTrue(ftsHits.any { "三亚" in it.content }, "SILENT_MEMORIZE must persist into SQLite FTS5 memories for long-term recall!")
         }
     }

@@ -29,6 +29,7 @@ import kotlinx.coroutines.withContext
  * - Android `:app` (cross-process [IsolatedFastQaExecutor] over [SupervisorIsolatedInferenceClient])
  */
 interface FastQaExecutor {
+    suspend fun resetNativeCache() = Unit
     fun isAvailable(): Boolean
     fun isAvailableForAudio(): Boolean = isAvailable()
     suspend fun refreshAvailability(allowThrottled: Boolean = false): Boolean =
@@ -56,6 +57,8 @@ class DirectFastQaExecutor(
     private val engine: UnifiedNativeInferenceEngine,
     private val thermalStageProvider: () -> ThermalStage = { ThermalStage.NORMAL },
 ) : FastQaExecutor {
+    override suspend fun resetNativeCache() = withContext(Dispatchers.IO) { engine.clearChatKvCache() }
+
     override fun isAvailable(): Boolean {
         val hw = engine.hardwareProfile()
         return hw.nativeLibraryLoaded &&
@@ -152,6 +155,8 @@ class IsolatedFastQaExecutor(
     private val client: SupervisorIsolatedInferenceClient,
     private val thermalStageProvider: () -> ThermalStage = { ThermalStage.NORMAL },
 ) : FastQaExecutor {
+    override suspend fun resetNativeCache() = client.clearChatKvCache()
+
     override fun isAvailable(): Boolean =
         thermalStageProvider() == ThermalStage.NORMAL && client.isLocalModelLoaded()
 
@@ -239,6 +244,8 @@ class FastQaDecisionRouter(
     val executor: FastQaExecutor,
 ) {
     private val recentTracesRing = ArrayDeque<DecisionTrace>(MAX_RECENT_TRACES + 1)
+
+    suspend fun resetNativeCache() = executor.resetNativeCache()
 
     fun isAvailable(): Boolean = executor.isAvailable()
 
