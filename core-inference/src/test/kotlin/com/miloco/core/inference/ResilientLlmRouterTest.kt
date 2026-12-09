@@ -81,7 +81,7 @@ class ResilientLlmRouterTest {
             )
         }
 
-        // Unmasked image attachment is rejected immediately
+        // Keyframe egress is rejected when allowKeyframeEgress=false
         assertFailsWith<MilocoException.PrivacyGateRejected> {
             router.complete(
                 ChatCompletionRequest(
@@ -90,10 +90,11 @@ class ResilientLlmRouterTest {
                             role = ChatRole.USER,
                             content = "frame",
                             images = listOf(
-                                ChatImageAttachment("cam_1", "f_1", base64Data = "AA==", privacyMasked = false),
+                                ChatImageAttachment("cam_1", "f_1", base64Data = "AA=="),
                             ),
                         ),
                     ),
+                    egressPolicy = EgressPolicy(zeroEgress = false, allowTextStateEgress = true, allowKeyframeEgress = false),
                 ),
             )
         }

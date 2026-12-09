@@ -44,24 +44,24 @@ import okhttp3.Request
 /**
  * Android `Bitmap` JPEG encoder + `CameraSource` + foreground `CameraX` / `AudioRecord` VAD runner.
  * Enforces:
- * - Pre-buffer `#000000` solid-black privacy masking (`VisionFrameGatePipeline`);
  * - 3-stage `BatteryManager` thermal throttling (`NORMAL` 1fps / `THROTTLED` 0.5fps / `CRITICAL >42°C` paused);
  * - Foreground-only local `CameraX` & `AudioRecord` binding (`docs/architecture.md` §6.3);
  * - Autonomous periodic sampling of registered LAN HTTP/go2rtc RTSP-snapshot camera streams.
  */
-class AndroidMaskedCameraHub(
+class AndroidCameraHub(
     val pipeline: VisionFrameGatePipeline = VisionFrameGatePipeline(),
     private val topologyProvider: () -> SpatialTopology,
     private val thermalStageProvider: () -> ThermalStage = { ThermalStage.NORMAL },
     private val perceptionPausedProvider: () -> Boolean = { false },
+    private val perceptionGenerationProvider: () -> Long = { 0L },
     private val cameraShutterClosedProvider: (String) -> Boolean = { false },
-    private val onSignificantFrameEvent: (suspend (PerceptEventInput) -> Unit)? = null,
+    private val onSignificantFrameEvent: (suspend (PerceptEventInput, Long) -> Unit)? = null,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .build(),
 ) : CameraSource, java.io.Closeable {
-    override val sourceName: String = "android-masked-camera-hub"
+    override val sourceName: String = "android-camera-hub"
     private val cameraSnapshotUrls = ConcurrentHashMap<String, String>()
     private val lastAnalyzedAtMs = ConcurrentHashMap<String, Long>()
     private val cameraExecutor = Executors.newSingleThreadExecutor()
@@ -81,18 +81,20 @@ class AndroidMaskedCameraHub(
 
     fun listRegisteredSnapshotUrls(): Map<String, String> = HashMap(cameraSnapshotUrls)
 
-    fun onPrivacyMasksChanged(cameraId: String) {
-        pipeline.clearCameraBaseline(cameraId)
-    }
-
     fun onCameraRemoved(cameraId: String) {
         cameraSnapshotUrls.remove(cameraId)
         lastAnalyzedAtMs.remove(cameraId)
         pipeline.clearCameraBaseline(cameraId)
     }
 
-    fun onAllPrivacyMasksReset() {
+    fun clearFrames() {
+        lastAnalyzedAtMs.clear()
         pipeline.clearAllBaselines()
+    }
+
+    fun onSnapshotImported() {
+        cameraSnapshotUrls.clear()
+        clearFrames()
     }
 
     fun cameraHealthState(
@@ -113,7 +115,7 @@ class AndroidMaskedCameraHub(
     /**
      * Background sampler for registered LAN HTTP/go2rtc RTSP-snapshot camera endpoints:
      * autonomously detects 16x16 block visual diffs and emits `Modality.VISION` events while keeping
-     * zero-diff frames purely in `MaskedFrameRingBuffer` RAM.
+     * zero-diff frames purely in `FrameRingBuffer` RAM.
      */
     fun launchNetworkCameraSampler(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
         while (isActive) {
@@ -123,11 +125,7 @@ class AndroidMaskedCameraHub(
                 continue
             }
             for ((camId, url) in cameraSnapshotUrls.entries.toList()) {
-                val spec = findCameraSpec(camId)
-                // Fail-closed: removed or disabled cameras NEVER poll or ingest unmasked frames!
-                if (spec != null && spec.enabled && !cameraShutterClosedProvider(camId)) {
-                    runCatching { fetchAndMaskHttpSnapshot(camId, spec, url) }
-                }
+                runCatching { fetchHttpSnapshot(camId, url) }
             }
             val sleepMs = pipeline.recommendedNetworkPollIntervalMs(stage)
             delay(sleepMs)
@@ -161,8 +159,8 @@ class AndroidMaskedCameraHub(
                         .build()
                     analysis.setAnalyzer(
                         cameraExecutor,
-                        buildCameraXAnalyzer(cameraId) { ev ->
-                            scope.launch { onSignificantFrameEvent?.invoke(ev) }
+                        buildCameraXAnalyzer(cameraId) { ev, generation ->
+                            scope.launch { onSignificantFrameEvent?.invoke(ev, generation) }
                         },
                     )
                     val primarySelector = if (preferFrontCamera) {
@@ -176,7 +174,7 @@ class AndroidMaskedCameraHub(
                         CameraSelector.DEFAULT_BACK_CAMERA
                     }
                     provider.bindToLifecycle(lifecycleOwner, selector, analysis)
-                    onStatus("本机 CameraX 前置隐私涂黑采样已启动 ($cameraId)")
+                    onStatus("本机 CameraX 采样已启动 ($cameraId)")
                 }.onFailure { e ->
                     onStatus("CameraX 绑定失败: ${e.message}")
                 }
@@ -300,12 +298,8 @@ class AndroidMaskedCameraHub(
      */
     suspend fun testDraftSnapshotUrl(cameraId: String, draftUrl: String): ByteArray? = withContext(Dispatchers.IO) {
         val clean = draftUrl.trim()
-        if (clean.isEmpty()) return@withContext null
-        if (perceptionPausedProvider() || thermalStageProvider() == ThermalStage.CRITICAL || cameraShutterClosedProvider(cameraId)) {
-            return@withContext null
-        }
-        val initialSpec = findCameraSpec(cameraId)
-        if (initialSpec == null || !initialSpec.enabled) return@withContext null
+        val generation = pipeline.currentCameraGeneration(cameraId)
+        if (clean.isEmpty() || availableCamera(cameraId) == null) return@withContext null
         val rawBytes = runCatching {
             val req = Request.Builder().url(clean).get().build()
             httpClient.newCall(req).execute().use { resp ->
@@ -320,61 +314,48 @@ class AndroidMaskedCameraHub(
         decoded.getPixels(pixels, 0, w, 0, 0, w, h)
         decoded.recycle()
 
-        val maskEpoch = pipeline.currentMaskEpoch(cameraId)
-        val latestSpec = findCameraSpec(cameraId)
-        if (latestSpec == null || !latestSpec.enabled || perceptionPausedProvider() || cameraShutterClosedProvider(cameraId)) {
-            return@withContext null
-        }
-        PreBufferPrivacyMasker.maskArgbPixelsInPlace(pixels, w, h, latestSpec.privacyMasks)
-        val maskedJpeg = encodeArgbToJpeg(pixels, w, h)
-        if (pipeline.currentMaskEpoch(cameraId) != maskEpoch) return@withContext null
-        maskedJpeg
+        val jpeg = encodeArgbToJpeg(pixels, w, h)
+        jpeg.takeIf { generation == pipeline.currentCameraGeneration(cameraId) && availableCamera(cameraId) != null }
     }
 
-    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? {
-        if (perceptionPausedProvider() || thermalStageProvider() == ThermalStage.CRITICAL || cameraShutterClosedProvider(cameraId)) {
-            return null
-        }
-        val spec = findCameraSpec(cameraId)
-        // Fail-closed: deleted or disabled cameras NEVER capture or serve frames!
-        if (spec == null || !spec.enabled) {
-            return null
-        }
+    override suspend fun captureSnapshot(cameraId: String): ByteArray? {
+        val generation = pipeline.currentCameraGeneration(cameraId)
+        if (availableCamera(cameraId) == null) return null
 
         val url = cameraSnapshotUrls[cameraId]
-        if (!url.isNullOrBlank()) {
-            val fresh = fetchAndMaskHttpSnapshot(cameraId, spec, url)
-            if (fresh != null) return fresh
-        }
+        val fresh = url?.let { fetchHttpSnapshot(cameraId, it) }
         val latest = pipeline.ringBuffer.latestForCamera(cameraId) ?: return null
         val ageMs = System.currentTimeMillis() - latest.mediaRef.capturedAtMs
-        return if (ageMs in 0L..MAX_RING_BUFFER_FRESHNESS_MS) latest.maskedJpegBytes else null
+        if (generation != pipeline.currentCameraGeneration(cameraId) || availableCamera(cameraId) == null) return null
+        return fresh ?: latest.jpegBytes.takeIf { ageMs in 0L..MAX_RING_BUFFER_FRESHNESS_MS }
     }
 
-    override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
+    override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
         withContext(Dispatchers.IO) {
-            val maskedFullJpeg = captureMaskedSnapshot(cameraId) ?: return@withContext null
-            if (roiRect.size < 4) return@withContext maskedFullJpeg
-            val decoded = BitmapFactory.decodeByteArray(maskedFullJpeg, 0, maskedFullJpeg.size) ?: return@withContext maskedFullJpeg
-            val w = decoded.width
-            val h = decoded.height
-            val pixels = IntArray(w * h)
-            decoded.getPixels(pixels, 0, w, 0, 0, w, h)
-            decoded.recycle()
-            val cropped = MaskedRoiCropper.cropMaskedArgb(pixels, w, h, roiRect)
-            encodeArgbToJpeg(cropped.argbPixels, cropped.width, cropped.height, quality = 85)
+            val generation = pipeline.currentCameraGeneration(cameraId)
+            val fullJpeg = captureSnapshot(cameraId) ?: return@withContext null
+            val decoded = if (roiRect.size >= 4) BitmapFactory.decodeByteArray(fullJpeg, 0, fullJpeg.size) else null
+            val jpeg = if (decoded == null) fullJpeg else {
+                val w = decoded.width
+                val h = decoded.height
+                val pixels = IntArray(w * h)
+                decoded.getPixels(pixels, 0, w, 0, 0, w, h)
+                decoded.recycle()
+                val cropped = RoiCropper.cropArgb(pixels, w, h, roiRect)
+                encodeArgbToJpeg(cropped.argbPixels, cropped.width, cropped.height, quality = 85)
+            }
+            jpeg.takeIf { generation == pipeline.currentCameraGeneration(cameraId) && availableCamera(cameraId) != null }
         }
 
     fun buildCameraXAnalyzer(
         cameraId: String,
-        onDispatchEvent: (PerceptEventInput) -> Unit,
+        onDispatchEvent: (PerceptEventInput, Long) -> Unit,
     ): ImageAnalysis.Analyzer = ImageAnalysis.Analyzer { imageProxy ->
         imageProxy.use { proxy ->
             val stage = thermalStageProvider()
-            if (perceptionPausedProvider() || stage == ThermalStage.CRITICAL || cameraShutterClosedProvider(cameraId)) return@use
-            val spec = findCameraSpec(cameraId)
-            // Fail-closed: deleted or disabled camera must immediately stop analyzing frames!
-            if (spec == null || !spec.enabled) return@use
+            val generation = pipeline.currentCameraGeneration(cameraId)
+            val perceptionGeneration = perceptionGenerationProvider()
+            if (availableCamera(cameraId) == null) return@use
 
             val now = System.currentTimeMillis()
             val minIntervalMs = if (stage == ThermalStage.THROTTLED) 2_000L else 1_000L
@@ -389,31 +370,30 @@ class AndroidMaskedCameraHub(
             bmp.getPixels(pixels, 0, w, 0, 0, w, h)
             bmp.recycle()
 
-            val maskEpoch = pipeline.currentMaskEpoch(cameraId)
-            val latestSpec = findCameraSpec(cameraId)
-            if (latestSpec == null || !latestSpec.enabled) return@use
+            val latestSpec = availableCamera(cameraId) ?: return@use
             val outcome = pipeline.processRawFrame(
                 cameraId = cameraId,
                 roomId = latestSpec.primaryRoom,
                 argbPixels = pixels,
                 width = w,
                 height = h,
-                masks = latestSpec.privacyMasks,
                 capturedAtMs = now,
-                expectedMaskEpoch = maskEpoch,
+                expectedGeneration = generation,
                 jpegEncoder = ::encodeArgbToJpeg,
             )
             if (outcome is FrameGateOutcome.SignificantVisualDiff) {
-                onDispatchEvent(outcome.eventInput)
+                onDispatchEvent(outcome.eventInput, perceptionGeneration)
             }
         }
     }
 
-    private suspend fun fetchAndMaskHttpSnapshot(
+    private suspend fun fetchHttpSnapshot(
         cameraId: String,
-        spec: CameraSpec?,
         snapshotUrl: String,
     ): ByteArray? = withContext(Dispatchers.IO) {
+        val generation = pipeline.currentCameraGeneration(cameraId)
+        val perceptionGeneration = perceptionGenerationProvider()
+        if (availableCamera(cameraId) == null || cameraSnapshotUrls[cameraId] != snapshotUrl) return@withContext null
         val rawBytes = runCatching {
             val req = Request.Builder().url(snapshotUrl).get().build()
             httpClient.newCall(req).execute().use { resp ->
@@ -428,12 +408,8 @@ class AndroidMaskedCameraHub(
         decoded.getPixels(pixels, 0, w, 0, 0, w, h)
         decoded.recycle()
 
-        // Capture mask epoch BEFORE reading latest camera spec so any concurrent mask tightening atomically drops stale frames!
-        val maskEpoch = pipeline.currentMaskEpoch(cameraId)
-        val latestSpec = findCameraSpec(cameraId)
-        if (latestSpec == null || !latestSpec.enabled) {
-            return@withContext null
-        }
+        val latestSpec = availableCamera(cameraId) ?: return@withContext null
+        if (cameraSnapshotUrls[cameraId] != snapshotUrl) return@withContext null
 
         val outcome = pipeline.processRawFrame(
             cameraId = cameraId,
@@ -441,14 +417,12 @@ class AndroidMaskedCameraHub(
             argbPixels = pixels,
             width = w,
             height = h,
-            masks = latestSpec.privacyMasks,
-            expectedMaskEpoch = maskEpoch,
+            expectedGeneration = generation,
             jpegEncoder = ::encodeArgbToJpeg,
         )
         if (outcome is FrameGateOutcome.SignificantVisualDiff) {
-            onSignificantFrameEvent?.invoke(outcome.eventInput)
+            onSignificantFrameEvent?.invoke(outcome.eventInput, perceptionGeneration)
         }
-        if (pipeline.currentMaskEpoch(cameraId) != maskEpoch) return@withContext null
         val mediaRef = when (outcome) {
             is FrameGateOutcome.SignificantVisualDiff -> outcome.mediaRef
             is FrameGateOutcome.BufferedInRamOnly -> outcome.mediaRef
@@ -458,6 +432,13 @@ class AndroidMaskedCameraHub(
 
     private fun findCameraSpec(cameraId: String): CameraSpec? =
         topologyProvider().cameras.firstOrNull { it.id == cameraId }
+
+    private fun availableCamera(cameraId: String): CameraSpec? {
+        if (perceptionPausedProvider() || thermalStageProvider() == ThermalStage.CRITICAL || cameraShutterClosedProvider(cameraId)) {
+            return null
+        }
+        return findCameraSpec(cameraId)?.takeIf { it.enabled }
+    }
 
     companion object {
         private const val MAX_RING_BUFFER_FRESHNESS_MS = 20_000L

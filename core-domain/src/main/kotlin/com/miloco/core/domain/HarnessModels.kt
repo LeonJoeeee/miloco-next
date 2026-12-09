@@ -24,7 +24,6 @@ data class ChatImageAttachment(
     val frameId: String,
     val mimeType: String = "image/jpeg",
     val base64Data: String,
-    val privacyMasked: Boolean,
 )
 
 @Serializable
@@ -241,6 +240,8 @@ data class RoomSituation(
     val peopleCountEstimate: String? = null,
     val isSleeping: Boolean? = null,
     val okToVoiceInterrupt: Boolean? = null,
+    val residentDndUntilMs: Long? = null,
+    val residentDndReason: String? = null,
 )
 
 @Serializable
@@ -284,10 +285,15 @@ data class LivingSituationState(
         val sixHoursAgo = nowMs - 6 * 3_600_000L
         val dayAgo = nowMs - 24 * 3_600_000L
         val freshRooms = roomSituations.mapValues { (_, rs) ->
-            if (rs.updatedAtMs > 0L && rs.updatedAtMs < sixHoursAgo && rs.occupancyState == "PRESENT") {
+            val room = if (rs.updatedAtMs > 0L && rs.updatedAtMs < sixHoursAgo && rs.occupancyState == "PRESENT") {
                 rs.copy(occupancyState = "UNKNOWN", presentPeople = emptyList(), activitySummary = "超过6小时未更新")
             } else {
                 rs
+            }
+            if (room.residentDndUntilMs != null && room.residentDndUntilMs <= nowMs) {
+                room.copy(residentDndUntilMs = null, residentDndReason = null)
+            } else {
+                room
             }
         }
         val freshNotes = conversationNotes.filter { it.timestampMs >= dayAgo }.takeLast(8)
@@ -307,7 +313,7 @@ data class LivingSituationState(
     ): String {
         val pruned = pruneExpired(nowMs)
         val activeRooms = pruned.roomSituations.values
-            .filter { it.presentPeople.isNotEmpty() || it.activitySummary.isNotBlank() || it.occupancyState == "PRESENT" }
+            .filter { it.presentPeople.isNotEmpty() || it.activitySummary.isNotBlank() || it.occupancyState == "PRESENT" || it.residentDndUntilMs != null }
             .sortedBy { it.roomId }
         val notes = if (includePrivateConversations) pruned.conversationNotes else emptyList()
         if (activeRooms.isEmpty() && notes.isEmpty() && pruned.ongoingTasks.isEmpty() && pruned.recentOutreach.isEmpty()) {
@@ -324,7 +330,12 @@ data class LivingSituationState(
                     val label = rs.roomName.ifBlank { rs.roomId }
                     val people = if (rs.presentPeople.isNotEmpty()) rs.presentPeople.joinToString("、") else "未确认具体人物"
                     val ageMins = if (rs.updatedAtMs > 0L) "${((nowMs - rs.updatedAtMs).coerceAtLeast(0L) / 60_000L)}m前" else ""
-                    appendLine("  * $label(${rs.roomId}): 状态=${rs.occupancyState} | 人物=[$people] | 活动=${rs.activitySummary.ifBlank { "无备注" }} ($ageMins)")
+                    val dnd = rs.residentDndUntilMs?.let { untilMs ->
+                        val remainingMinutes = 1L + (untilMs - nowMs - 1L) / 60_000L
+                        " | 住户免打扰剩余 ${remainingMinutes} 分钟" +
+                            rs.residentDndReason?.let { "（$it）" }.orEmpty()
+                    }.orEmpty()
+                    appendLine("  * $label(${rs.roomId}): 状态=${rs.occupancyState} | 人物=[$people] | 活动=${rs.activitySummary.ifBlank { "无备注" }} ($ageMins)$dnd")
                 }
             }
             if (notes.isNotEmpty()) {
@@ -460,7 +471,7 @@ data class EpisodeRecord(
     val updatedAtMs: Long,
     val userPrompt: String? = null,
     val latencyMs: Long? = null,
-    /** High-value already-masked keyframe refs retained in bounded 50MB disk LRU for Diary lookback. */
+    /** High-value keyframe refs retained in bounded 50MB disk LRU for Diary lookback. */
     val evidenceFrameRefs: List<MediaRef> = emptyList(),
     /** Effective reasoning effort used for this turn (e.g. `low` for interactive chat, `high` for safety/patrol). */
     val reasoningEffortUsed: String? = null,
@@ -536,6 +547,8 @@ data class SessionTurnEntry(
     val userDeltaText: String,
     val assistantSummaryText: String,
     val toolExchanges: List<SessionToolExchange> = emptyList(),
+    val inputChannel: String? = null,
+    val sourceRoomId: String? = null,
 )
 
 @Serializable

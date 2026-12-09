@@ -55,7 +55,7 @@ import com.miloco.core.inference.ResilientLlmRouter
 import com.miloco.core.inference.ShadowGateSummary
 import com.miloco.core.inference.SupervisorIsolatedInferenceClient
 import com.miloco.core.inference.VerifiedModelPackStatus
-import com.miloco.core.media.AndroidMaskedCameraHub
+import com.miloco.core.media.AndroidCameraHub
 import com.miloco.core.media.AndroidMediaCodecKeyframeDecoder
 import com.miloco.core.server.CompanionPairingCredentials
 import com.miloco.core.server.EncryptedHomeSnapshotV2
@@ -65,7 +65,7 @@ import com.miloco.core.server.MilocoHttpServer
 import com.miloco.core.server.MilocoPinnedCompanionClient
 import com.miloco.core.server.MiotBridgeManager
 import com.miloco.core.server.MiotMissCameraHub
-import com.miloco.core.storage.MaskedKeyframeDiskCache
+import com.miloco.core.storage.KeyframeDiskCache
 import com.miloco.core.storage.MilocoStore
 import java.io.File
 import java.io.InputStream
@@ -134,7 +134,7 @@ data class GatewayProbeResult(
  * - On first launch (`UNDECIDED`) or in `COMPANION_CLIENT` mode, zero local SQLite / Ktor / ForegroundService
  *   resources run (0 background battery drain on family members' personal phones).
  * - In `HOME_HOST` mode, `HostForegroundService` hosts `MilocoEngine` + `ButlerHarness` + dual-connector `Ktor Netty`
- *   (`127.0.0.1:1830` + `0.0.0.0:18443` `PKCS12` TLS) + `NsdManager` `_miloco._tcp.` + `AndroidMaskedCameraHub`.
+ *   (`127.0.0.1:1830` + `0.0.0.0:18443` `PKCS12` TLS) + `NsdManager` `_miloco._tcp.` + `AndroidCameraHub`.
  */
 object HostRuntime {
     private const val TAG = "MilocoHostRuntime"
@@ -174,10 +174,10 @@ object HostRuntime {
     private var harness: ButlerHarness? = null
     private var miotBridge: MiotBridgeManager? = null
     private var securityManager: HostSecurityManager? = null
-    private var cameraHub: AndroidMaskedCameraHub? = null
+    private var cameraHub: AndroidCameraHub? = null
     private var miotCameraHub: MiotMissCameraHub? = null
     private var hybridCameraSource: com.miloco.core.domain.CameraSource? = null
-    private var keyframeDiskCache: MaskedKeyframeDiskCache? = null
+    private var keyframeDiskCache: KeyframeDiskCache? = null
     private var speechTranscriber: SpeechTranscriber? = null
     private var isolatedInferenceClient: SupervisorIsolatedInferenceClient? = null
     private var httpServer: MilocoHttpServer? = null
@@ -264,8 +264,8 @@ object HostRuntime {
     private val _securityManagerFlow = MutableStateFlow<HostSecurityManager?>(null)
     val securityManagerFlow: StateFlow<HostSecurityManager?> = _securityManagerFlow.asStateFlow()
 
-    private val _cameraHubFlow = MutableStateFlow<AndroidMaskedCameraHub?>(null)
-    val cameraHubFlow: StateFlow<AndroidMaskedCameraHub?> = _cameraHubFlow.asStateFlow()
+    private val _cameraHubFlow = MutableStateFlow<AndroidCameraHub?>(null)
+    val cameraHubFlow: StateFlow<AndroidCameraHub?> = _cameraHubFlow.asStateFlow()
 
     val hostAcousticGate: AdaptiveAcousticGate = AdaptiveAcousticGate()
 
@@ -407,9 +407,9 @@ object HostRuntime {
     }
 
     suspend fun captureLiveCameraSnapshot(cameraId: String): ByteArray? =
-        hybridCameraSource?.captureMaskedSnapshot(cameraId)
-            ?: miotCameraHub?.captureMaskedSnapshot(cameraId)
-            ?: cameraHub?.captureMaskedSnapshot(cameraId)
+        hybridCameraSource?.captureSnapshot(cameraId)
+            ?: miotCameraHub?.captureSnapshot(cameraId)
+            ?: cameraHub?.captureSnapshot(cameraId)
 
     fun cameraLiveStatusLabel(cameraId: String): String? =
         miotCameraHub?.liveStatusLabel(cameraId)
@@ -636,9 +636,9 @@ object HostRuntime {
         _themeModeFlow.value = mode
     }
 
-    fun readMaskedEvidenceFrame(cameraId: String, frameId: String): ByteArray? =
+    fun readEvidenceFrame(cameraId: String, frameId: String): ByteArray? =
         cameraHub?.pipeline?.ringBuffer?.findFrameBytes(cameraId, frameId)
-            ?: keyframeDiskCache?.readMaskedKeyframe(cameraId, frameId)
+            ?: keyframeDiskCache?.readKeyframe(cameraId, frameId)
 
     fun wasEvidenceFrameEvicted(cameraId: String, frameId: String): Boolean =
         keyframeDiskCache?.wasEvictedByQuota(cameraId, frameId) == true
@@ -1448,17 +1448,19 @@ object HostRuntime {
                     }
                 },
             )
-            val createdKeyframeCache = MaskedKeyframeDiskCache(
+            val createdKeyframeCache = KeyframeDiskCache(
+                // Keep existing evidence addresses and apply the same quota across upgrades.
                 rootDir = File(appContext.filesDir, "masked_keyframes"),
                 maxQuotaBytes = 50L * 1024L * 1024L,
             )
-            val createdCameraHub = AndroidMaskedCameraHub(
+            val createdCameraHub = AndroidCameraHub(
                 // Read authoritative @Volatile topology & thermal state directly from MilocoEngine (zero leaked collector!)
                 topologyProvider = { createdEngine.latestTopologySnapshot() },
                 thermalStageProvider = { createdEngine.currentThermalStage() },
                 perceptionPausedProvider = { createdEngine.isPerceptionPaused() },
+                perceptionGenerationProvider = createdEngine::currentPerceptionGeneration,
                 cameraShutterClosedProvider = { camId -> createdEngine.isCameraShutterClosed(camId) },
-                onSignificantFrameEvent = { ev -> createdEngine.ingestEvent(ev) },
+                onSignificantFrameEvent = { ev, generation -> createdEngine.ingestEvent(ev, generation) },
             )
             val createdMiotCameraHub = MiotMissCameraHub(
                 engine = createdEngine,
@@ -1468,26 +1470,26 @@ object HostRuntime {
             )
             val createdHybridCameraSource = object : com.miloco.core.domain.CameraSource {
                 override val sourceName: String = "android-hybrid-miss-and-local-camera"
-                override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? {
+                override suspend fun captureSnapshot(cameraId: String): ByteArray? {
                     if (!createdCameraHub.listRegisteredSnapshotUrls()[cameraId].isNullOrBlank()) {
-                        createdCameraHub.captureMaskedSnapshot(cameraId)?.let { return it }
+                        createdCameraHub.captureSnapshot(cameraId)?.let { return it }
                     }
                     val spec = createdEngine.latestTopologySnapshot().cameras.firstOrNull { it.id == cameraId }
                     if (spec != null && createdMiotCameraHub.isMiotCameraSpec(spec)) {
-                        createdMiotCameraHub.captureMaskedSnapshot(cameraId)?.let { return it }
+                        createdMiotCameraHub.captureSnapshot(cameraId)?.let { return it }
                     }
-                    return createdCameraHub.captureMaskedSnapshot(cameraId)
+                    return createdCameraHub.captureSnapshot(cameraId)
                 }
 
-                override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? {
+                override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? {
                     if (!createdCameraHub.listRegisteredSnapshotUrls()[cameraId].isNullOrBlank()) {
-                        createdCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)?.let { return it }
+                        createdCameraHub.captureRoiSnapshot(cameraId, roiRect)?.let { return it }
                     }
                     val spec = createdEngine.latestTopologySnapshot().cameras.firstOrNull { it.id == cameraId }
                     if (spec != null && createdMiotCameraHub.isMiotCameraSpec(spec)) {
-                        createdMiotCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)?.let { return it }
+                        createdMiotCameraHub.captureRoiSnapshot(cameraId, roiRect)?.let { return it }
                     }
-                    return createdCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)
+                    return createdCameraHub.captureRoiSnapshot(cameraId, roiRect)
                 }
             }
             val memberRefDir = File(appContext.filesDir, "member_refs").apply { mkdirs() }
@@ -1496,16 +1498,16 @@ object HostRuntime {
             for ((camId, url) in savedCamUrls) {
                 createdCameraHub.registerSnapshotUrl(camId, url)
             }
-            // Purge BOTH RAM ring buffer, MISS decoded cache, AND 50MB disk LRU immediately whenever privacy masks change!
-            createdEngine.registerPrivacyMasksListener { camId, _ ->
-                if (camId == MilocoEngine.ALL_CAMERAS_MASK_RESET) {
-                    createdCameraHub.onAllPrivacyMasksReset()
-                    createdMiotCameraHub.onAllPrivacyMasksReset()
-                    createdKeyframeCache.purgeAll()
-                } else {
-                    createdCameraHub.onPrivacyMasksChanged(camId)
-                    createdMiotCameraHub.onPrivacyMasksChanged(camId)
-                    createdKeyframeCache.purgeCamera(camId)
+            createdEngine.registerSnapshotImportedListener {
+                createdKeyframeCache.purgeAll()
+                createdCameraHub.onSnapshotImported()
+                createdMiotCameraHub.clearStreams()
+                val restoredUrls = openedStore.getKv<Map<String, String>>(KV_LAN_CAMERA_URLS).orEmpty()
+                for ((camId, url) in restoredUrls) {
+                    createdCameraHub.registerSnapshotUrl(camId, url)
+                }
+                runtimeScope.launch(Dispatchers.IO) {
+                    createdMiotCameraHub.syncStreamsWithTopology()
                 }
             }
             // Stop LAN polling, MISS P2P worker, purge disk frames, and remove persisted LAN URL whenever a camera is removed!
@@ -1522,7 +1524,12 @@ object HostRuntime {
                     }
                 }
             }
-            createdEngine.registerPerceptionPausedListener {
+            createdEngine.registerPerceptionPausedListener { paused ->
+                if (paused) {
+                    createdKeyframeCache.invalidateInFlightWrites()
+                    createdCameraHub.clearFrames()
+                    createdMiotCameraHub.clearStreams()
+                }
                 runtimeScope.launch(Dispatchers.IO) {
                     runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
                 }
@@ -1638,7 +1645,7 @@ object HostRuntime {
                 cameraSource = createdHybridCameraSource,
                 frameBytesLookup = { ref ->
                     createdCameraHub.pipeline.ringBuffer.findFrameBytesByRef(ref)
-                        ?: createdKeyframeCache.readMaskedKeyframe(ref.cameraId, ref.frameId)
+                        ?: createdKeyframeCache.readKeyframe(ref.cameraId, ref.frameId)
                 },
                 keyframeDiskCache = createdKeyframeCache,
                 speakerAskHandler = { roomId, prompt ->
@@ -1668,7 +1675,7 @@ object HostRuntime {
                 hasActiveClientsProvider = { _inForegroundFlow.value },
                 fastQaRouter = createdFastQaRouter,
                 localVisionDescriber = localVisionHelperRouter?.let { r ->
-                    { jpg, label, q -> r.describeLocalImage(maskedJpegBytes = jpg, cameraLabel = label, userQuestion = q) }
+                    { jpg, label, q -> r.describeLocalImage(jpegBytes = jpg, cameraLabel = label, userQuestion = q) }
                 },
                 echoGuardProvider = { hostAcousticGate.echoGuard },
             )
@@ -1713,7 +1720,7 @@ object HostRuntime {
                 securityManager = createdSecurity,
                 frameBytesLookup = { camId, frameId ->
                     createdCameraHub.pipeline.ringBuffer.findFrameBytes(camId, frameId)
-                        ?: createdKeyframeCache.readMaskedKeyframe(camId, frameId)
+                        ?: createdKeyframeCache.readKeyframe(camId, frameId)
                 },
                 frameEvictedCheck = { camId, frameId ->
                     createdKeyframeCache.wasEvictedByQuota(camId, frameId)
@@ -1722,7 +1729,7 @@ object HostRuntime {
                 cameraAccessUpdater = { camId, enabled, audio ->
                     createdMiotCameraHub.updateCameraAccess(camId, enabled, audio)
                 },
-                cameraLiveSnapshotProvider = { camId -> createdHybridCameraSource.captureMaskedSnapshot(camId) },
+                cameraLiveSnapshotProvider = { camId -> createdHybridCameraSource.captureSnapshot(camId) },
                 memberPhotoReader = { memberId ->
                     val f = File(memberRefDir, "$memberId.jpg")
                     if (f.isFile) runCatching { f.readBytes() }.getOrNull() else null

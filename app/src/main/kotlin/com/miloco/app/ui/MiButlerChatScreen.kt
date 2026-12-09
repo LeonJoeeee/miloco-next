@@ -1256,7 +1256,7 @@ fun MiActivityLogView(
                         if (bmp != null) {
                             Image(
                                 bitmap = bmp,
-                                contentDescription = "已脱敏画面",
+                                contentDescription = "摄像头画面",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()

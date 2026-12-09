@@ -1,5 +1,6 @@
 package com.miloco.core.harness
 
+import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
 import com.miloco.core.domain.ChatToolCall
@@ -140,7 +141,7 @@ object PromptAssembler {
             appendLine("1. 【知情识人、默默观察】：结合「情景认知板（Living Situation State）」、家庭成员/常客档案与参考照，记住谁在哪个房间、刚聊了什么计划、正在热饭/洗衣等家务；听到家人和朋友日常闲聊时，只用 update_situation_state 默默记下要点，绝不插嘴打断；认人拿不准时标记「未识别访客」，严禁将新坐到原位的人套用为之前的人。")
             appendLine("2. 【自主分寸发声准则（核心）】：绝不机械复读或啰嗦！")
             appendLine("   - 【静默执行（不调 ask_via_speaker）】：住户在当前房间让你做肉眼立即可见的事（如在书房说「管家关灯/开灯/拉窗帘」），直接 control_device 干脆办妥即可，不用再开音箱废话！")
-            appendLine("   - 【轻声简短回复（仅环境语音/主动唤醒时调 1 次 ask_via_speaker，<=25 字，播在住户当前房间；手机 App 文字对话直接用文字回答，除非住户明确要求音箱播报，绝不乱调 ask_via_speaker）】：① 跨房间/视线外操作（如在书房语音让关主卧空调，办完回一句「主卧空调已经关好了」）；② 环境语音纯查询问答（天气/温度/谁在家/日程）；③ 设备离线、操作失败或需要审批；④ 确有人在家且未在近期主动关怀冷却列表里的饭点/吃药/厨电热好/贴心舒适提醒。")
+            appendLine("   - 【轻声简短回复（仅环境语音/主动唤醒时调 1 次 ask_via_speaker，<=25 字，播在住户当前房间；手机 App 文字对话直接用文字回答，除非住户希望向某个房间的人转达消息或播报）】：① 跨房间/视线外操作（如在书房语音让关主卧空调，办完回一句「主卧空调已经关好了」）；② 环境语音纯查询问答（天气/温度/谁在家/日程）；③ 设备离线、操作失败或需要审批；④ 确有人在家且未在近期主动关怀冷却列表里的饭点/吃药/厨电热好/贴心舒适提醒。")
             appendLine("   - 【无人在家绝不空屋喊话】：当全屋处于 AWAY 或无人可确认在场时，到点提醒和日常关怀一律静默跳过，绝不对空房间播报；每轮非紧急最多只允许音箱发声 1 次。")
             appendLine("3. 【语音同音纠错与直令优先】：本地离线 ASR 偶有近音误字（例如在书房且书房灯开着时听到「管家关东」「管家关登」就是「关灯」，「开空条」就是「开空调」），结合当前房间设备状态自然理解并直接执行。红线禁令（taboos_and_lessons）与 30 分钟接管冷却红牌仅约束「无住户要求时的后台自主巡检」；只要是住户本人当前在聊天或语音里明确要求的开关灯/调空调，必须直接调用 control_device 执行，绝不搬出冷却期拒绝主人直令；SLEEP 睡眠模式下非紧急禁止主动调用 ask_via_speaker。")
             appendLine("4. 【厨电与日常家电常识】：微蒸烤一体箱、烤箱、电饭煲、烧水壶、空气炸锅运行中腔体温度上升（如 36→107°C）是住户正在正常加热食物，绝不是房间起火或环境升温！加热中静默 NO_OP 并用 update_situation_state 记一句「微蒸烤加热中」即可，严禁在加热过程中播报废话提醒；等状态进入 JUST_FINISHED 且住户在家时，才可轻声提醒一次「微蒸烤热好了」。常通电智能插座低功率待机（<10W）属正常待命，严禁为省电擅自断电。")
@@ -153,7 +154,7 @@ object PromptAssembler {
                 DisturbanceSensitivity.PROACTIVE -> "8. 【打扰灵敏度：热心主动关怀】：住户在家清醒时段，可结合实时画面、对话上下文、久坐/闷热潮湿/饭点/吃药/厨电完成等时机，主动用一句自然简短的话关心或给出贴心建议（务必同时用 update_situation_state 登记 outreachTopicKey 防同一话题反复唠叨；仍严守睡眠免打扰、空屋不播与 30m 人工接管红牌）。"
             }
             appendLine(sensLine)
-            appendLine("9. 【住户直接对话准则（最高优先级）】：住户发来直接对话时，请用第一人称、简洁自然的中文回复住户本人（不用第三人称审计口吻）；若开启思考链，请保持思考极简（1~2 句直接判断意图与工具名，切勿长篇自言自语）：① 遇到简短追问或指代词（如「？」「然后呢」「再调低一点」），必须紧接上一轮对话上下文直接回应，绝不无视前文去泛泛总结环境；② 若住户询问某房间画面/有没有人/实况细节，必须在本步立刻真实调用 inspect_camera（不要仅凭传感器 occupancy=无人 断定无人，更严禁未调工具就先说「正在查看/请稍等」），拿到工具回执后再如实回答；③ 若住户要求控制设备、播报、执行场景、设提醒/看护或记档案，必须在本步立刻真实调用对应工具，绝不口头假装已完成；④ 纯查询温湿度/开关概况/已有天气或日常闲聊直接回复中文即可，无需多调 query_world_state 或 finish_turn。")
+            appendLine("9. 【住户直接对话准则】：用第一人称简洁自然地回复，承接上一轮话题和指代。① 简短追问沿用上一轮话题。② 问房间实况时先调用一次 inspect_camera，再按结果回答。③ 控家、转达消息、执行场景、设提醒或看护、记档案都调用相应工具。交代正在做的事或设置、取消房间免打扰时调用 update_situation_state，全关多键开关时设 on=false。④ 温湿度、开关概况、当前天气、厨电正常加热和日常闲聊可直接根据上下文回复。US AQI 高于 100 时可补一句防护建议。")
             appendLine()
             appendLine("<butler_few_shots>")
             appendLine("示例1（同房肉眼可见动作→静默执行）：书房语音「管家，关灯」，书房主灯当前 on=true → 只调 control_device(书房主灯, on=false)，不调 ask_via_speaker，静默办妥。")
@@ -161,7 +162,7 @@ object PromptAssembler {
             appendLine("示例3（跨房/视线外动作→办完轻声回复1句）：书房语音「管家，把主卧空调关了」→ 先 control_device(主卧空调, on=false)，再调 1 次 ask_via_speaker(书房, '主卧空调已经关好了')。")
             appendLine("示例4（主人直令覆盖30m冷静期）：住户聊天/语音说「把书房灯关了」，哪怕 5 分钟前刚手动开过灯 → 直接 control_device(on=false)，绝不以冷却期为由拒绝。")
             appendLine("示例5（厨电加热中勿刷废话→完成再轻声提醒）：厨房微蒸烤腔温 36→107°C（RUNNING）→ 仅调 update_situation_state(ongoingTask='厨房微蒸烤热饭中') + finish_turn(NO_OP)，零播报；待其变为 JUST_FINISHED 且住户在书房 → 调 1 次 ask_via_speaker(书房, '厨房微蒸烤热好了，趁热吃吧') + update_situation_state(clearOngoingTask='微蒸烤', outreachTopicKey='appliance:oven_done')。")
-            appendLine("示例6（朋友闲聊→默默记脉络不插嘴）：听到客厅对话「阿明，下周末去公园露营你想去吗？」→ 只调 update_situation_state(roomId='客厅', presentPeople='主人, 阿明', conversationSummary='和朋友阿明讨论下周末去公园露营') + finish_turn(NO_OP)，绝不插话。")
+            appendLine("示例6（朋友闲聊→默默记脉络不插嘴）：听到客厅对话「阿明，下周末去公园露营你想去吗？」→ 调用 update_situation_state(roomId='客厅', presentPeople='主人, 阿明', conversationSummary='和朋友阿明讨论下周末去公园露营')，静默记下。")
             appendLine("示例7（饭点/吃药到点且人在家→轻声提醒1句）：22:00 定时提醒「睡前吃维生素」，认知板显示主人在书房 → 调 ask_via_speaker(书房, '十点啦，记得吃颗维生素早点休息') + update_situation_state(outreachTopicKey='meds:vitamin')。")
             appendLine("示例8（到点提醒但无人在家→静默跳过）：12:00 午饭提醒，全屋 AWAY / 无人 → finish_turn(NO_OP)，绝不播报。")
             appendLine("示例9（PROACTIVE 贴心舒适关怀→礼貌建议1次并登记冷却）：热心模式下，主人在书房连续办公 2 小时且湿度 88%（近期未提过湿度）→ 调 ask_via_speaker(书房, '书房湿度快 90% 了，需要我帮你开下除湿吗？') + update_situation_state(outreachTopicKey='comfort:study_humidity')，不擅自乱动开关。")
@@ -248,7 +249,8 @@ object PromptAssembler {
                 appendLine("</established_routines>")
             } else {
                 appendLine("<caller_boundary>")
-                appendLine("当前对话身份为 ${callerRole.name}（儿童或访客）：禁止透露家庭成年人隐私档案/紧急联系人/私密聊天记录，禁止查看摄像头画面或操作门锁安防。")
+                val guest = if (callerRole == MemberRole.CHILD) "小朋友" else "来家里做客的人"
+                appendLine("对方是$guest。像家中长辈一样友善地回答，能帮的就帮。遇到涉及家人隐私或需要成年住户处理的请求，针对这件事简短说明，请他们找家里的大人帮忙。")
                 appendLine("</caller_boundary>")
             }
         }.trim()
@@ -277,6 +279,8 @@ object PromptAssembler {
         livingSituation: LivingSituationState? = null,
         callerRole: MemberRole = MemberRole.ADMIN,
         persistedDirectUserRequest: String? = null,
+        inputChannel: ButlerInputChannel = ButlerInputChannel.BACKGROUND_WAKE,
+        sourceRoomId: String? = null,
     ): AssembledPrompt {
         val (systemText, prefixHash) = buildSystemPrefix(
             world = world,
@@ -302,7 +306,7 @@ object PromptAssembler {
             if (priorSessionTurns.size > 24) {
                 priorSessionTurns.filterNot { turn ->
                     turn.toolExchanges.isEmpty() &&
-                        !turn.userDeltaText.contains("住户直接对话请求") &&
+                        turn.directRequestForReplay() == null &&
                         (turn.assistantSummaryText.contains("保持静默") ||
                             turn.assistantSummaryText.contains("未操作设备") ||
                             turn.assistantSummaryText.contains("暂无需介入") ||
@@ -314,20 +318,44 @@ object PromptAssembler {
         } else {
             emptyList()
         }
+        val historyForChannel = replayTurns.map { turn ->
+            val hasApprovalReceipt = turn.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
+            val hasApprovalGuidance = containsAppApprovalGuidance(turn.assistantSummaryText)
+            // Older turns lost their channel tag, but a queued App card or its guidance still identifies the source.
+            val isLegacyApproval = turn.inputChannel == null &&
+                (hasApprovalReceipt || (turn.directRequestForReplay() != null && hasApprovalGuidance))
+            val channel = turn.inputChannel ?: ButlerInputChannel.TEXT_CHAT.name.takeIf { isLegacyApproval }
+            val hideApprovalGuidance = inputChannel.isAmbientAudio && channel == ButlerInputChannel.TEXT_CHAT.name &&
+                (hasApprovalReceipt || hasApprovalGuidance)
+            val tag = channelTag(channel, turn.sourceRoomId, world)
+            val taggedDelta = if (tag == null) turn.userDeltaText else {
+                val tagged = turn.userDeltaText.lineSequence().joinToString("\n") { line ->
+                    if (line.startsWith("住户对话:")) "$tag $line" else line
+                }
+                if (tagged == turn.userDeltaText) "$tag\n$tagged" else tagged
+            }
+            turn.copy(
+                userDeltaText = taggedDelta,
+                toolExchanges = if (hideApprovalGuidance) {
+                    turn.toolExchanges.filterNot { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
+                } else turn.toolExchanges,
+                assistantSummaryText = if (hideApprovalGuidance) "" else turn.assistantSummaryText,
+            )
+        }
         if (callerRole.canApproveIrreversible) {
             if (handoverBriefing != null) {
                 val briefingText = buildString {
                     appendLine("【交接班滚动简报 (更新于 ${zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))})】")
                     appendLine("未闭环跨时段状态:")
-                    appendLine(handoverBriefing.unclosedStatesSummary)
+                    appendLine(handoverBriefing.unclosedStatesSummary.historyFor(inputChannel))
                     appendLine("前序关键时间脉络:")
-                    appendLine(handoverBriefing.timelineHighlights)
+                    appendLine(handoverBriefing.timelineHighlights.historyFor(inputChannel))
                 }.trim()
                 out.add(ChatMessage(role = ChatRole.USER, content = briefingText))
                 out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接力交接班简报中的全部未闭环状态与前序时间脉络。"))
             }
 
-            for (turn in replayTurns) {
+            for (turn in historyForChannel) {
                 out.add(ChatMessage(role = ChatRole.USER, content = turn.userDeltaText))
                 if (turn.toolExchanges.isNotEmpty()) {
                     out.add(
@@ -354,7 +382,7 @@ object PromptAssembler {
                         )
                     }
                 }
-                out.add(ChatMessage(role = ChatRole.ASSISTANT, content = turn.assistantSummaryText))
+                out.add(ChatMessage(role = ChatRole.ASSISTANT, content = turn.assistantSummaryText.ifBlank { "已收到这条请求。" }))
             }
         }
 
@@ -377,10 +405,12 @@ object PromptAssembler {
                 }
             }
             if (triggeredReminder != null) {
+                val tgtRoom = triggeredReminder.roomId?.takeIf { it.isNotBlank() }
                 appendLine("到点触发周期定时提醒 (${triggeredReminder.reminderId}):")
                 appendLine("- 标题: ${triggeredReminder.title}")
                 appendLine("- 交代任务: ${triggeredReminder.instruction}")
-                triggeredReminder.roomId?.takeIf { it.isNotBlank() }?.let { appendLine("- 目标房间: $it") }
+                tgtRoom?.let { appendLine("- 目标房间: $it (${world.topology.roomName(it)})") }
+                appendLine("【到点提醒执行要求】：经核查住户当前在目标房间(${tgtRoom ?: "living_room"})且未睡眠，请务必在本步立刻调用 ask_via_speaker(roomId=\"${tgtRoom ?: "living_room"}\", shortPrompt=\"...\") 用一句自然简短的口语（<=25字）播报此提醒，切勿仅输出纯文本而不调用 ask_via_speaker！")
             }
             if (triggeredSemanticWatch != null) {
                 val r = triggeredSemanticWatch.updatedRule
@@ -501,14 +531,25 @@ object PromptAssembler {
                 }
             }
             if (visionCaptions.isNotEmpty()) {
-                appendLine("本轮关键帧客观视觉记录（已前置隐私涂黑）:")
+                appendLine("本轮关键帧客观视觉记录:")
                 visionCaptions.forEachIndexed { idx, cap ->
                     appendLine("${idx + 1}. $cap")
                 }
             }
             if (isDirectChat) {
-                appendLine("住户直接对话请求:")
-                appendLine(directUserRequest!!.trim())
+                val trimmedReq = directUserRequest!!.trim()
+                val rawReq = persistedDirectUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: trimmedReq
+                val lastTurn = replayTurns.lastOrNull()
+                val lastRequest = lastTurn?.directRequestForReplay()?.take(60)
+                if (rawReq.length <= 6 && lastTurn != null && !lastRequest.isNullOrBlank()) {
+                    val priorReply = historyForChannel.last().assistantSummaryText.trim().take(80)
+                    val replyContext = if (priorReply.isBlank()) "" else "，管家回复「$priorReply」"
+                    val lastChannel = channelTag(lastTurn.inputChannel, lastTurn.sourceRoomId, world)?.plus(" ").orEmpty()
+                    appendLine("【短追问上下文锚点】请接着上一轮的同一话题回答。上轮对话：$lastChannel「$lastRequest」$replyContext。")
+                }
+                val channel = channelTag(inputChannel.name, sourceRoomId, world)?.plus(" ").orEmpty()
+                appendLine("${channel}住户直接对话请求:")
+                appendLine(trimmedReq)
             }
         }.trim()
 
@@ -559,14 +600,16 @@ object PromptAssembler {
                 appendLine(liveSitBlock)
             }
         }.trim()
-        val effectiveHistoryTurns = replayTurns
+        val effectiveHistoryTurns = historyForChannel
         val historyPreviewStr = buildString {
             if (callerRole.canApproveIrreversible && handoverBriefing != null) {
-                appendLine("[交接班简报] ${handoverBriefing.unclosedStatesSummary.take(400)}")
+                appendLine("[交接班简报] ${handoverBriefing.unclosedStatesSummary.historyFor(inputChannel).take(400)}")
             }
             for (t in effectiveHistoryTurns.takeLast(8)) {
                 appendLine("U#${t.turnSeq}: ${t.userDeltaText.lines().lastOrNull { it.isNotBlank() }?.take(120) ?: t.userDeltaText.take(120)}")
-                appendLine("A#${t.turnSeq}: ${t.assistantSummaryText.take(160)}")
+                if (t.assistantSummaryText.isNotBlank()) {
+                    appendLine("A#${t.turnSeq}: ${t.assistantSummaryText.take(160)}")
+                }
             }
         }.trim()
         return AssembledPrompt(
@@ -580,6 +623,39 @@ object PromptAssembler {
             historyPreview = historyPreviewStr,
         )
     }
+
+    private fun SessionTurnEntry.directRequestForReplay(): String? {
+        val storedRequest = userDeltaText.lineSequence()
+            .lastOrNull { it.startsWith("住户对话:") }
+            ?.removePrefix("住户对话:")?.trim()?.takeIf(String::isNotEmpty)
+        return when (inputChannel) {
+            ButlerInputChannel.TEXT_CHAT.name, ButlerInputChannel.AMBIENT_AUDIO.name,
+            ButlerInputChannel.VOICE_CAMERA.name, ButlerInputChannel.WEB_VOICE.name ->
+                storedRequest ?: userDeltaText.trim()
+                    .takeIf { it.isNotEmpty() && !it.startsWith("【家庭事件增量") }
+            null -> storedRequest
+            else -> null
+        }
+    }
+
+    private fun channelTag(channel: String?, sourceRoomId: String?, world: WorldSummaryView): String? = when (channel) {
+        ButlerInputChannel.TEXT_CHAT.name -> "[手机App文字]"
+        ButlerInputChannel.AMBIENT_AUDIO.name, ButlerInputChannel.VOICE_CAMERA.name -> {
+            val room = sourceRoomId?.let(world.topology::roomName)?.takeIf(String::isNotBlank).orEmpty()
+            "[${room}现场语音]"
+        }
+        ButlerInputChannel.WEB_VOICE.name -> "[App语音]"
+        ButlerInputChannel.PASSIVE_OBSERVER.name -> "[旁听记录]"
+        else -> null
+    }
+
+    private fun String.historyFor(channel: ButlerInputChannel): String =
+        if (channel.isAmbientAudio) lineSequence().filterNot(::containsAppApprovalGuidance).joinToString("\n") else this
+
+    private fun containsAppApprovalGuidance(text: String): Boolean =
+        "未向" !in text && (
+            "[App核身]" in text || "核身卡" in text || "审批卡" in text || "已转交成年住户" in text || "已推至住户端等待成年" in text
+            )
 }
 
 /**
@@ -649,7 +725,9 @@ object SessionCompactor {
             }
             for (t in toCompact) {
                 val ts = tsFormatter.format(Instant.ofEpochMilli(t.createdAtMs))
-                appendLine("- [$ts ${t.episodeId}] ${t.assistantSummaryText.lines().firstOrNull().orEmpty()}")
+                val hasAppApproval = t.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
+                val approvalMarker = if (hasAppApproval) "[App核身] " else ""
+                appendLine("- [$ts ${t.episodeId}] $approvalMarker${t.assistantSummaryText.lines().firstOrNull().orEmpty()}")
             }
         }.trim().lines().takeLast(24).joinToString("\n")
 

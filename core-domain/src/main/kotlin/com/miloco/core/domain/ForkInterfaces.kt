@@ -151,14 +151,11 @@ fun classifyActuationRisk(
  */
 interface CameraSource {
     val sourceName: String
-    suspend fun captureMaskedSnapshot(cameraId: String): ByteArray?
+    suspend fun captureSnapshot(cameraId: String): ByteArray?
 
-    /**
-     * Captures a zoomed local crop (`roiRect = [x, y, w, h]` normalized in `0..1`) STRICTLY AFTER
-     * pre-buffer solid-black privacy masking so masked areas remain 100% black inside any crop!
-     */
-    suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
-        captureMaskedSnapshot(cameraId)
+    /** Captures a zoomed local crop (`roiRect = [x, y, w, h]` normalized in `0..1`). */
+    suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
+        captureSnapshot(cameraId)
 }
 
 /**

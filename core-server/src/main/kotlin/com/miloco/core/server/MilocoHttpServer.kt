@@ -13,7 +13,6 @@ import com.miloco.core.domain.MemoryTier
 import com.miloco.core.domain.MilocoException
 import com.miloco.core.domain.Modality
 import com.miloco.core.domain.PerceptEventInput
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.domain.ScheduledReminder
 import com.miloco.core.domain.SemanticWatchRule
 import com.miloco.core.domain.SpeakerSpeakResult
@@ -132,9 +131,6 @@ data class MemoryConfirmRequest(
 )
 
 @Serializable
-data class PrivacyMaskUpdateRequest(val masks: List<PrivacyMask>)
-
-@Serializable
 data class ThermalUpdateRequest(val tempCelsius: Float, val isCharging: Boolean = true)
 
 @Serializable
@@ -178,6 +174,7 @@ data class AiEngineSettingsDto(
     val reasoningEffort: String = "auto",
     val disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
     val zeroEgress: Boolean = false,
+    val allowKeyframeEgress: Boolean = false,
     val asrEngine: String = "local-sensevoice",
     val gatewayBaseUrl: String = "",
     val customGatewayConfigured: Boolean = false,
@@ -204,6 +201,7 @@ data class AiEngineSettingsUpdateDto(
     val reasoningEffort: String? = null,
     val disturbanceSensitivity: DisturbanceSensitivity? = null,
     val zeroEgress: Boolean? = null,
+    val allowKeyframeEgress: Boolean? = null,
     val gatewayBaseUrl: String? = null,
     val gatewayApiKey: String? = null,
     val resetGatewayToDefault: Boolean = false,
@@ -694,15 +692,6 @@ fun Application.configureMilocoModule(
             }
         }
 
-        post("/api/privacy-masks/{cameraId}") {
-            respondGuarded(call) {
-                val camId = call.parameters["cameraId"].orEmpty()
-                val req = call.receive<PrivacyMaskUpdateRequest>()
-                engine.updateCameraPrivacyMasks(camId, req.masks)
-                buildJsonObject { put("ok", true) }
-            }
-        }
-
         post("/api/thermal") {
             respondGuarded(call) {
                 val req = call.receive<ThermalUpdateRequest>()
@@ -729,8 +718,8 @@ fun Application.configureMilocoModule(
         post("/api/snapshot/import") {
             respondGuarded(call) {
                 val raw = call.receiveText()
-                val snap = MilocoStore.json.decodeFromString(HomeSnapshot.serializer(), raw)
-                engine.importSnapshot(snap)
+                val verified = MilocoStore.decodeVerifiedSnapshot(raw)
+                engine.importSnapshot(verified.snapshot, legacyMaskedCameraIds = verified.legacyMaskedCameraIds)
                 buildJsonObject { put("ok", true) }
             }
         }
@@ -1014,12 +1003,13 @@ fun Application.configureMilocoModule(
 
         get("/api/cameras/{cameraId}/snapshot.jpg") {
             val camId = call.parameters["cameraId"].orEmpty()
+            val generation = engine.currentPerceptionGeneration()
             if (engine.isPerceptionPaused()) {
                 call.respond(HttpStatusCode.Conflict, buildJsonObject { put("error", "感知隐私休眠中，已暂停摄像头画面访问") })
                 return@get
             }
             val bytes = runCatching { cameraLiveSnapshotProvider?.invoke(camId) }.getOrNull()
-            if (bytes == null || bytes.isEmpty()) {
+            if (bytes == null || bytes.isEmpty() || generation != engine.currentPerceptionGeneration()) {
                 call.respond(HttpStatusCode.NotFound, buildJsonObject { put("error", "暂无实时画面，请先勾选接入该摄像头") })
             } else {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
@@ -1030,6 +1020,7 @@ fun Application.configureMilocoModule(
         get("/api/cameras/{cameraId}/stream.mjpg") {
             val principal = call.requirePrincipal(requireApiBearerAuth)
             val camId = call.parameters["cameraId"].orEmpty().trim()
+            val generation = engine.currentPerceptionGeneration()
             if (engine.isPerceptionPaused()) {
                 call.respond(HttpStatusCode.Conflict, buildJsonObject { put("error", "感知隐私休眠中，已暂停实时视频流") })
                 return@get
@@ -1062,6 +1053,7 @@ fun Application.configureMilocoModule(
                 ) {
                     var consecutiveMisses = 0
                     while (currentCoroutineContext().isActive) {
+                        if (generation != engine.currentPerceptionGeneration()) break
                         if (principal.sessionId != "loopback_unauth_compat" && !securityManager.isSessionActive(principal.sessionId)) {
                             break
                         }
@@ -1070,6 +1062,7 @@ fun Application.configureMilocoModule(
                             break
                         }
                         val bytes = runCatching { cameraLiveSnapshotProvider?.invoke(camId) }.getOrNull()
+                        if (generation != engine.currentPerceptionGeneration()) break
                         if (bytes != null && bytes.isNotEmpty()) {
                             consecutiveMisses = 0
                             writeStringUtf8(
@@ -1121,6 +1114,7 @@ fun Application.configureMilocoModule(
                     primaryModel = "gpt-6.1-terra",
                     disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
                     zeroEgress = engine.worldSummary().egressPolicy.zeroEgress,
+                    allowKeyframeEgress = engine.worldSummary().egressPolicy.allowKeyframeEgress,
                     nativeActiveAccelerator = hw?.activeAccelerator.orEmpty(),
                     nativeModelLoaded = hw?.loadedButlerModelFile.orEmpty(),
                     mtmdAudioReady = hw?.mtmdAudioReady == true,
@@ -1157,11 +1151,16 @@ fun Application.configureMilocoModule(
                         val cur = engine.worldSummary().egressPolicy
                         engine.setEgressPolicy(cur.copy(zeroEgress = z))
                     }
+                    req.allowKeyframeEgress?.let { allow ->
+                        val cur = engine.worldSummary().egressPolicy
+                        engine.setEgressPolicy(cur.copy(allowKeyframeEgress = allow))
+                    }
                     AiEngineSettingsDto(
                         primaryModel = req.primaryModel ?: "gpt-6.1-terra",
                         reasoningEffort = req.reasoningEffort ?: "auto",
                         disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
                         zeroEgress = engine.worldSummary().egressPolicy.zeroEgress,
+                        allowKeyframeEgress = engine.worldSummary().egressPolicy.allowKeyframeEgress,
                     )
                 }
             }
@@ -1536,7 +1535,8 @@ fun Application.configureMilocoModule(
             val lookup = frameBytesLookup
             val camId = call.parameters["cameraId"].orEmpty()
             val frmId = call.parameters["frameId"].orEmpty()
-            val bytes = lookup?.invoke(camId, frmId)
+            val generation = engine.currentPerceptionGeneration()
+            val bytes = lookup?.invoke(camId, frmId)?.takeIf { generation == engine.currentPerceptionGeneration() }
             if (bytes == null) {
                 if (frameEvictedCheck?.invoke(camId, frmId) == true) {
                     call.respond(
@@ -1544,9 +1544,10 @@ fun Application.configureMilocoModule(
                         buildJsonObject { put("error", "该关键帧已超出 50MB 本地留存配额被自动回收") },
                     )
                 } else {
-                    call.respond(HttpStatusCode.NotFound, buildJsonObject { put("error", "keyframe not found in masked cache") })
+                    call.respond(HttpStatusCode.NotFound, buildJsonObject { put("error", "keyframe not found in cache") })
                 }
             } else {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
                 call.respondBytes(bytes, ContentType.Image.JPEG, HttpStatusCode.OK)
             }
         }
@@ -1785,7 +1786,6 @@ private fun isRouteAllowedForRole(path: String, method: HttpMethod, role: Member
     // Strictly ADMIN-only routes
     if (
         path.startsWith("/api/pair/") ||
-        path.startsWith("/api/privacy-masks/") ||
         path == "/api/cameras" && method == HttpMethod.Post ||
         path.startsWith("/api/cameras/") && (method == HttpMethod.Delete || path.endsWith("/access")) ||
         path == "/api/settings/ai" && method == HttpMethod.Post ||

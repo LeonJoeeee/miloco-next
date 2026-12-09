@@ -42,6 +42,8 @@ import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 
 @Serializable
@@ -164,7 +166,7 @@ data class EncryptedHomeSnapshotV2(
 
 @Serializable
 internal data class MigrationBundleV2(
-    val snapshot: HomeSnapshot,
+    val snapshot: JsonObject,
     val tlsIdentity: PersistedTlsIdentity,
     val companionSessions: List<CompanionSessionRecord>,
     val driverMigrationKv: Map<String, String> = emptyMap(),
@@ -688,7 +690,7 @@ class HostSecurityManager(
         }
         val snapshot = engine.exportSnapshot(handoverDecommission = handoverDecommission, nowMs = nowMs)
         val bundle = MigrationBundleV2(
-            snapshot = snapshot,
+            snapshot = MilocoStore.json.encodeToJsonElement(HomeSnapshot.serializer(), snapshot).jsonObject,
             tlsIdentity = activeTls,
             companionSessions = sessions.values.sortedBy { it.sessionId },
             driverMigrationKv = driverKv,
@@ -743,20 +745,26 @@ class HostSecurityManager(
             throw MilocoException.InvalidSnapshot("搬家加密口令错误或 AES-256-GCM 完整性校验失败")
         }
 
+        val rawBundle = try {
+            MilocoStore.json.parseToJsonElement(String(plaintextBytes, StandardCharsets.UTF_8)) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            null
+        } ?: throw MilocoException.InvalidSnapshot("加密快照内部 JSON 格式无效")
+        val rawSnapshot = rawBundle["snapshot"] as? JsonObject
+            ?: throw MilocoException.InvalidSnapshot("加密快照缺少家庭快照")
+        val verified = MilocoStore.decodeVerifiedSnapshot(rawSnapshot)
         val bundle = try {
-            MilocoStore.json.decodeFromString(MigrationBundleV2.serializer(), String(plaintextBytes, StandardCharsets.UTF_8))
-        } catch (e: Throwable) {
-            throw MilocoException.InvalidSnapshot("加密快照内部结构解析失败: ${e.message}")
+            MilocoStore.json.decodeFromJsonElement(MigrationBundleV2.serializer(), rawBundle)
+        } catch (_: IllegalArgumentException) {
+            throw MilocoException.InvalidSnapshot("加密快照内部内容格式无效")
         }
 
-        // Validate inherited PKCS12 TLS keypair & snapshot hash BEFORE committing anything!
+        // Validate the inherited PKCS12 TLS keypair before committing the verified snapshot.
         val loadedTls = try {
             SelfSignedX509Pkcs12Generator.loadKeyMaterial(bundle.tlsIdentity)
         } catch (e: Throwable) {
             throw MilocoException.InvalidSnapshot("迁移包中的 TLS 密钥库无效: ${e.message}")
         }
-        MilocoStore.verifySnapshot(bundle.snapshot)
-
         // Commit household snapshot + sealed TLS identity + companion sessions + real driver configs
         // inside ONE single atomic SQLite transaction!
         val sealedTlsRaw = sealTlsToRawJson(bundle.tlsIdentity)
@@ -764,17 +772,18 @@ class HostSecurityManager(
         val atomicKv = LinkedHashMap<String, String>().apply {
             put(KV_TLS_IDENTITY, sealedTlsRaw)
             put(KV_COMPANION_SESSIONS, sessionsRaw)
-            putAll(bundle.driverMigrationKv)
+            putAll(bundle.driverMigrationKv.filterKeys { it in MIGRATED_DRIVER_KV_KEYS })
         }
         val absentDriverKeys = MIGRATED_DRIVER_KV_KEYS - bundle.driverMigrationKv.keys
 
         engine.importSnapshot(
-            snapshot = bundle.snapshot,
+            snapshot = verified.snapshot,
             extraKvRaw = atomicKv,
             extraKvDeletes = absentDriverKeys,
             scheduledReminders = bundle.scheduledReminders,
             semanticWatches = bundle.semanticWatches,
             nowMs = nowMs,
+            legacyMaskedCameraIds = verified.legacyMaskedCameraIds,
         )
         tlsIdentity = bundle.tlsIdentity
         sessions.clear()

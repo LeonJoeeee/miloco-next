@@ -41,6 +41,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 
 class FastQaDecisionRouterTest {
@@ -173,7 +174,7 @@ class FastQaDecisionRouterTest {
             val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
             val fakeCamSource = object : CameraSource {
                 override val sourceName: String = "fake-cam"
-                override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray = fakeJpeg
+                override suspend fun captureSnapshot(cameraId: String): ByteArray = fakeJpeg
             }
 
             val harness = ButlerHarness(
@@ -245,6 +246,13 @@ class FastQaDecisionRouterTest {
             val lightProp = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "light_living" }.properties["on"]
             assertEquals(JsonPrimitive(false), lightProp, "LOCAL_SHARED_KV must execute Gemma 4 tool call on light_living!")
             assertTrue(engine.overview(30_100L).butlerSeq >= 3L)
+
+            val refusal = "现场语音无法执行这个场景。您可以自行打开手机 App 查找对应场景（例如打开主灯、打开窗帘等），再检查配置。"
+            fakeExec.nextCachedText.set(refusal)
+            engine.ingestAmbientAudioSegment("living_room", "linux_host_mic", fakeAudioSeg(35_000L), nowMs = 35_000L)
+            val localReply = harness.processFastQaCycle(nowMs = 35_100L)
+            assertEquals(DecisionRoute.LOCAL_SHARED_KV, localReply?.route)
+            assertEquals("现场语音无法执行这个场景。", spokenTexts.last())
 
             // Branch 4: Sensitive ambient lock unlock -> BLOCKED (no unlock, no PendingApproval!)
             engine.ingestAmbientAudioSegment("living_room", "linux_host_mic", fakeAudioSeg(40_000L), nowMs = 40_000L)
@@ -334,7 +342,6 @@ class FastQaDecisionRouterTest {
                         frameId = "frm_bed_1",
                         capturedAtMs = 80_000L,
                         salienceScore = 0.8f,
-                        privacyMasked = true,
                     ),
                 ),
             )
@@ -373,6 +380,128 @@ class FastQaDecisionRouterTest {
             // Branch 10: Flywheel export preserves DecisionTrace without leaking PII or raw audio!
             val flywheel = AnonymizedEpisodeExporter.exportDataset(engine, maxEpisodes = 20, nowMs = 95_000L)
             assertTrue(flywheel.episodes.any { it.decisionTrace != null }, "Flywheel dataset must preserve sanitized DecisionTrace!")
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun flywheelReplayAcceptsOlderEventMetadataAndPreservesNewKeyframeIndicator() {
+        val json = Json.Default
+        val current = SanitizedFlywheelEvent(
+            ingestSeq = 1L,
+            relativeOffsetMs = 0L,
+            roomId = null,
+            modality = Modality.VISION,
+            salience = Salience.PASSIVE,
+            sanitizedSummary = "画面有变化",
+            hadKeyframe = true,
+        )
+        val encoded = json.encodeToString(SanitizedFlywheelEvent.serializer(), current)
+        assertEquals(current, json.decodeFromString(SanitizedFlywheelEvent.serializer(), encoded))
+        val older = encoded.replace("\"hadKeyframe\"", "\"hadPrivacyMaskedKeyframe\"")
+        val decoded = json.decodeFromString(SanitizedFlywheelEvent.serializer(), older)
+        assertEquals(current, decoded)
+    }
+
+    @Test
+    fun residentDndSurvivesFastQaRefreshAndAllowsSpeechAfterExpiryOrClear() = runTest {
+        val store = MilocoStore.openInMemory()
+        try {
+            val engine = MilocoEngine.createWithMock(store)
+            val fakeExec = FakeFastQaExecutor()
+            val spoken = mutableListOf<String>()
+            var callIndex = 0
+            var requestedTool: ChatToolCall? = null
+            val backend = object : InferenceBackend {
+                override val backendName = "dnd-regression"
+                override val supportsVision = false
+                override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                    val call = requestedTool.takeIf { request.messages.last().role == ChatRole.USER }
+                    return ChatCompletionResponse(modelUsed = backendName, content = "已处理。", toolCalls = listOfNotNull(call))
+                }
+            }
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = backend,
+                frameBytesLookup = { jpeg },
+                voiceReplySpeakerHandler = { room, text ->
+                    spoken.add(text)
+                    SpeakerSpeakResult(spoken = true, actualRoomId = room)
+                },
+                fastQaRouter = FastQaDecisionRouter(fakeExec),
+            )
+            suspend fun performTool(name: String, args: String, nowMs: Long) {
+                requestedTool = ChatToolCall("tool_${++callIndex}", name, args)
+                harness.askButler("请更新客厅", callerRole = MemberRole.ADMIN, nowMs = nowMs)
+            }
+            suspend fun dnd(enabled: Boolean, nowMs: Long) = performTool(
+                "update_situation_state",
+                """{"roomId":"living_room","doNotDisturb":$enabled,"activitySummary":"正在开会"}""",
+                nowMs,
+            )
+            suspend fun broadcast(text: String, nowMs: Long) = performTool(
+                "ask_via_speaker",
+                """{"roomId":"living_room","shortPrompt":"$text"}""",
+                nowMs,
+            )
+
+            val start = 100_000L
+            dnd(true, start)
+            val expiresAt = start + 2 * 3_600_000L
+            assertEquals(expiresAt, harness.currentLivingSituation(start).roomSituations["living_room"]?.residentDndUntilMs)
+
+            engine.ingestEvent(
+                PerceptEventInput(
+                    eventTimeMs = start + 1_000L,
+                    roomId = "living_room",
+                    modality = Modality.VISION,
+                    salience = Salience.URGENT,
+                    source = "cam_living",
+                    summary = "客厅实时画面",
+                    mediaRef = MediaRef("cam_living", "dnd-frame", start + 1_000L, 0.9f),
+                ),
+            )
+            fakeExec.nextAnswers.set(
+                mapOf(
+                    "p_need_react" to yn(0.01f),
+                    "p_danger" to yn(0.01f),
+                    "p_memorize" to yn(0.01f),
+                    "p_sensitive" to yn(0.01f),
+                    "p_need_cloud" to yn(0.01f),
+                    "people_count" to FastQaAnswer("1", 0.01f, mapOf("0" to 0.01f, "1" to 0.99f)),
+                    "p_sleeping" to yn(0.01f),
+                    "p_ok_to_voice_interrupt" to yn(0.99f),
+                ),
+            )
+            assertNotNull(harness.processFastQaCycle(roomIdHint = "living_room", nowMs = start + 1_100L))
+            val refreshed = harness.currentLivingSituation(start + 1_100L).roomSituations.getValue("living_room")
+            assertEquals(true, refreshed.okToVoiceInterrupt)
+            assertEquals(expiresAt, refreshed.residentDndUntilMs)
+            assertEquals("正在开会", refreshed.residentDndReason)
+
+            broadcast("视觉刷新后仍应静音。", start + 2_000L)
+            broadcast("视觉状态过期后仍应静音。", start + 40 * 60_000L)
+            assertTrue(spoken.isEmpty())
+            broadcast("免打扰已到期。", expiresAt)
+            dnd(true, expiresAt + 1_000L)
+            dnd(false, expiresAt + 2_000L)
+            assertEquals(null, harness.currentLivingSituation(expiresAt + 2_000L).roomSituations["living_room"]?.residentDndUntilMs)
+            assertEquals(null, harness.currentLivingSituation(expiresAt + 2_000L).roomSituations["living_room"]?.residentDndReason)
+            broadcast("免打扰已取消。", expiresAt + 3_000L)
+            assertEquals(listOf("免打扰已到期。", "免打扰已取消。"), spoken)
+
+            val customStart = expiresAt + 4_000L
+            performTool(
+                "update_situation_state",
+                """{"roomId":"living_room","doNotDisturb":true,"doNotDisturbMinutes":15}""",
+                customStart,
+            )
+            assertEquals(
+                customStart + 15 * 60_000L,
+                harness.currentLivingSituation(customStart).roomSituations["living_room"]?.residentDndUntilMs,
+            )
         } finally {
             store.close()
         }
@@ -485,7 +614,7 @@ class FastQaDecisionRouterTest {
                 fastQaRouter = router,
                 cameraSource = object : CameraSource {
                     override val sourceName: String = "test-camera"
-                    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+                    override suspend fun captureSnapshot(cameraId: String): ByteArray = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
                 },
                 speakerAskHandler = { r, p -> spokenPrompts.add("$r:$p"); "" },
                 voiceReplySpeakerHandler = { r, p ->

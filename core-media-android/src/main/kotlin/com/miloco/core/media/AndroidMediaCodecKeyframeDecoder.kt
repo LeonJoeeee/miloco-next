@@ -6,7 +6,6 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.miot.AnnexBKeyframeBundle
 import com.miloco.core.miot.AnnexBKeyframeExtractor
 import com.miloco.core.miot.CameraKeyframeDecoder
@@ -16,7 +15,7 @@ import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin YUV 4:2:0 planar/semi-planar conversion helpers with built-in pre-output privacy masking,
+ * Pure-Kotlin YUV 4:2:0 planar/semi-planar conversion helpers,
  * keeping pixel math 100% JVM unit-testable without Android device/emulator instrumentation.
  */
 object Yuv420FrameConverter {
@@ -69,9 +68,7 @@ object Yuv420FrameConverter {
     }
 
     /**
-     * Computes a 16x16 (256-byte) grayscale luma grid directly from the Y plane of a YUV_420_888 frame,
-     * forcing any pixel inside `privacyMasks` to `0` (`#000000`) BEFORE averaging so masked zones never
-     * leak luminance or trigger false motion diffs.
+     * Computes a 16x16 (256-byte) grayscale luma grid directly from the Y plane of a YUV_420_888 frame.
      */
     fun yPlaneToLumaGrid16x16(
         yData: ByteArray,
@@ -81,24 +78,9 @@ object Yuv420FrameConverter {
         cropTop: Int,
         cropWidth: Int,
         cropHeight: Int,
-        privacyMasks: List<PrivacyMask>,
     ): ByteArray {
         val grid = ByteArray(256)
         if (cropWidth <= 0 || cropHeight <= 0) return grid
-        val maskRects = privacyMasks.mapNotNull { m ->
-            if (m.rect.size < 4) return@mapNotNull null
-            val nx = m.rect[0].coerceIn(0f, 1f)
-            val ny = m.rect[1].coerceIn(0f, 1f)
-            val nw = m.rect[2].coerceIn(0f, 1f - nx)
-            val nh = m.rect[3].coerceIn(0f, 1f - ny)
-            if (nw <= 0.002f || nh <= 0.002f) return@mapNotNull null
-            intArrayOf(
-                (nx * cropWidth).toInt().coerceIn(0, cropWidth),
-                (ny * cropHeight).toInt().coerceIn(0, cropHeight),
-                ((nx + nw) * cropWidth).roundToInt().coerceIn(0, cropWidth),
-                ((ny + nh) * cropHeight).roundToInt().coerceIn(0, cropHeight),
-            )
-        }
 
         // Subsample densely inside each 16x16 cell (step <= 4px) for sub-millisecond luma diffing on mobile CPUs
         val stepX = (cropWidth / 128).coerceAtLeast(1)
@@ -116,18 +98,9 @@ object Yuv420FrameConverter {
                     val rowBase = (cropTop + y) * yRowStride
                     var x = x0
                     while (x < x1) {
-                        var masked = false
-                        for (rect in maskRects) {
-                            if (x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]) {
-                                masked = true
-                                break
-                            }
-                        }
-                        if (!masked) {
-                            val offset = rowBase + (cropLeft + x) * yPixelStride
-                            if (offset in yData.indices) {
-                                sum += (yData[offset].toInt() and 0xFF)
-                            }
+                        val offset = rowBase + (cropLeft + x) * yPixelStride
+                        if (offset in yData.indices) {
+                            sum += (yData[offset].toInt() and 0xFF)
                         }
                         count += 1
                         x += stepX
@@ -143,19 +116,13 @@ object Yuv420FrameConverter {
 
 /**
  * Native Android `MediaCodec` single-keyframe H.265/HEVC & H.264/AVC decoder for Xiaomi `MISS + CS2`
- * camera streams (zero FFmpeg / native binary bloat):
- * - Uses hardware decoder first with automatic fallback to Android's built-in software codec (`c2.android.*`);
- * - Reads normalized `ImageFormat.YUV_420_888` via `codec.getOutputImage()` to handle vendor-specific strides;
- * - Strictly applies `#000000` `PreBufferPrivacyMasker` BEFORE ROI crop, downscaling, or JPEG encoding;
- * - Serializes decoder instances via `decodeLock` so concurrent MJPEG / `inspect_camera` / motion checks
- *   never exhaust Android's limited hardware codec pool.
+ * camera streams (zero FFmpeg / native binary bloat).
  */
 class AndroidMediaCodecKeyframeDecoder : CameraKeyframeDecoder {
     private val decodeLock = Any()
 
     override fun decodeKeyframeToJpeg(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask>,
         roiRect: List<Float>?,
         maxWidth: Int,
         jpegQuality: Int,
@@ -187,18 +154,16 @@ class AndroidMediaCodecKeyframeDecoder : CameraKeyframeDecoder {
                 cropWidth = w,
                 cropHeight = h,
             )
-            // 1. MANDATORY solid-black privacy mask BEFORE ROI crop or scaling!
-            PreBufferPrivacyMasker.maskArgbPixelsInPlace(argb, w, h, privacyMasks)
 
-            // 2. Optional privacy-safe ROI crop
+            // Optional ROI crop
             val (finalPixels, finalW, finalH) = if (roiRect != null && roiRect.size >= 4) {
-                val cropped = MaskedRoiCropper.cropMaskedArgb(argb, w, h, roiRect)
+                val cropped = RoiCropper.cropArgb(argb, w, h, roiRect)
                 Triple(cropped.argbPixels, cropped.width, cropped.height)
             } else {
                 Triple(argb, w, h)
             }
 
-            // 3. Optional downscale to maxWidth and compress to JPEG
+            // Optional downscale to maxWidth and compress to JPEG
             val rawBmp = Bitmap.createBitmap(finalPixels, finalW, finalH, Bitmap.Config.ARGB_8888)
             val outBmp = if (maxWidth > 0 && finalW > maxWidth) {
                 val scaledH = ((finalH.toLong() * maxWidth.toLong()) / finalW.toLong()).toInt().coerceAtLeast(2)
@@ -221,7 +186,6 @@ class AndroidMediaCodecKeyframeDecoder : CameraKeyframeDecoder {
 
     override fun decodeLumaGrid16x16(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask>,
     ): ByteArray? = synchronized(decodeLock) {
         decodeSingleKeyframe(bundle) { image ->
             val rect = image.cropRect
@@ -238,7 +202,6 @@ class AndroidMediaCodecKeyframeDecoder : CameraKeyframeDecoder {
                 cropTop = rect.top,
                 cropWidth = w,
                 cropHeight = h,
-                privacyMasks = privacyMasks,
             )
         }
     }

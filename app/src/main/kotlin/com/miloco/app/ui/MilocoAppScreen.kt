@@ -138,7 +138,7 @@ import com.miloco.core.harness.AnonymizedEvalDataset
 import com.miloco.core.harness.ButlerHarness
 import com.miloco.core.harness.WeatherService
 import com.miloco.core.inference.ShadowGateSummary
-import com.miloco.core.media.AndroidMaskedCameraHub
+import com.miloco.core.media.AndroidCameraHub
 import com.miloco.core.miot.LanDeviceWatchTarget
 import com.miloco.core.server.ActiveDriverKind
 import com.miloco.core.server.CompanionSessionPublicView
@@ -189,7 +189,7 @@ fun MilocoAppRoot(
     harness: ButlerHarness?,
     miotBridge: MiotBridgeManager?,
     securityManager: HostSecurityManager?,
-    cameraHub: AndroidMaskedCameraHub?,
+    cameraHub: AndroidCameraHub?,
     discoveredHosts: List<DiscoveredLanHost>,
     companionClient: MilocoPinnedCompanionClient?,
     startupError: String?,
@@ -318,8 +318,6 @@ fun MilocoAppRoot(
 
         var localSensorsEnabled by remember { mutableStateOf(false) }
         var rtspSnapshotUrlInput by remember { mutableStateOf("") }
-        var showPrivacyMaskEditor by remember { mutableStateOf(false) }
-        var previewFrameRefreshTick by remember { mutableLongStateOf(0L) }
         var showDevLab by remember { mutableStateOf(false) }
         var flywheelExportJson by remember { mutableStateOf<String?>(null) }
         var newHouseRuleInput by remember { mutableStateOf("") }
@@ -1736,7 +1734,7 @@ fun MilocoAppRoot(
                     }
                 },
                 onLoadEvidenceFrame = { camId, frameId ->
-                    HostRuntime.readMaskedEvidenceFrame(camId, frameId)
+                    HostRuntime.readEvidenceFrame(camId, frameId)
                 },
                 onCopyTraceJson = { rawJson ->
                     runCatching {
@@ -2250,7 +2248,7 @@ fun MilocoAppRoot(
                                     HostRuntime.copyMemberAvatarToPrivateStorage(uri, memberId)
                                 },
                                 onStartOnboardingInterview = { startOnboardingInterview() },
-                                onLoadEvidenceFrame = { camId, frameId -> HostRuntime.readMaskedEvidenceFrame(camId, frameId) },
+                                onLoadEvidenceFrame = { camId, frameId -> HostRuntime.readEvidenceFrame(camId, frameId) },
                                 onIsEvidenceFrameEvicted = { camId, frameId -> HostRuntime.wasEvidenceFrameEvicted(camId, frameId) },
                                 onSubmitCorrectionFeedback = { ep, ruleText, sharePack ->
                                     val h = HostRuntime.harnessFlow.value ?: harness
@@ -2566,6 +2564,17 @@ fun MilocoAppRoot(
                                                 cloudServiceLabel = "$activeGwNameCam · $activeCloudModelCam",
                                                 keyframeCacheCount = kfCount,
                                                 keyframeCacheBytes = kfBytes,
+                                                onTogglePerceptionPaused = { paused ->
+                                                    val eng = HostRuntime.engineFlow.value ?: engine ?: return@MiCameraGovernanceSection
+                                                    scope.launch {
+                                                        runCatching { eng.setPerceptionPaused(paused) }
+                                                            .onSuccess {
+                                                                refreshSnapshot()
+                                                                toast(if (paused) "已开启全屋感知休眠" else "已恢复全屋感知")
+                                                            }
+                                                            .onFailure { toast(it.message ?: "切换感知休眠失败") }
+                                                    }
+                                                },
                                                 onToggleLocalSensors = { enable ->
                                                     if (enable) {
                                                         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -2587,17 +2596,7 @@ fun MilocoAppRoot(
                                                         val curWorld = eng.worldSummary()
                                                         eng.setEgressPolicy(curWorld.egressPolicy.copy(allowKeyframeEgress = allow))
                                                         refreshSnapshot()
-                                                        val msg = if (!allow) {
-                                                            "已关闭云端看图外发"
-                                                        } else {
-                                                            val hasUnmasked = curWorld.topology.cameras.any { it.enabled && it.privacyMasks.isEmpty() }
-                                                            if (hasUnmasked) {
-                                                                "已开启云端看图（未设遮挡的机位将发送完整画面）"
-                                                            } else {
-                                                                "已开启云端看图（发送前自动涂黑隐私区）"
-                                                            }
-                                                        }
-                                                        toast(msg)
+                                                        toast(if (allow) "已开启云端看图" else "已关闭云端看图")
                                                     }
                                                 },
                                                 onUpsertCamera = { spec ->
@@ -2630,15 +2629,6 @@ fun MilocoAppRoot(
                                                                 toast(if (url.isBlank()) "已解绑该机位网络源" else "已保存机位网络快照地址")
                                                             }
                                                             .onFailure { toast(it.message ?: "绑定失败") }
-                                                    }
-                                                },
-                                                onSaveMasks = { camId, updatedMasks ->
-                                                    val eng = HostRuntime.engineFlow.value ?: engine ?: return@MiCameraGovernanceSection
-                                                    scope.launch {
-                                                        eng.updateCameraPrivacyMasks(camId, updatedMasks)
-                                                        previewFrameRefreshTick += 1L
-                                                        refreshSnapshot()
-                                                        toast("隐私遮罩已更新并立即清空内存与磁盘历史画面")
                                                     }
                                                 },
                                                 onToast = ::toast,

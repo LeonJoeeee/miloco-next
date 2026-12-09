@@ -16,7 +16,7 @@ import kotlinx.serialization.json.JsonObject
  * Shadow-Mode Observation & Teacher-Student Distillation Dataset Collector (`--observe-only --audit-dir=<dir>`).
  *
  * Persists:
- * - `frames/<cameraId>_<ts>_<tag>.jpg` + `frames_index.jsonl` (privacy-masked study/home camera frames)
+ * - `frames/<cameraId>_<ts>_<tag>.jpg` + `frames_index.jsonl` (study/home camera frames)
  * - `events.jsonl` (all live sensor/vision/system events)
  * - `intercepted_actions.jsonl` (any dry-run intercepted device commands, scenes, or speaker TTS)
  * - `shadow_trajectories.jsonl` (distillation-ready Student trajectories for Teacher LLM offline audit & LoRA/logit fine-tuning)

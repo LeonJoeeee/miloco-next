@@ -5,18 +5,15 @@ import java.io.File
 import java.util.Collections
 
 /**
- * Bounded disk LRU cache (default 50MB) for already privacy-masked high-value keyframes
+ * Bounded disk LRU cache (default 50MB) for high-value keyframes
  * (`ACTED` / `ESCALATED` / `AWAITING_APPROVAL` / `WATCHING` episodes & `SAFETY_ALERT`s).
  *
- * Security & flash-wear invariants:
- * - Zero-diff frames NEVER touch this cache (they stay purely in `MaskedFrameRingBuffer` RAM).
- * - Refuses any `MediaRef` with `privacyMasked == false` (hard privacy gate).
- * - Tracks an atomic per-camera + global purge generation under `lock` so concurrent mask updates
- *   or snapshot imports atomically reject stale in-flight writes (zero TOCTOU reappearance).
+ * Flash-wear invariants:
+ * - Zero-diff frames NEVER touch this cache (they stay purely in `FrameRingBuffer` RAM).
  * - Updates file mtime on reads (true LRU) and persists a bounded `.evicted_keys.txt` ledger
  *   so HTTP `410 Gone` survives host restarts cleanly.
  */
-class MaskedKeyframeDiskCache(
+class KeyframeDiskCache(
     private val rootDir: File,
     val maxQuotaBytes: Long = 50L * 1024L * 1024L,
 ) {
@@ -39,8 +36,8 @@ class MaskedKeyframeDiskCache(
 
     /**
      * Captures the current monotonic purge generation for `cameraId`.
-     * Pass this value as `expectedGeneration` to [retainMaskedKeyframe] so any concurrent
-     * `purgeCamera` or `purgeAll` atomically rejects stale pre-mask frame writes.
+     * Pass this value as `expectedGeneration` to [retainKeyframe] so any concurrent
+     * `purgeCamera` or `purgeAll` atomically rejects stale frame writes.
      */
     fun currentCameraGeneration(cameraId: String): Long {
         val safeCam = sanitizeSegment(cameraId)
@@ -49,19 +46,23 @@ class MaskedKeyframeDiskCache(
         }
     }
 
+    /** Rejects captures that started before a perception pause while retaining historical evidence. */
+    fun invalidateInFlightWrites() {
+        synchronized(lock) {
+            globalPurgeGeneration = ++generationCounter
+        }
+    }
+
     /**
-     * Retains a privacy-masked JPEG on disk. Returns `null` without writing when
+     * Retains a keyframe JPEG on disk. Returns `null` without writing when
      * `expectedGeneration` is supplied and no longer matches the camera's current purge generation.
      */
-    fun retainMaskedKeyframe(
+    fun retainKeyframe(
         mediaRef: MediaRef,
-        maskedJpegBytes: ByteArray,
+        jpegBytes: ByteArray,
         expectedGeneration: Long? = null,
     ): File? {
-        require(mediaRef.privacyMasked) {
-            "Privacy gate violation: refused to persist unmasked frame '${mediaRef.frameId}' on disk"
-        }
-        require(maskedJpegBytes.isNotEmpty()) { "Refused to persist empty keyframe" }
+        require(jpegBytes.isNotEmpty()) { "Refused to persist empty keyframe" }
         val safeCam = sanitizeSegment(mediaRef.cameraId)
         val safeFrame = sanitizeSegment(mediaRef.frameId)
         synchronized(lock) {
@@ -71,7 +72,7 @@ class MaskedKeyframeDiskCache(
             val camDir = File(rootDir, safeCam).apply { mkdirs() }
             val target = File(camDir, "$safeFrame.jpg")
             val tmp = File(camDir, "$safeFrame.jpg.tmp")
-            tmp.writeBytes(maskedJpegBytes)
+            tmp.writeBytes(jpegBytes)
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
@@ -86,7 +87,7 @@ class MaskedKeyframeDiskCache(
         }
     }
 
-    fun readMaskedKeyframe(cameraId: String, frameId: String, nowMs: Long = System.currentTimeMillis()): ByteArray? {
+    fun readKeyframe(cameraId: String, frameId: String, nowMs: Long = System.currentTimeMillis()): ByteArray? {
         val safeCam = sanitizeSegment(cameraId)
         val safeFrame = sanitizeSegment(frameId)
         synchronized(lock) {
@@ -130,7 +131,7 @@ class MaskedKeyframeDiskCache(
 
     /**
      * Atomically invalidates and deletes ALL retained frames across ALL cameras (e.g. on whole-home
-     * snapshot import where stricter privacy masks may replace existing camera definitions).
+     * snapshot import when switching households).
      */
     fun purgeAll() {
         synchronized(lock) {

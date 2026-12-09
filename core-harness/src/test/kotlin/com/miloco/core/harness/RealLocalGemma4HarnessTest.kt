@@ -1,5 +1,6 @@
 package com.miloco.core.harness
 
+import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.CameraSource
 import com.miloco.core.domain.CameraSpec
 import com.miloco.core.domain.EgressPolicy
@@ -18,6 +19,7 @@ import javax.imageio.ImageIO
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -73,9 +75,9 @@ class RealLocalGemma4HarnessTest {
                 val sampleJpeg = syntheticBrightRoomJpeg()
                 val hybridCamSource = object : CameraSource {
                     override val sourceName: String = "test-local-cam-source"
-                    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? =
+                    override suspend fun captureSnapshot(cameraId: String): ByteArray? =
                         if (cameraId == "cam_living") sampleJpeg else null
-                    override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
+                    override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
                         if (cameraId == "cam_living") sampleJpeg else null
                 }
 
@@ -93,8 +95,14 @@ class RealLocalGemma4HarnessTest {
                 val ep1 = harness.askButler("我叫小明，今晚 10 点准备去夜跑，先帮我看看客厅现在温度湿度多少？", callerRole = MemberRole.ADMIN, nowMs = t0)
                 println("=== T1 === reply=${ep1.auditSummary} | pTok=${ep1.stepTraces.sumOf { it.promptTokens }} cTok=${ep1.stepTraces.sumOf { it.cachedPromptTokens }}")
 
-                // Turn 2: Direct multi-turn recall
-                val ep2 = harness.askButler("我刚才说我叫什么名字、今晚几点要去干嘛？", callerRole = MemberRole.ADMIN, nowMs = t0 + 30_000L)
+                // A room voice follow-up between two App turns must reuse the same native prefix.
+                val ep2 = harness.askButler(
+                    "我刚才说我叫什么名字、今晚几点要去干嘛？",
+                    callerRole = MemberRole.MEMBER,
+                    nowMs = t0 + 30_000L,
+                    inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                    sourceRoomId = "living_room",
+                )
                 println("=== T2 === reply=${ep2.auditSummary} | pTok=${ep2.stepTraces.sumOf { it.promptTokens }} cTok=${ep2.stepTraces.sumOf { it.cachedPromptTokens }}")
 
                 // Turn 3: Leon's EXACT question on camera with NO live frame -> MUST call inspect_camera and honestly report unavailable (NEVER dangling "请稍等"!)
@@ -117,6 +125,9 @@ class RealLocalGemma4HarnessTest {
                 val ep7 = harness.askButler("我上一句让你操作的是哪个设备？", callerRole = MemberRole.ADMIN, nowMs = t0 + 180_000L)
                 println("=== T7 (action recall) === reply=${ep7.auditSummary} | pTok=${ep7.stepTraces.sumOf { it.promptTokens }} cTok=${ep7.stepTraces.sumOf { it.cachedPromptTokens }}")
 
+                assertEquals(1, listOf(ep1, ep2, ep3).map { it.systemPrefixHash }.distinct().size)
+                assertTrue(ep2.stepTraces.first().cachedPromptTokens > 0, "The App prefix must be cached for room voice")
+                assertTrue(ep3.stepTraces.first().cachedPromptTokens > 0, "The room voice prefix must be cached for the next App turn")
                 assertTrue("小明" in ep2.auditSummary && "跑" in ep2.auditSummary, "T2 must recall T1 context: ${ep2.auditSummary}")
                 val t3Tools = ep3.stepTraces.flatMap { it.toolCalls }.map { it.toolName }
                 assertTrue("inspect_camera" in t3Tools, "T3 must actually call inspect_camera, got tools=$t3Tools reply=${ep3.auditSummary}")

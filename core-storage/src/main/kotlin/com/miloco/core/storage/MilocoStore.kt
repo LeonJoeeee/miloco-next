@@ -50,12 +50,14 @@ import java.util.UUID
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 
@@ -79,6 +81,11 @@ data class HomeSnapshot(
     val exportedAtMs: Long,
     val checksumSha256: String,
     val payload: HomeSnapshotPayload,
+)
+
+data class VerifiedHomeSnapshot(
+    val snapshot: HomeSnapshot,
+    val legacyMaskedCameraIds: List<String>,
 )
 
 @Serializable
@@ -174,6 +181,56 @@ class MilocoStore private constructor(
                 checksumSha256 = sha256Hex(canonical),
                 payload = payload,
             )
+        }
+
+        fun decodeVerifiedSnapshot(raw: String): VerifiedHomeSnapshot {
+            val snapshot = try {
+                json.parseToJsonElement(raw) as? JsonObject
+            } catch (_: SerializationException) {
+                null
+            } ?: throw MilocoException.InvalidSnapshot("快照 JSON 格式无效")
+            return decodeVerifiedSnapshot(snapshot)
+        }
+
+        fun decodeVerifiedSnapshot(raw: JsonObject): VerifiedHomeSnapshot {
+            val schemaVersion = raw["schemaVersion"]?.let { (it as? JsonPrimitive)?.intOrNull }
+            if ("schemaVersion" in raw && schemaVersion != 1) {
+                throw MilocoException.InvalidSnapshot("不支持的 schemaVersion=$schemaVersion")
+            }
+            val rawPayload = raw["payload"] as? JsonObject
+                ?: throw MilocoException.InvalidSnapshot("快照 payload 格式无效")
+            val checksum = (raw["checksumSha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+            // Compact the original JSON using the export codec so retired fields remain covered by the checksum.
+            if (sha256Hex(json.encodeToString(rawPayload)) != checksum) {
+                throw MilocoException.InvalidSnapshot("SHA-256 校验和不匹配")
+            }
+
+            val snapshot = try {
+                json.decodeFromJsonElement(HomeSnapshot.serializer(), raw)
+            } catch (_: IllegalArgumentException) {
+                throw MilocoException.InvalidSnapshot("快照内容格式无效")
+            }
+            val payload = snapshot.payload
+            val rawTopology = rawPayload.getValue("topology").jsonObject
+            val affectedCameraIds = legacyMaskedCameraIds(payload.topology, rawTopology, payload.egressPolicy)
+            val migrated = if (affectedCameraIds.isEmpty()) payload else payload.copy(
+                egressPolicy = payload.egressPolicy.copy(allowKeyframeEgress = false),
+            )
+            return VerifiedHomeSnapshot(buildSnapshot(migrated, snapshot.exportedAtMs), affectedCameraIds)
+        }
+
+        private fun legacyMaskedCameraIds(
+            topology: SpatialTopology,
+            rawTopology: JsonObject,
+            policy: EgressPolicy?,
+        ): List<String> {
+            if (policy?.allowKeyframeEgress != true) return emptyList()
+            val rawCameras = rawTopology.getValue("cameras").jsonArray
+            return topology.cameras.zip(rawCameras).mapNotNull { (camera, rawCamera) ->
+                val masks = rawCamera.jsonObject["privacyMasks"] as? JsonArray
+                camera.id.takeIf { !masks.isNullOrEmpty() }
+            }
         }
 
         fun verifySnapshot(snapshot: HomeSnapshot) {
@@ -392,22 +449,22 @@ class MilocoStore private constructor(
                 est_tokens INTEGER NOT NULL,
                 user_delta_text TEXT NOT NULL,
                 assistant_summary_text TEXT NOT NULL,
-                tool_exchanges_json TEXT
+                tool_exchanges_json TEXT,
+                input_channel TEXT,
+                source_room_id TEXT
             );
             """.trimIndent(),
         )
-        run {
-            var hasToolCol = false
-            connection.prepare("PRAGMA table_info(session_turns)").use { stmt ->
-                while (stmt.step()) {
-                    if (stmt.getText(1) == "tool_exchanges_json") {
-                        hasToolCol = true
-                        break
-                    }
+        inTransaction {
+            val columns = buildSet {
+                connection.prepare("PRAGMA table_info(session_turns)").use { stmt ->
+                    while (stmt.step()) add(stmt.getText(1))
                 }
             }
-            if (!hasToolCol) {
-                connection.execSQL("ALTER TABLE session_turns ADD COLUMN tool_exchanges_json TEXT;")
+            for (column in listOf("tool_exchanges_json", "input_channel", "source_room_id")) {
+                if (column !in columns) {
+                    connection.execSQL("ALTER TABLE session_turns ADD COLUMN $column TEXT;")
+                }
             }
         }
         connection.execSQL(
@@ -482,6 +539,10 @@ class MilocoStore private constructor(
         input: PerceptEventInput,
         ingestedAtMs: Long = System.currentTimeMillis(),
     ): PerceptEvent = dbMutex.withLock {
+        appendEventRaw(input, ingestedAtMs)
+    }
+
+    private fun appendEventRaw(input: PerceptEventInput, ingestedAtMs: Long): PerceptEvent {
         val payloadJson = json.encodeToString(JsonObject.serializer(), input.payload)
         val mediaJson = input.mediaRef?.let { json.encodeToString(MediaRef.serializer(), it) }
 
@@ -510,7 +571,7 @@ class MilocoStore private constructor(
             stmt.getLong(0)
         }
 
-        PerceptEvent(
+        return PerceptEvent(
             ingestSeq = seq,
             eventTimeMs = input.eventTimeMs,
             ingestedAtMs = ingestedAtMs,
@@ -914,7 +975,7 @@ class MilocoStore private constructor(
     }
 
     suspend fun deleteMemory(memoryId: String) = dbMutex.withLock {
-        inTransaction {
+        inTransaction<Unit> {
             connection.prepare("DELETE FROM memories WHERE memory_id = ?").use { stmt ->
                 stmt.bindText(1, memoryId)
                 stmt.step()
@@ -1150,6 +1211,8 @@ class MilocoStore private constructor(
         userDeltaText: String,
         assistantSummaryText: String,
         toolExchanges: List<SessionToolExchange> = emptyList(),
+        inputChannel: String? = null,
+        sourceRoomId: String? = null,
     ): SessionTurnEntry = dbMutex.withLock {
         var seq = 0L
         val toolJson = if (toolExchanges.isNotEmpty()) {
@@ -1160,8 +1223,10 @@ class MilocoStore private constructor(
         inTransaction {
             connection.prepare(
                 """
-                INSERT INTO session_turns (episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text, tool_exchanges_json)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO session_turns (
+                    episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
+                    tool_exchanges_json, input_channel, source_room_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, episodeId)
@@ -1170,6 +1235,8 @@ class MilocoStore private constructor(
                 stmt.bindText(4, userDeltaText)
                 stmt.bindText(5, assistantSummaryText)
                 if (toolJson != null) stmt.bindText(6, toolJson) else stmt.bindNull(6)
+                if (inputChannel != null) stmt.bindText(7, inputChannel) else stmt.bindNull(7)
+                if (sourceRoomId != null) stmt.bindText(8, sourceRoomId) else stmt.bindNull(8)
                 stmt.step()
             }
             connection.prepare("SELECT last_insert_rowid()").use { stmt ->
@@ -1185,13 +1252,16 @@ class MilocoStore private constructor(
             userDeltaText = userDeltaText,
             assistantSummaryText = assistantSummaryText,
             toolExchanges = toolExchanges,
+            inputChannel = inputChannel,
+            sourceRoomId = sourceRoomId,
         )
     }
 
     suspend fun listSessionTurns(): List<SessionTurnEntry> = dbMutex.withLock {
         connection.prepare(
             """
-            SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text, tool_exchanges_json
+            SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
+                   tool_exchanges_json, input_channel, source_room_id
             FROM session_turns
             ORDER BY turn_seq ASC
             """.trimIndent(),
@@ -1213,6 +1283,8 @@ class MilocoStore private constructor(
                         userDeltaText = stmt.getText(4),
                         assistantSummaryText = stmt.getText(5),
                         toolExchanges = decodedTools,
+                        inputChannel = if (stmt.isNull(7)) null else stmt.getText(7),
+                        sourceRoomId = if (stmt.isNull(8)) null else stmt.getText(8),
                     ),
                 )
             }
@@ -1303,6 +1375,8 @@ class MilocoStore private constructor(
         extraKvDeletes: Set<String> = emptySet(),
         scheduledReminders: List<ScheduledReminder> = emptyList(),
         semanticWatches: List<SemanticWatchRule> = emptyList(),
+        legacyMaskedCameraIds: List<String> = emptyList(),
+        nowMs: Long = System.currentTimeMillis(),
     ): Pair<Long, String> = dbMutex.withLock {
         val topologyJson = json.encodeToString(SpatialTopology.serializer(), payload.topology)
         val rosterJson = json.encodeToString(HouseholdRoster.serializer(), payload.roster)
@@ -1328,6 +1402,9 @@ class MilocoStore private constructor(
             connection.execSQL("DELETE FROM semantic_watches;")
             connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
 
+            if (legacyMaskedCameraIds.isNotEmpty()) {
+                recordLegacyKeyframeEgressReset(payload.topology, legacyMaskedCameraIds, nowMs)
+            }
             val resetSeq = queryLatestIngestSeqRaw()
             upsertKvRaw("home_epoch", newHomeEpoch.toString())
             upsertKvRaw("host_instance_id", json.encodeToString(newHostInstanceId))
@@ -1413,10 +1490,56 @@ class MilocoStore private constructor(
     }
 
     suspend fun getKvRaw(key: String): String? = dbMutex.withLock {
+        readKvRaw(key)
+    }
+
+    private fun readKvRaw(key: String): String? =
         connection.prepare("SELECT value_json FROM kv_state WHERE key = ?").use { stmt ->
             stmt.bindText(1, key)
             if (stmt.step()) stmt.getText(0) else null
         }
+
+    suspend fun loadTopologyAndEgressPolicy(
+        nowMs: Long = System.currentTimeMillis(),
+    ): Pair<SpatialTopology?, EgressPolicy?> = dbMutex.withLock {
+        inTransaction {
+            val policy = readKvRaw("egress_policy")?.let { json.decodeFromString<EgressPolicy>(it) }
+            val rawTopology = readKvRaw("topology")?.let { json.parseToJsonElement(it).jsonObject }
+                ?: return@inTransaction null to policy
+            val topology = json.decodeFromJsonElement(SpatialTopology.serializer(), rawTopology)
+            val rawCameras = rawTopology.getValue("cameras").jsonArray.map { it.jsonObject }
+            if (rawCameras.none { "privacyMasks" in it }) return@inTransaction topology to policy
+
+            val affectedCameraIds = legacyMaskedCameraIds(topology, rawTopology, policy)
+            val camerasWithoutMasks = JsonArray(rawCameras.map { JsonObject(it - "privacyMasks") })
+            val newTopology = JsonObject(rawTopology + ("cameras" to camerasWithoutMasks))
+            upsertKvRaw("topology", json.encodeToString(newTopology))
+            val newPolicy = if (affectedCameraIds.isNotEmpty() && policy != null) {
+                policy.copy(allowKeyframeEgress = false).also {
+                    upsertKvRaw("egress_policy", json.encodeToString(it))
+                    recordLegacyKeyframeEgressReset(topology, affectedCameraIds, nowMs)
+                }
+            } else {
+                policy
+            }
+            topology to newPolicy
+        }
+    }
+
+    private fun recordLegacyKeyframeEgressReset(topology: SpatialTopology, cameraIds: List<String>, nowMs: Long) {
+        val affectedCameras = topology.cameras.filter { it.id in cameraIds }
+            .joinToString("、") { "「${it.name}」(${it.id})" }
+        appendEventRaw(
+            input = PerceptEventInput(
+                eventTimeMs = nowMs,
+                modality = Modality.SYSTEM,
+                salience = Salience.PASSIVE,
+                source = "camera_governance",
+                summary = "机位 $affectedCameras 曾配置隐私遮罩，已关闭全家云端看图授权。",
+                payload = JsonObject(mapOf("camera_ids" to JsonArray(cameraIds.map(::JsonPrimitive)))),
+            ),
+            ingestedAtMs = nowMs,
+        )
     }
 
     suspend fun deleteKv(key: String) = dbMutex.withLock {
@@ -1515,7 +1638,7 @@ class MilocoStore private constructor(
      */
     suspend fun recordTokenUsage(record: TokenUsageRecord) = dbMutex.withLock {
         if (record.totalTokens <= 0 && record.promptTokens <= 0 && record.completionTokens <= 0) return@withLock
-        inTransaction {
+        inTransaction<Unit> {
             connection.prepare(
                 """
                 INSERT OR REPLACE INTO token_usage_raw (
@@ -1814,11 +1937,12 @@ class MilocoStore private constructor(
         }
     }
 
-    private inline fun inTransaction(block: () -> Unit) {
+    private inline fun <T> inTransaction(block: () -> T): T {
         connection.execSQL("BEGIN IMMEDIATE TRANSACTION;")
         try {
-            block()
+            val result = block()
             connection.execSQL("COMMIT;")
+            return result
         } catch (t: Throwable) {
             runCatching { connection.execSQL("ROLLBACK;") }
             throw t

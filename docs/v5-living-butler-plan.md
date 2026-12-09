@@ -63,7 +63,7 @@ Miloco v4 已打通 Linux 优先 / 四端（Linux / macOS / Windows / Android）
    - **被动对话归并隔离**：90 秒日常聊天归并轮仅授予只读/更新情景工具（`SITUATION_OBSERVER_ONLY_TOOLS`：`update_situation_state` + `finish_turn`），**严禁授予 `control_device`/`trigger_scene` 等控家工具**，杜绝普通闲聊绕过唤醒词误触场景；
    - **RBAC 全链路覆盖**：`/api/situation` 显式纳入 `isRouteAllowedForRole` 仅允许 `ADMIN`/`MEMBER`；`CHILD`/`GUEST` 对话拼装 Prompt 前过滤掉成人对话摘要 `conversationNotes`；
    - **多宅彻底隔离**：`LivingSituationState` 按当前活跃 `homeScopeId` 独立存储，切换多住宅（如主宅 ↔ 度假宅）互不串台，且提交写回前校验 `homeScopeId` 未漂移；
-   - **遮罩代际零竞态**：主动视觉抽帧在读取 `privacyMasks` **之前**先锁定 `maskGeneration`，解码完成后与落盘/出网前双重复核代际，遮罩变更期间的旧帧立即作废；
+   - **帧缓存代际校验**：主动视觉抽帧在解码前记录机位代际，解码完成后与落盘/出网前双重复核代际，移除机位或导入快照时旧帧立即作废；
    - **房间音频 100% 本地离线**：继续保持零云端 ASR 外发；未勾选摄像头绝不拉流；门锁/撤防 100% Fail-Closed 成年审批；
    - **MJPEG 实时流与会话吊销联动**：每帧校验 `securityManager.isSessionActive(sessionId)` 并注册会话吊销回调，会话吊销、停用机位或断开连接均毫秒级停流。
 3. **四端兼容（Android / Linux / macOS / Windows）**：全部核心改动位于纯 Kotlin/JVM `:core-*`，每个切片落地均验证 `./gradlew test :server-host:installDist :app:assembleDebug` 100% 通过。

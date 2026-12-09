@@ -31,7 +31,6 @@ import com.miloco.core.domain.OverrideRecord
 import com.miloco.core.domain.PendingApproval
 import com.miloco.core.domain.PerceptEvent
 import com.miloco.core.domain.PerceptEventInput
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.domain.Salience
 import com.miloco.core.domain.SchedulerConfig
 import com.miloco.core.domain.SpatialTopology
@@ -228,8 +227,8 @@ class MilocoEngine private constructor(
     private var lastWakeAtMs: Long? = initialLastWakeAtMs
     private var isCharging: Boolean = true
     private val contextSources = CopyOnWriteArrayList<ContextSource>()
-    private val privacyMasksListeners = CopyOnWriteArrayList<(String, SpatialTopology) -> Unit>()
     private val cameraRemovedListeners = CopyOnWriteArrayList<(String) -> Unit>()
+    private val snapshotImportedListeners = CopyOnWriteArrayList<suspend () -> Unit>()
     private val perceptionPausedListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
     private val lastButlerSceneTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val butlerSceneCooldownMs = 15_000L
@@ -291,7 +290,7 @@ class MilocoEngine private constructor(
         val toSeq: Long,
         val houseMode: HouseMode,
         val events: List<PerceptEvent>,
-        val maskedKeyframeRefs: List<MediaRef>,
+        val keyframeRefs: List<MediaRef>,
         val latestAudioSegmentId: String?,
         val latestAudioPcm16Le: ByteArray?,
         val latestAudioRoomId: String?,
@@ -392,7 +391,6 @@ class MilocoEngine private constructor(
     }
 
     companion object {
-        const val ALL_CAMERAS_MASK_RESET: String = "*"
         private const val MAX_IN_MEMORY_AUDIO_SEGMENTS: Int = 8
         const val IN_MEMORY_AUDIO_TTL_MS: Long = 90_000L
         private val secureRandom = SecureRandom()
@@ -433,11 +431,12 @@ class MilocoEngine private constructor(
                 store.setKv("host_instance_id", it)
             }
             val hostRunState = store.getKv<HostRunState>("host_run_state") ?: HostRunState.HOME_HOST
-            val topology = store.getKv<SpatialTopology>("topology") ?: SpatialTopology.defaultDemo()
+            val (storedTopology, storedEgressPolicy) = store.loadTopologyAndEgressPolicy()
+            val topology = storedTopology ?: SpatialTopology.defaultDemo()
             val roster = store.getKv<HouseholdRoster>("roster") ?: HouseholdRoster.defaultDemo()
             val persistedMode = store.getKv<HouseMode>("house_mode")
             val houseMode = persistedMode ?: HouseMode.HOME
-            val egressPolicy = store.getKv<EgressPolicy>("egress_policy") ?: EgressPolicy()
+            val egressPolicy = storedEgressPolicy ?: EgressPolicy()
             val butlerSeq = store.getKvRaw("butler_seq")?.toLongOrNull() ?: 0L
             val gateSeq = maxOf(store.getKvRaw("gate_seq")?.toLongOrNull() ?: 0L, butlerSeq)
             val totalGateChecks = store.getKvRaw("total_gate_checks")?.toIntOrNull() ?: 0
@@ -583,21 +582,22 @@ class MilocoEngine private constructor(
 
     /**
      * Fast-lane perception ingestion:
-     * - Enforces pre-storage `privacyMasked` & `audioMuted` hard gates;
+     * - Enforces pre-storage `audioMuted` hard gate;
      * - Drops vision ingestion during `ThermalStage.CRITICAL` (`>42°C`) while preserving IoT & SafetyAlert;
      * - Runs external-hub yield & physical self-echo / manual-override detection;
      * - Appends monotonic `ingestSeq`, updates 0-Token Blackboard, and signals dual-paced scheduler.
      */
-    suspend fun ingestEvent(rawInput: PerceptEventInput): PerceptEvent? {
-        rawInput.mediaRef?.let { media ->
-            if (!media.privacyMasked) {
-                throw MilocoException.PrivacyGateRejected(
-                    "camera '${media.cameraId}' frame '${media.frameId}' has privacyMasked=false",
-                )
-            }
-        }
-
+    suspend fun ingestEvent(rawInput: PerceptEventInput, expectedPerceptionGeneration: Long? = null): PerceptEvent? {
         return stateMutex.withLock {
+            if (expectedPerceptionGeneration != null && currentPerceptionGeneration() != expectedPerceptionGeneration) {
+                return@withLock null
+            }
+            if (expectedPerceptionGeneration != null && rawInput.mediaRef != null) {
+                val cameraId = rawInput.mediaRef!!.cameraId
+                if (isCameraShutterClosed(cameraId) || blackboard.topology.cameras.none { it.id == cameraId && it.enabled }) {
+                    return@withLock null
+                }
+            }
             if (rawInput.modality == Modality.AUDIO) {
                 val explicitCamId = rawInput.payload["camera_id"]?.jsonPrimitive?.contentOrNull
                 val muted = if (explicitCamId != null) {
@@ -914,7 +914,7 @@ class MilocoEngine private constructor(
                 toSeq = toSeq,
                 houseMode = blackboard.houseMode,
                 events = unconsumed,
-                maskedKeyframeRefs = keyframeRefs,
+                keyframeRefs = keyframeRefs,
                 latestAudioSegmentId = segId,
                 latestAudioPcm16Le = audioEntry?.pcm16LeBytes,
                 latestAudioRoomId = audioEntry?.roomId ?: latestAudioEv?.roomId,
@@ -1560,16 +1560,29 @@ class MilocoEngine private constructor(
         next
     }
 
-    fun registerPrivacyMasksListener(listener: (cameraId: String, updatedTopology: SpatialTopology) -> Unit) {
-        privacyMasksListeners.add(listener)
-    }
-
     fun registerCameraRemovedListener(listener: (cameraId: String) -> Unit) {
         cameraRemovedListeners.add(listener)
     }
 
+    /** Runs inside the import lock after the database restore. Listeners must avoid re-entering engine state. */
+    fun registerSnapshotImportedListener(listener: suspend () -> Unit) {
+        snapshotImportedListeners.add(listener)
+    }
+
     /** Synchronously readable latest topology snapshot (immune to async `wsEvents` reorder races). */
     fun latestTopologySnapshot(): SpatialTopology = blackboard.topology
+
+    /** Serializes a capture's final writeback with camera removal, perception pause, and snapshot import. */
+    suspend fun <T : Any> writeCurrentCameraCapture(
+        cameraId: String,
+        expectedPerceptionGeneration: Long,
+        write: () -> T?,
+    ): T? = stateMutex.withLock {
+        if (perceptionPausedFlag || currentPerceptionGeneration() != expectedPerceptionGeneration ||
+            isCameraShutterClosed(cameraId) || blackboard.topology.cameras.none { it.id == cameraId && it.enabled }
+        ) return@withLock null
+        write()
+    }
 
     fun cachedScenes(): List<HomeScene> = driver.cachedScenesSnapshot()
 
@@ -1707,24 +1720,12 @@ class MilocoEngine private constructor(
         target
     }
 
-    suspend fun updateCameraPrivacyMasks(cameraId: String, masks: List<PrivacyMask>) {
-        val updatedTopology = stateMutex.withLock {
-            blackboard.updateCameraPrivacyMasks(cameraId, masks)
-            store.setKv("topology", blackboard.topology)
-            blackboard.topology
-        }
-        for (listener in privacyMasksListeners) {
-            runCatching { listener(cameraId, updatedTopology) }
-        }
-    }
-
     suspend fun upsertCameraSpec(spec: com.miloco.core.domain.CameraSpec, nowMs: Long = System.currentTimeMillis()) {
-        val (updatedTopology, masksChanged, ev) = stateMutex.withLock {
-            val prevMasks = blackboard.topology.cameras.firstOrNull { it.id == spec.id }?.privacyMasks
+        val ev = stateMutex.withLock {
             blackboard.upsertCameraSpec(spec)
             sleepingCameraIdsSnapshot = blackboard.computeSleepingCameraIds()
             store.setKv("topology", blackboard.topology)
-            val e = store.appendEvent(
+            store.appendEvent(
                 PerceptEventInput(
                     eventTimeMs = nowMs,
                     roomId = spec.primaryRoom,
@@ -1739,25 +1740,18 @@ class MilocoEngine private constructor(
                     },
                 ),
             )
-            val changed = prevMasks != null && prevMasks != spec.privacyMasks
-            Triple(blackboard.topology, changed, e)
-        }
-        // Only purge historical masked keyframes when PrivacyMask bounds actually changed!
-        if (masksChanged) {
-            for (listener in privacyMasksListeners) {
-                runCatching { listener(spec.id, updatedTopology) }
-            }
         }
         _wsEvents.tryEmit(WsEvent.EventIngested(ev))
     }
 
     suspend fun removeCameraSpec(cameraId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val (updatedTopology, ev) = stateMutex.withLock {
+        val ev = stateMutex.withLock {
             val removed = blackboard.removeCameraSpec(cameraId)
             if (!removed) return false
             sleepingCameraIdsSnapshot = blackboard.computeSleepingCameraIds()
+            cameraRemovedListeners.forEach { listener -> runCatching { listener(cameraId) } }
             store.setKv("topology", blackboard.topology)
-            val e = store.appendEvent(
+            store.appendEvent(
                 PerceptEventInput(
                     eventTimeMs = nowMs,
                     modality = Modality.SYSTEM,
@@ -1767,13 +1761,6 @@ class MilocoEngine private constructor(
                     payload = buildJsonObject { put("camera_id", cameraId) },
                 ),
             )
-            blackboard.topology to e
-        }
-        for (listener in cameraRemovedListeners) {
-            runCatching { listener(cameraId) }
-        }
-        for (listener in privacyMasksListeners) {
-            runCatching { listener(cameraId, updatedTopology) }
         }
         _wsEvents.tryEmit(WsEvent.EventIngested(ev))
         return true
@@ -1864,11 +1851,13 @@ class MilocoEngine private constructor(
 
     suspend fun setPerceptionPaused(paused: Boolean, nowMs: Long = System.currentTimeMillis()) {
         val ev = stateMutex.withLock {
+            if (perceptionPausedFlag == paused) return
             perceptionPausedFlag = paused
             perceptionGenerationCounter.incrementAndGet()
             if (paused) {
                 clearInMemoryAudio()
             }
+            perceptionPausedListeners.forEach { listener -> runCatching { listener(paused) } }
             store.setKv("perception_paused", paused)
             store.appendEvent(
                 PerceptEventInput(
@@ -1885,7 +1874,6 @@ class MilocoEngine private constructor(
                 ),
             )
         }
-        perceptionPausedListeners.forEach { listener -> runCatching { listener(paused) } }
         _wsEvents.tryEmit(WsEvent.EventIngested(ev))
     }
 
@@ -2277,15 +2265,18 @@ class MilocoEngine private constructor(
         scheduledReminders: List<com.miloco.core.domain.ScheduledReminder> = emptyList(),
         semanticWatches: List<com.miloco.core.domain.SemanticWatchRule> = emptyList(),
         nowMs: Long = System.currentTimeMillis(),
+        legacyMaskedCameraIds: List<String> = emptyList(),
     ) {
-        val updatedTopology = stateMutex.withLock {
+        stateMutex.withLock {
             MilocoStore.verifySnapshot(snapshot)
             val p = snapshot.payload
             val newEpoch = maxOf(blackboard.homeEpoch, p.homeEpoch) + 1L
-            val effectiveKvDeletes = if ("household_profile_v1" in extraKvRaw) {
-                extraKvDeletes
-            } else {
-                extraKvDeletes + "household_profile_v1"
+            val effectiveKvDeletes = buildSet {
+                addAll(extraKvDeletes)
+                if ("household_profile_v1" !in extraKvRaw) add("household_profile_v1")
+                if (blackboard.topology.homeId != p.topology.homeId && "lan_camera_snapshot_urls" !in extraKvRaw) {
+                    add("lan_camera_snapshot_urls")
+                }
             }
             val (localLatestSeq, newInstanceId) = store.commitSnapshotImport(
                 payload = p,
@@ -2294,7 +2285,13 @@ class MilocoEngine private constructor(
                 extraKvDeletes = effectiveKvDeletes,
                 scheduledReminders = scheduledReminders,
                 semanticWatches = semanticWatches,
+                legacyMaskedCameraIds = legacyMaskedCameraIds,
+                nowMs = nowMs,
             )
+
+            perceptionGenerationCounter.incrementAndGet()
+            clearInMemoryAudio()
+            snapshotImportedListeners.forEach { listener -> runCatching { listener() } }
 
             mockDriver?.replaceAll(p.devices)
             gateSeq = localLatestSeq
@@ -2328,12 +2325,6 @@ class MilocoEngine private constructor(
             // Reset derived priors/occupancy cleanly by re-creating internal state via fresh view
             replaceBlackboardDerivedStateLocked(fresh)
             overrides.restoreCooldowns(p.activeCooldowns)
-            blackboard.topology
-        }
-        // Always invalidate all buffered & persisted keyframes on snapshot import so stricter imported
-        // privacy masks can NEVER leak previously cached historical frames!
-        for (listener in privacyMasksListeners) {
-            runCatching { listener(ALL_CAMERAS_MASK_RESET, updatedTopology) }
         }
     }
 
@@ -2437,7 +2428,6 @@ class MilocoEngine private constructor(
                             frameId = frameId,
                             capturedAtMs = nowMs + 600L,
                             salienceScore = 0.91f,
-                            privacyMasked = true,
                             captionHint = "玄关进门背影",
                         ),
                     ),

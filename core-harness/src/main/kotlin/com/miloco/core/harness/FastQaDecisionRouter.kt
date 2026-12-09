@@ -216,7 +216,7 @@ class FastQaDecisionRouter(
      * engine (zero cloud egress, safe even under `zeroEgress = true`).
      */
     suspend fun describeLocalImage(
-        maskedJpegBytes: ByteArray,
+        jpegBytes: ByteArray,
         cameraLabel: String,
         userQuestion: String? = null,
     ): String? {
@@ -224,8 +224,8 @@ class FastQaDecisionRouter(
         if (executor.hardwareProfile()?.mtmdVisionReady != true) return null
         val eval = executor.evaluateFastQa(
             systemPrompt = "你是 Miloco 本地多模态视觉助手，请仅依据画面客观描述所见内容，切勿编造。",
-            contextText = "以上是「$cameraLabel」刚刚抓拍并完成前置隐私涂黑的本地实时画面。",
-            imageJpegs = listOf(maskedJpegBytes),
+            contextText = "以上是「$cameraLabel」刚刚抓拍的本地实时画面。",
+            imageJpegs = listOf(jpegBytes),
             questions = listOf(
                 FastQaQuestionSpec(
                     id = "has_person",
@@ -560,7 +560,7 @@ class FastQaDecisionRouter(
             isDirectUser: Boolean,
         ): String = buildString {
             if (sceneImageCount > 0) {
-                append("媒体说明：前 ").append(sceneImageCount).append(" 张图为房间实时脱敏画面")
+                append("媒体说明：前 ").append(sceneImageCount).append(" 张图为房间实时画面")
                 if (memberRefs.isNotEmpty()) {
                     append("；随后依次附带 ").append(memberRefs.size).append(" 张家庭成员参考头像（")
                     append(memberRefs.mapIndexed { idx, (_, name, _) -> "参考图${idx + 1}=$name" }.joinToString("，"))
@@ -665,7 +665,7 @@ class FastQaDecisionRouter(
                 add(
                     FastQaQuestionSpec(
                         id = "p_need_vision",
-                        prompt = "仅凭这段声音是否信息不足，需要立刻抓拍一眼同房脱敏摄像头画面才能准确判断或回应？只答 YES 或 NO。",
+                        prompt = "仅凭这段声音是否信息不足，需要立刻抓拍一眼同房摄像头画面才能准确判断或回应？只答 YES 或 NO。",
                     ),
                 )
             }
@@ -787,7 +787,7 @@ class FastQaDecisionRouter(
                     DecisionRoute.CLOUD_ONLY_DIRECT -> "纯云端模式直通"
                 },
             )
-            if (pulledVision) append(" · 已按需抓拍 1 帧脱敏图")
+            if (pulledVision) append(" · 已按需抓拍 1 帧实时画面")
             if (vec.peopleCountLabel != null) append(" · 画面人数=${vec.peopleCountLabel}")
             if (vec.pSleeping != null && vec.pSleeping!! >= 0.65f) append(" · 疑似睡眠免打扰")
             if (!vec.voiceInterruptAllowed) append(" · 语音降级静默")

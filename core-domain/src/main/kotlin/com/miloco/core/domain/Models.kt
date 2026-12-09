@@ -89,13 +89,6 @@ data class EgressPolicy(
 }
 
 @Serializable
-data class PrivacyMask(
-    val label: String,
-    /** Normalized `[x, y, width, height]` in `0.0..1.0`. */
-    val rect: List<Float>,
-)
-
-@Serializable
 enum class DisturbanceSensitivity {
     QUIET,
     BALANCED,
@@ -116,7 +109,6 @@ data class CameraSpec(
     val primaryRoom: String,
     val visibleRooms: List<String>,
     val linkedDeviceIds: List<String> = emptyList(),
-    val privacyMasks: List<PrivacyMask> = emptyList(),
     /** Opt-in microphone default (`true` = muted until owner explicitly opts in). */
     val audioMuted: Boolean = true,
     val enabled: Boolean = true,
@@ -255,7 +247,7 @@ data class HouseholdWeatherSnapshot(
         val windPart = currentWindKmh?.let { "风速 ${"%.1f".format(it)}km/h" } ?: ""
         val aqiPart = buildString {
             currentPm25?.let { append("，PM2.5 ${"%.0f".format(it)}") }
-            currentUsAqi?.let { append(" / AQI $it") }
+            currentUsAqi?.let { append(" / US AQI $it（${usAqiTierChinese(it)}）") }
         }
         appendLine(
             "- 室外天气（$locationLabel，更新于 $updatedLabel）：当前 ${"%.1f".format(currentTempC)}°C（$apparentPart$currentConditionLabel，$humPart$windPart$aqiPart）",
@@ -287,6 +279,17 @@ data class HouseholdWeatherSnapshot(
             append("- 近日天气概览（查48h/14天可调 get_weather）：$briefDays")
         }
     }.trim()
+
+    companion object {
+        fun usAqiTierChinese(aqi: Int): String = when {
+            aqi <= 50 -> "优"
+            aqi <= 100 -> "良"
+            aqi <= 150 -> "对敏感人群不健康"
+            aqi <= 200 -> "不健康·中度污染"
+            aqi <= 300 -> "非常不健康·重度污染"
+            else -> "危险·严重污染"
+        }
+    }
 }
 
 @Serializable
@@ -429,12 +432,6 @@ data class SpatialTopology(
                     primaryRoom = "living_room",
                     visibleRooms = listOf("living_room", "entryway"),
                     linkedDeviceIds = listOf("light_living", "ac_living", "tv_living", "radar_living"),
-                    privacyMasks = listOf(
-                        PrivacyMask(
-                            label = "卧室门缝隐私遮罩",
-                            rect = listOf(0.82f, 0.15f, 0.18f, 0.65f),
-                        ),
-                    ),
                 ),
             ),
         )
@@ -515,7 +512,6 @@ data class MediaRef(
     val frameId: String,
     val capturedAtMs: Long,
     val salienceScore: Float,
-    val privacyMasked: Boolean,
     val captionHint: String? = null,
 )
 

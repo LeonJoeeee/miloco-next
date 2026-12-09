@@ -1,6 +1,5 @@
 package com.miloco.host
 
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.miot.AnnexBKeyframeBundle
 import com.miloco.core.miot.CameraKeyframeDecoder
 import com.miloco.core.miot.CameraOpusStreamDecoder
@@ -15,20 +14,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Desktop/Linux FFmpeg-backed decoder for Xiaomi MISS H.265/H.264 keyframes (with pre-crop solid-black
- * privacy mask `drawbox` enforcement & strict 4s kill timeout) and low-latency OggOpus audio streams.
+ * Desktop/Linux FFmpeg-backed decoder for Xiaomi MISS H.265/H.264 keyframes (with strict 4.5s kill timeout)
+ * and low-latency OggOpus audio streams.
  */
 class FfmpegCameraDecoder(
     private val ffmpegBinary: String = findFfmpegBinary(),
 ) : CameraKeyframeDecoder {
     /**
-     * Decodes a self-contained Annex-B keyframe bundle (`[VPS+SPS+PPS+IRAP]` or `[SPS+PPS+IDR]`) into a
-     * JPEG image. Applies any configured `PrivacyMask` rectangles strictly BEFORE ROI crop or scaling so
-     * masked regions stay 100% solid black in every output!
+     * Decodes a self-contained Annex-B keyframe bundle (`[VPS+SPS+PPS+IRAP]` or `[SPS+PPS+IDR]`) into a JPEG image.
      */
     override fun decodeKeyframeToJpeg(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask>,
         roiRect: List<Float>?,
         maxWidth: Int,
         jpegQuality: Int,
@@ -40,25 +36,6 @@ class FfmpegCameraDecoder(
         }
 
         val filters = ArrayList<String>()
-        for (mask in privacyMasks) {
-            if (mask.rect.size < 4) continue
-            val x = mask.rect[0].coerceIn(0f, 1f)
-            val y = mask.rect[1].coerceIn(0f, 1f)
-            val w = mask.rect[2].coerceIn(0f, 1f - x)
-            val h = mask.rect[3].coerceIn(0f, 1f - y)
-            if (w > 0.002f && h > 0.002f) {
-                filters.add(
-                    String.format(
-                        Locale.US,
-                        "drawbox=x=iw*%.4f:y=ih*%.4f:w=iw*%.4f:h=ih*%.4f:color=black:t=fill",
-                        x,
-                        y,
-                        w,
-                        h,
-                    ),
-                )
-            }
-        }
         if (roiRect != null && roiRect.size >= 4) {
             val rx = roiRect[0].coerceIn(0f, 0.95f)
             val ry = roiRect[1].coerceIn(0f, 0.95f)
@@ -103,37 +80,16 @@ class FfmpegCameraDecoder(
     }
 
     /**
-     * Decodes a 16×16 grayscale luma grid (256 bytes, with privacy masks painted black first) for ultra-low-CPU
-     * proactive visual scene-change detection (zero LLM tokens while room is static).
+     * Decodes a 16×16 grayscale luma grid (256 bytes) for ultra-low-CPU proactive visual scene-change detection.
      */
     override fun decodeLumaGrid16x16(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask>,
     ): ByteArray? {
         val inputFormat = when (bundle.codecId) {
             MissMediaPacket.CODEC_H265 -> "hevc"
             MissMediaPacket.CODEC_H264 -> "h264"
             else -> return null
         }
-        val filters = ArrayList<String>()
-        for (mask in privacyMasks) {
-            if (mask.rect.size < 4) continue
-            val x = mask.rect[0].coerceIn(0f, 1f)
-            val y = mask.rect[1].coerceIn(0f, 1f)
-            val w = mask.rect[2].coerceIn(0f, 1f - x)
-            val h = mask.rect[3].coerceIn(0f, 1f - y)
-            if (w > 0.002f && h > 0.002f) {
-                filters.add(
-                    String.format(
-                        Locale.US,
-                        "drawbox=x=iw*%.4f:y=ih*%.4f:w=iw*%.4f:h=ih*%.4f:color=black:t=fill",
-                        x, y, w, h,
-                    ),
-                )
-            }
-        }
-        filters.add("scale=16:16:flags=area")
-        filters.add("format=gray")
         val cmd = listOf(
             ffmpegBinary,
             "-hide_banner",
@@ -141,7 +97,7 @@ class FfmpegCameraDecoder(
             "-f", inputFormat,
             "-i", "pipe:0",
             "-frames:v", "1",
-            "-vf", filters.joinToString(","),
+            "-vf", "scale=16:16:flags=area,format=gray",
             "-f", "rawvideo",
             "-pix_fmt", "gray",
             "pipe:1",

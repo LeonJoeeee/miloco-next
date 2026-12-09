@@ -37,8 +37,8 @@
 | **Agent 宿主** | OpenClaw / Hermes Agent 插件 | **自研独立有状态 `ButlerHarness`**，北向预留标准 MCP / A2A |
 | **算力与成本** | 感知与 Agent 主要依赖云端大模型，持续产生 API 费用 | **本地 `Gemma 4 E4B` 多模态 + `128K` `Q8_0` KV + 共享 KV MTP**，支持纯本地零 AI 出网推理，端云模式由端侧门控大幅削减云端调用 |
 | **决策流水线** | 规则/任务引擎 + 云端 Omni 感知 | **零模型声学门控 → 单次 Prefill 通用 `FastQA` 概率路由 → 本地共享 KV 快反 / 独立强复核 / 云端 System-2** |
-| **交互与可解释性** | 管理仪表盘 + 外部聊天窗口“养成” | **1:1 米家风格四栏一体 App**，默认极简对话 + 一键切 5 标签工程台（直看送模脱敏原图、FastQA 概率条与纠偏闭环） |
-| **隐私与安全底线** | 逐机位摄像头开关、云端 Token 记账 | 摄像头默认全关、像素入缓存前 16:9 涂黑、**感知休眠真正停麦熄绿点**且保留 0ms 烟感/燃气硬安防、门锁 Fail-Closed 成年审批 |
+| **交互与可解释性** | 管理仪表盘 + 外部聊天窗口“养成” | **1:1 米家风格四栏一体 App**，默认极简对话 + 一键切 5 标签工程台（直看实际送模画面、FastQA 概率条与纠偏闭环） |
+| **隐私与安全底线** | 逐机位摄像头开关、云端 Token 记账 | 摄像头默认全关、云端看图需显式授权、**感知休眠真正停麦熄绿点**且保留 0ms 烟感/燃气硬安防、门锁 Fail-Closed 成年审批 |
 | **坦诚边界（2.0 领先处）** | 已打通官方本地中枢网关 mTLS 直控、属性推送与官方生态/宠物识别 | 洁净室独立实现，当前通过 MIoT 云端自适应快轮询（4s/15s）+ HA 局域网双驱动；**v6.1.0 已在 Android 端原生跑通小米 `MISS+CS2` + 硬件 `MediaCodec` 抽帧与本地 `mmproj` 视觉查验** |
 
 ---
@@ -121,7 +121,7 @@ miloco-next/
 ├── core-inference/        # 统一原生 Gemma 4 / FastQA / MTP 引擎、进程隔离与弹性云路由
 ├── core-harness/          # 自研有状态 ButlerHarness、FastQA 决策枢纽、记忆与气象
 ├── core-miot/             # 洁净室 MIoT-Spec-v2 云驱动、纯 Kotlin MISS+CS2 与 HA 驱动
-├── core-media-android/    # Android CameraX / AudioRecord 隐私涂黑与零模型声学门控
+├── core-media-android/    # Android CameraX 帧差与 AudioRecord 零模型声学门控
 ├── core-server/           # Ktor HTTP/WS 服务端、自签 TLS 证书钉扎与全路由 RBAC
 ├── server-host/           # Linux/macOS/Windows 无头宿主 + 1:1 米家移动优先 Web UI
 ├── eval/                  # 离线多场景评测矩阵与脱敏飞轮回放器

@@ -1,13 +1,12 @@
 package com.miloco.core.media
 
-import com.miloco.core.domain.PrivacyMask
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class Yuv420FrameConverterTest {
     @Test
-    fun yuv420ToArgbAndLumaGridEnforcePreBufferPrivacyMasks() {
+    fun yuv420ToArgbAndLumaGridDecodeCleanly() {
         val w = 32
         val h = 32
         val yData = ByteArray(w * h) { 210.toByte() } // bright scene
@@ -33,13 +32,6 @@ class Yuv420FrameConverterTest {
         val sampleR = (argb[0] ushr 16) and 0xFF
         assertTrue(sampleR >= 210, "Bright Y=210 neutral UV must decode to bright grayscale pixel, got R=$sampleR")
 
-        // Mask top-left quadrant [0, 0, 0.5, 0.5]
-        val masks = listOf(PrivacyMask(label = "screen", rect = listOf(0f, 0f, 0.5f, 0.5f)))
-        PreBufferPrivacyMasker.maskArgbPixelsInPlace(argb, w, h, masks)
-        assertEquals(0xFF000000.toInt(), argb[0], "Top-left masked pixel must be solid black")
-        assertTrue(((argb[(h - 1) * w + (w - 1)] ushr 16) and 0xFF) >= 210, "Bottom-right unmasked pixel must stay bright")
-
-        // Luma 16x16 grid must zero out masked cells BEFORE averaging
         val grid = Yuv420FrameConverter.yPlaneToLumaGrid16x16(
             yData = yData,
             yRowStride = w,
@@ -48,11 +40,9 @@ class Yuv420FrameConverterTest {
             cropTop = 0,
             cropWidth = w,
             cropHeight = h,
-            privacyMasks = masks,
         )
         assertEquals(256, grid.size)
-        assertEquals(0, grid[0].toInt() and 0xFF, "Masked top-left cell (0,0) must have luma=0")
-        assertEquals(0, grid[7 * 16 + 7].toInt() and 0xFF, "Masked cell (7,7) must have luma=0")
-        assertEquals(210, grid[15 * 16 + 15].toInt() and 0xFF, "Unmasked bottom-right cell (15,15) must preserve luma=210")
+        assertEquals(210, grid[0].toInt() and 0xFF, "Cell (0,0) must preserve luma=210")
+        assertEquals(210, grid[15 * 16 + 15].toInt() and 0xFF, "Cell (15,15) must preserve luma=210")
     }
 }

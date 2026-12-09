@@ -20,7 +20,7 @@ import com.miloco.core.inference.UnifiedNativeInferenceEngine
 import com.miloco.core.server.AiEngineSettingsDto
 import com.miloco.core.server.MilocoHttpServer
 import com.miloco.core.server.MiotBridgeManager
-import com.miloco.core.storage.MaskedKeyframeDiskCache
+import com.miloco.core.storage.KeyframeDiskCache
 import com.miloco.core.storage.MilocoStore
 import java.io.File
 import java.net.Inet4Address
@@ -57,6 +57,7 @@ fun main(args: Array<String>) = runBlocking {
     val dbPath = parsedArgs["db"] ?: System.getenv("MILOCO_DB_PATH")?.trim()?.ifEmpty { null }
         ?: File(defaultDataDir, "miloco.db").absolutePath
     val dbFile = File(dbPath).apply { parentFile?.mkdirs() }
+    // Keep existing evidence addresses and apply the same quota across upgrades.
     val keyframeDir = File(dbFile.parentFile ?: defaultDataDir, "masked_keyframes").apply { mkdirs() }
     val memberRefDir = File(dbFile.parentFile ?: defaultDataDir, "member_refs").apply { mkdirs() }
 
@@ -93,7 +94,7 @@ fun main(args: Array<String>) = runBlocking {
     }
 
     val store = MilocoStore.openFile(dbFile)
-    val keyframeCache = MaskedKeyframeDiskCache(keyframeDir)
+    val keyframeCache = KeyframeDiskCache(keyframeDir)
     val engine = MilocoEngine.createWithMock(store)
     if (initialAdultPin != null && !engine.overview().adultPinConfigured) {
         runCatching { engine.setAdultApprovalPin(newPin = initialAdultPin) }
@@ -285,21 +286,21 @@ fun main(args: Array<String>) = runBlocking {
         },
     )
 
-    // Purge cached evidence JPEGs immediately on privacy mask edits, snapshot resets, or camera removal
-    engine.registerPrivacyMasksListener { camId, _ ->
-        if (camId == MilocoEngine.ALL_CAMERAS_MASK_RESET) {
-            cameraHub.onAllPrivacyMasksReset()
-            keyframeCache.purgeAll()
-        } else {
-            cameraHub.onPrivacyMasksChanged(camId)
-            keyframeCache.purgeCamera(camId)
-        }
-    }
+    // Purge cached evidence JPEGs immediately on camera removal
     engine.registerCameraRemovedListener { camId ->
         cameraHub.onCameraRemoved(camId)
         keyframeCache.purgeCamera(camId)
     }
-    engine.registerPerceptionPausedListener {
+    engine.registerSnapshotImportedListener {
+        keyframeCache.purgeAll()
+        cameraHub.clearStreams()
+        hostScope.launch { cameraHub.syncStreamsWithTopology() }
+    }
+    engine.registerPerceptionPausedListener { paused ->
+        if (paused) {
+            keyframeCache.invalidateInFlightWrites()
+            cameraHub.clearStreams()
+        }
         hostScope.launch {
             runCatching { cameraHub.syncStreamsWithTopology() }
         }
@@ -364,7 +365,7 @@ fun main(args: Array<String>) = runBlocking {
         weatherService = weatherService,
         cameraSource = cameraHub,
         keyframeDiskCache = keyframeCache,
-        frameBytesLookup = { ref -> keyframeCache.readMaskedKeyframe(ref.cameraId, ref.frameId) },
+        frameBytesLookup = { ref -> keyframeCache.readKeyframe(ref.cameraId, ref.frameId) },
         speakerAskHandler = { roomId, text ->
             val res = engine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, strictRoomMatch = false)
             if (res.spoken) {
@@ -523,10 +524,12 @@ fun main(args: Array<String>) = runBlocking {
                 delay(25_000L)
                 while (isActive) {
                     runCatching {
+                        val perceptionGeneration = engine.currentPerceptionGeneration()
                         val enabledCams = engine.worldSummary().topology.cameras.filter { it.enabled && cameraHub.listCameraStatuses().any { s -> s.cameraId == it.id && !s.shutterClosed } }
                         for (cam in enabledCams) {
-                            val maskGenBefore = keyframeCache.currentCameraGeneration(cam.id)
-                            val snap = cameraHub.captureMaskedSnapshot(cam.id)
+                            if (engine.isPerceptionPaused() || perceptionGeneration != engine.currentPerceptionGeneration()) break
+                            val expectedGeneration = keyframeCache.currentCameraGeneration(cam.id)
+                            val snap = cameraHub.captureSnapshot(cam.id)
                             if (snap != null && snap.isNotEmpty()) {
                                 val nowTs = System.currentTimeMillis()
                                 val frameId = "shadow_${cam.id}_$nowTs"
@@ -535,22 +538,22 @@ fun main(args: Array<String>) = runBlocking {
                                     frameId = frameId,
                                     capturedAtMs = nowTs,
                                     salienceScore = 0.5f,
-                                    privacyMasked = true,
                                 )
-                                val retained = keyframeCache.retainMaskedKeyframe(
-                                    mediaRef = shadowRef,
-                                    maskedJpegBytes = snap,
-                                    expectedGeneration = maskGenBefore,
-                                )
-                                if (retained == null) continue
-                                val relPath = shadowRecorder.recordFrame(
-                                    cameraId = cam.id,
-                                    roomId = cam.primaryRoom,
-                                    trigger = "periodic_shadow",
-                                    changedBlocks = 0,
-                                    jpegBytes = snap,
-                                    capturedAtMs = nowTs,
-                                )
+                                val relPath = engine.writeCurrentCameraCapture(cam.id, perceptionGeneration) {
+                                    keyframeCache.retainKeyframe(
+                                        mediaRef = shadowRef,
+                                        jpegBytes = snap,
+                                        expectedGeneration = expectedGeneration,
+                                    ) ?: return@writeCurrentCameraCapture null
+                                    shadowRecorder.recordFrame(
+                                        cameraId = cam.id,
+                                        roomId = cam.primaryRoom,
+                                        trigger = "periodic_shadow",
+                                        changedBlocks = 0,
+                                        jpegBytes = snap,
+                                        capturedAtMs = nowTs,
+                                    )
+                                } ?: continue
                                 val roomLabel = engine.worldSummary().topology.roomName(cam.primaryRoom)
                                 engine.ingestEvent(
                                     com.miloco.core.domain.PerceptEventInput(
@@ -562,6 +565,7 @@ fun main(args: Array<String>) = runBlocking {
                                         summary = "${roomLabel}影子观测定期抓拍(${cam.name}, file=$relPath)",
                                         mediaRef = shadowRef,
                                     ),
+                                    expectedPerceptionGeneration = perceptionGeneration,
                                 )
                                 println("[MilocoShadow] Captured live frame $relPath (${snap.size} bytes) -> room=${cam.primaryRoom}")
                             }
@@ -577,7 +581,7 @@ fun main(args: Array<String>) = runBlocking {
         milocoEngine = engine,
         butlerHarness = butlerHarness,
         miotBridge = miotBridge,
-        frameBytesLookup = { camId, frmId -> keyframeCache.readMaskedKeyframe(camId, frmId) },
+        frameBytesLookup = { camId, frmId -> keyframeCache.readKeyframe(camId, frmId) },
         frameEvictedCheck = { camId, frmId -> keyframeCache.wasEvictedByQuota(camId, frmId) },
         webUiResourceBase = "web",
         webPasscodeSha256 = webPasscodeSha256,
@@ -585,7 +589,7 @@ fun main(args: Array<String>) = runBlocking {
         cameraAccessUpdater = { camId, enabled, audio ->
             cameraHub.updateCameraAccess(camId, enabled, audio)
         },
-        cameraLiveSnapshotProvider = { camId -> cameraHub.captureMaskedSnapshot(camId) },
+        cameraLiveSnapshotProvider = { camId -> cameraHub.captureSnapshot(camId) },
         audioTranscribeHandler = { bytes, _ ->
             val pcm16k = ffmpegDecoder.transcodeAudioToPcm16k(bytes)
                 ?: error("无法解码上传音频")
@@ -630,6 +634,7 @@ fun main(args: Array<String>) = runBlocking {
                 reasoningEffort = effortRef.get(),
                 disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
                 zeroEgress = engine.worldSummary().egressPolicy.zeroEgress,
+                allowKeyframeEgress = engine.worldSummary().egressPolicy.allowKeyframeEgress,
                 asrEngine = if (!legacyCameraAsr && hw?.mtmdAudioReady == true) "gemma4-e4b-mtmd-native-audio" else speechTranscriber.transcriberName,
                 gatewayBaseUrl = curCfg?.baseUrl.orEmpty(),
                 customGatewayConfigured = !savedCustom?.customGatewayBaseUrl.isNullOrBlank(),
@@ -647,6 +652,10 @@ fun main(args: Array<String>) = runBlocking {
             req.zeroEgress?.let { z ->
                 val cur = engine.worldSummary().egressPolicy
                 engine.setEgressPolicy(cur.copy(zeroEgress = z))
+            }
+            req.allowKeyframeEgress?.let { allow ->
+                val cur = engine.worldSummary().egressPolicy
+                engine.setEgressPolicy(cur.copy(allowKeyframeEgress = allow))
             }
             val nextEffort = req.reasoningEffort?.trim()?.lowercase()
                 ?.takeIf { it in setOf("auto", "none", "low", "medium", "high", "xhigh", "max") }
@@ -741,6 +750,7 @@ fun main(args: Array<String>) = runBlocking {
                 reasoningEffort = effortRef.get(),
                 disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
                 zeroEgress = engine.worldSummary().egressPolicy.zeroEgress,
+                allowKeyframeEgress = engine.worldSummary().egressPolicy.allowKeyframeEgress,
                 asrEngine = if (!legacyCameraAsr && hw?.mtmdAudioReady == true) "gemma4-e4b-mtmd-native-audio" else speechTranscriber.transcriberName,
                 gatewayBaseUrl = finalCfg?.baseUrl.orEmpty(),
                 customGatewayConfigured = !nextCustomUrl.isNullOrBlank(),

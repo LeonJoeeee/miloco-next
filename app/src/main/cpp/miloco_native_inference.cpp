@@ -192,12 +192,92 @@ static std::string basename_of(const std::string & p) {
     return (pos == std::string::npos) ? p : p.substr(pos + 1);
 }
 
+// RFC-3629 standard UTF-8 <-> Java UTF-16 conversion helpers.
+// JNI's GetStringUTFChars / NewStringUTF use Modified UTF-8 (CESU-8), which corrupts
+// 4-byte supplementary-plane UTF-8 characters (e.g. Emoji like 🌡️/🔌 -> "ðŸŒ¡️") and
+// triggers JNI CheckJNI aborts on Android ART. Always convert via UTF-16 jchar arrays!
 static std::string jstring_to_std(JNIEnv * env, jstring js) {
     if (!js) return "";
-    const char * cs = env->GetStringUTFChars(js, nullptr);
-    std::string res(cs ? cs : "");
-    if (cs) env->ReleaseStringUTFChars(js, cs);
-    return res;
+    const jsize len = env->GetStringLength(js);
+    if (len <= 0) return "";
+    const jchar * chars = env->GetStringChars(js, nullptr);
+    if (!chars) return "";
+    std::string out;
+    out.reserve(static_cast<size_t>(len) * 3 / 2);
+    for (jsize i = 0; i < len; ++i) {
+        uint32_t cp = chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (i + 1 < len && chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF) {
+                uint32_t lo = chars[++i];
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    env->ReleaseStringChars(js, chars);
+    return out;
+}
+
+static jstring std_to_jstring(JNIEnv * env, const std::string & s) {
+    if (s.empty()) {
+        return env->NewString(nullptr, 0);
+    }
+    std::vector<jchar> utf16;
+    utf16.reserve(s.size());
+    const unsigned char * p = reinterpret_cast<const unsigned char *>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = 0xFFFD;
+        unsigned char b0 = p[i];
+        if (b0 < 0x80) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+            uint32_t v = ((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+            cp = (v >= 0x80) ? v : 0xFFFD;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n &&
+                   (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+            uint32_t v = ((b0 & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+            cp = (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) ? v : 0xFFFD;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n &&
+                   (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+            uint32_t v = ((b0 & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) |
+                         ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+            cp = (v >= 0x10000 && v <= 0x10FFFF) ? v : 0xFFFD;
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000;
+            utf16.push_back(static_cast<jchar>(0xD800 | (cp >> 10)));
+            utf16.push_back(static_cast<jchar>(0xDC00 | (cp & 0x3FF)));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 // Minimal self-contained JSON parser for FastQA question specs:
@@ -2292,7 +2372,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeInitAndProfile
     std::lock_guard<std::mutex> lock(g_state.mu);
     init_backends_locked(jstring_to_std(env, jNativeLibDir));
     std::string prof = build_hardware_profile_json_locked();
-    return env->NewStringUTF(prof.c_str());
+    return std_to_jstring(env, prof);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -2320,7 +2400,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeReloadModelsJs
     reload_sherpa_locked(jstring_to_std(env, jAsrOnnxPath), jstring_to_std(env, jAsrTokensPath));
 
     std::string prof = build_hardware_profile_json_locked();
-    return env->NewStringUTF(prof.c_str());
+    return std_to_jstring(env, prof);
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
@@ -2427,7 +2507,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     std::string media_err;
     if (!extract_media_bitmaps(env, jImageJpegs, jAudioPcm16k, bitmaps, media_err)) {
         std::string res = "{\"ok\":false,\"error\":\"" + json_escape(media_err) + "\"}";
-        return env->NewStringUTF(res.c_str());
+        return std_to_jstring(env, res);
     }
 
     const char * marker = g_state.mtmd_ctx ? mtmd_get_marker(g_state.mtmd_ctx) : mtmd_default_marker();
@@ -2438,7 +2518,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     std::string eval_err;
     if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, eval_err)) {
         std::string res = "{\"ok\":false,\"error\":\"" + json_escape(eval_err) + "\"}";
-        return env->NewStringUTF(res.c_str());
+        return std_to_jstring(env, res);
     }
     auto t_prefill_end = std::chrono::steady_clock::now();
     long prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_prefill_end - t_prefill_start).count();
@@ -2464,7 +2544,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
             if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, retry_err)) {
                 g_state.cached_valid = false;
                 std::string res = "{\"ok\":false,\"error\":\"fallback_prefix_eval_failed\"}";
-                return env->NewStringUTF(res.c_str());
+                return std_to_jstring(env, res);
             }
         }
 
@@ -2477,7 +2557,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
         if (!eval_tokens_chunked(g_state.ctx, probe_toks, base_pos, true, probe_end)) {
             g_state.cached_valid = false;
             std::string res = "{\"ok\":false,\"error\":\"probe_eval_failed\"}";
-            return env->NewStringUTF(res.c_str());
+            return std_to_jstring(env, res);
         }
 
         const float * logits = llama_get_logits_ith(g_state.ctx, -1);
@@ -2599,7 +2679,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     out << "\"accelerator\":\"" << json_escape(g_state.active_accelerator) << "\",";
     out << "\"answers\":" << ans_js.str();
     out << "}";
-    return env->NewStringUTF(out.str().c_str());
+    return std_to_jstring(env, out.str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -2671,7 +2751,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteFromCa
     js << "\"mtpDrafted\":" << res.mtp_drafted << ",";
     js << "\"mtpAccepted\":" << res.mtp_accepted;
     js << "}";
-    return env->NewStringUTF(js.str().c_str());
+    return std_to_jstring(env, js.str());
 }
 
 // Deterministic verification probe: evaluates the exact same ContextBundle + continuation prefix
@@ -2697,7 +2777,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeProbeColdFirst
     std::string media_err;
     if (!extract_media_bitmaps(env, jImageJpegs, jAudioPcm16k, bitmaps, media_err)) {
         std::string res = "{\"ok\":false,\"error\":\"" + json_escape(media_err) + "\"}";
-        return env->NewStringUTF(res.c_str());
+        return std_to_jstring(env, res);
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(g_state.model);
@@ -2712,7 +2792,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeProbeColdFirst
     std::string eval_err;
     if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, eval_err)) {
         std::string res = "{\"ok\":false,\"error\":\"" + json_escape(eval_err) + "\"}";
-        return env->NewStringUTF(res.c_str());
+        return std_to_jstring(env, res);
     }
 
     std::string suffix_text = build_turn_suffix_text(vocab, jstring_to_std(env, jContinuationPrompt));
@@ -2735,7 +2815,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeProbeColdFirst
     snprintf(fbuf, sizeof(fbuf), "%.5f", max_logit);
     std::ostringstream js;
     js << "{\"ok\":true,\"firstTokenId\":" << best_id << ",\"firstTokenLogit\":" << fbuf << "}";
-    return env->NewStringUTF(js.str().c_str());
+    return std_to_jstring(env, js.str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -2954,7 +3034,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
          g_state.pinned_chat_prefix_toks.size(), prefill_ms, res.decode_ms,
          res.generated_tokens, res.toks_per_sec, res.mtp_accepted, res.mtp_drafted);
 
-    return env->NewStringUTF(res.text.c_str());
+    return std_to_jstring(env, res.text);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -2996,5 +3076,5 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeTranscribePcm1
     if (res) destroy_result(res);
     destroy_stream(stream);
 
-    return env->NewStringUTF(text.c_str());
+    return std_to_jstring(env, text);
 }

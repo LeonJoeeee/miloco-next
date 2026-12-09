@@ -31,7 +31,7 @@ class Slice3DualModeAndContextBreakdownTest {
             val engine = MilocoEngine.createWithMock(store)
             val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
 
-            // Ingest a VISION event carrying a masked keyframe BEFORE a text-only chat turn
+            // Ingest a VISION event carrying a keyframe BEFORE a text-only chat turn
             engine.ingestEvent(
                 PerceptEventInput(
                     eventTimeMs = 10_000L,
@@ -44,7 +44,6 @@ class Slice3DualModeAndContextBreakdownTest {
                         cameraId = "cam_living",
                         frameId = "frame_unconsumed_1",
                         capturedAtMs = 10_000L,
-                        privacyMasked = true,
                         salienceScore = 0.8f,
                     ),
                 ),

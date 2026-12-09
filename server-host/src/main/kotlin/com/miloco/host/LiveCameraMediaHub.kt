@@ -9,7 +9,7 @@ import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.server.CameraLiveStatusDto
 import com.miloco.core.server.MiotBridgeManager
 import com.miloco.core.server.MiotMissCameraHub
-import com.miloco.core.storage.MaskedKeyframeDiskCache
+import com.miloco.core.storage.KeyframeDiskCache
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
@@ -33,11 +34,11 @@ class LiveCameraMediaHub(
     private val miotBridge: MiotBridgeManager,
     private val decoder: FfmpegCameraDecoder = FfmpegCameraDecoder(),
     private val transcriber: SpeechTranscriber,
-    private val keyframeCache: MaskedKeyframeDiskCache? = null,
+    private val keyframeCache: KeyframeDiskCache? = null,
     private val enableLegacyCameraAudioAsr: Boolean = false,
     val echoGuard: SpeakerEchoGuard = SpeakerEchoGuard(),
     private val onPassiveConversationReady: suspend () -> Unit = {},
-    private val onProactiveFrameCaptured: (suspend (cameraId: String, roomId: String, changedBlocks: Int, jpegBytes: ByteArray, capturedAtMs: Long) -> Unit)? = null,
+    private val onProactiveFrameCaptured: ((cameraId: String, roomId: String, changedBlocks: Int, jpegBytes: ByteArray, capturedAtMs: Long) -> Unit)? = null,
     private val onVoiceWakeCommand: suspend (roomId: String, cameraId: String, transcript: String) -> Unit,
 ) : CameraSource, Closeable {
     override val sourceName: String = "xiaomi-miss-cs2-hub"
@@ -58,7 +59,7 @@ class LiveCameraMediaHub(
         decoder = decoder,
         keyframeCache = keyframeCache,
         enableCameraAudioStream = enableLegacyCameraAudioAsr,
-        onDecodedCameraAudioPcm16k = { camId, pcm16k -> handleDecodedPcm16k(camId, pcm16k) },
+        onDecodedCameraAudioPcm16k = ::handleDecodedPcm16k,
         onCameraAudioSessionReset = { camId -> audioStates.remove(camId) },
         onProactiveFrameCaptured = onProactiveFrameCaptured,
     )
@@ -74,25 +75,28 @@ class LiveCameraMediaHub(
         audioListening: Boolean,
     ): CameraLiveStatusDto = sharedHub.updateCameraAccess(cameraId, enabled, audioListening)
 
-    fun onPrivacyMasksChanged(cameraId: String) = sharedHub.onPrivacyMasksChanged(cameraId)
-
-    fun onAllPrivacyMasksReset() = sharedHub.onAllPrivacyMasksReset()
-
     fun onCameraRemoved(cameraId: String) {
         audioStates.remove(cameraId)
         sharedHub.onCameraRemoved(cameraId)
     }
 
+    fun clearStreams() {
+        sharedHub.clearStreams()
+        audioStates.clear()
+        passiveDigestJob.getAndSet(null)?.cancel()
+        audioScope.coroutineContext.cancelChildren()
+    }
+
     suspend fun syncStreamsWithTopology() = sharedHub.syncStreamsWithTopology()
 
-    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? =
-        sharedHub.captureMaskedSnapshot(cameraId)
+    override suspend fun captureSnapshot(cameraId: String): ByteArray? =
+        sharedHub.captureSnapshot(cameraId)
 
-    override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
-        sharedHub.captureMaskedRoiSnapshot(cameraId, roiRect)
+    override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
+        sharedHub.captureRoiSnapshot(cameraId, roiRect)
 
-    private fun handleDecodedPcm16k(cameraId: String, pcm16k: ByteArray) {
-        if (closed.get() || !enableLegacyCameraAudioAsr) return
+    private fun handleDecodedPcm16k(cameraId: String, pcm16k: ByteArray, generation: Long) {
+        if (closed.get() || !enableLegacyCameraAudioAsr || generation != engine.currentPerceptionGeneration()) return
         val state = audioStates.computeIfAbsent(cameraId) { CameraAudioPipelineState() }
         val now = System.currentTimeMillis()
         if (echoGuard.isMutedNow(now)) {
@@ -107,23 +111,23 @@ class LiveCameraMediaHub(
         for (utt in utterances) {
             if (!closed.get()) {
                 audioScope.launch {
-                    processSpokenUtterance(cameraId, utt)
+                    processSpokenUtterance(cameraId, utt, generation)
                 }
             }
         }
     }
 
-    private suspend fun processSpokenUtterance(cameraId: String, pcm16k: ByteArray) {
+    private suspend fun processSpokenUtterance(cameraId: String, pcm16k: ByteArray, generation: Long) {
         val capturedEndMs = System.currentTimeMillis()
         val utteranceDurationMs = (pcm16k.size / 32L).coerceAtLeast(0L)
         val utteranceStartedAtMs = (capturedEndMs - utteranceDurationMs).coerceAtMost(capturedEndMs)
-        if (closed.get() || echoGuard.isMutedNow(capturedEndMs)) return
+        if (closed.get() || echoGuard.isMutedNow(capturedEndMs) || generation != engine.currentPerceptionGeneration()) return
         val liveSpecBefore = engine.worldSummary().topology.cameras.firstOrNull { it.id == cameraId }
         if (liveSpecBefore == null || !liveSpecBefore.enabled || liveSpecBefore.audioMuted || engine.isPerceptionPaused()) {
             return
         }
         val transcript = runCatching { transcriber.transcribePcm16k(pcm16k) }.getOrDefault("").trim()
-        if (transcript.length < 2) return
+        if (transcript.length < 2 || generation != engine.currentPerceptionGeneration()) return
         if (echoGuard.isLikelySelfEcho(transcript, utteranceStartedAtMs)) return
 
         val liveWorld = engine.worldSummary()
@@ -162,10 +166,11 @@ class LiveCameraMediaHub(
                         if (followUpWake) put("follow_up_reply", true)
                     },
                 ),
+                expectedPerceptionGeneration = generation,
             )
         }.getOrNull() != null
 
-        if (ingested) {
+        if (ingested && generation == engine.currentPerceptionGeneration()) {
             sharedHub.notifyRoomVoiceActivity(liveSpec.primaryRoom, System.currentTimeMillis())
             if (wokeButler) {
                 passiveDigestJob.getAndSet(null)?.cancel()
@@ -177,7 +182,7 @@ class LiveCameraMediaHub(
                 if (prev == null || !prev.isActive) {
                     val job = audioScope.launch {
                         delay(90_000L)
-                        if (!closed.get() && !engine.isPerceptionPaused()) {
+                        if (!closed.get() && !engine.isPerceptionPaused() && generation == engine.currentPerceptionGeneration()) {
                             runCatching { onPassiveConversationReady() }
                         }
                     }

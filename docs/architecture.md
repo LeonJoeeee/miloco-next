@@ -32,8 +32,8 @@
   2. 把已确认记忆与接管禁令按确定性顺序直接拼进静态 `system` 前缀，**100% 命中大模型 Prefix KV-Cache（几乎零首字延迟与极低输入成本）**，更关键的是**绝不会因为向量相似度漏召回某条安全或接管禁令**；
   3. 数以万计的历史结案归档（`episodes` 与历史观察）直接存入 SQLite（WAL 模式），按 `(room_id, device_id, member_id, time_bucket)` 建索引并配 SQLite 原生零依赖的 **`FTS5` 全文检索表**供 `recall_memory` 工具按需查询——省掉端侧额外加载几百 MB Embedding 模型及云端/本地更换模型时向量维度不兼容的巨坑。
 
-### 4. 视觉感知管线：前置矩形涂黑 + 纯算法块级帧差守门 → 按需抽关键帧直喂 VLM（前期零 ONNX CV）
-- **工程抉择**：前期**不在 APK 内捆绑重型 `ONNX Runtime`（YOLO / ArcFace 人脸识别）**；端侧抽帧仅做轻量级 YUV/Bitmap 隐私矩形涂黑 + 16×16 网格亮度/色度块帧差（L0），配合门磁/毫米波雷达传感器触发，精选 1~4 张显著帧送多模态模型（VLM）；预留 `VisionDetector` 接口供后续按需扩展端侧 NPU 检测插件。
+### 4. 视觉感知管线：纯算法块级帧差守门 → 按需抽关键帧直喂 VLM（前期零 ONNX CV）
+- **工程抉择**：前期**不在 APK 内捆绑重型 `ONNX Runtime`（YOLO / ArcFace 人脸识别）**；端侧抽帧仅做轻量级 YUV/Bitmap 转换与 16×16 网格亮度/色度块帧差（L0），配合门磁/毫米波雷达传感器触发，精选 1~4 张显著帧送多模态模型（VLM）；预留 `VisionDetector` 接口供后续按需扩展端侧 NPU 检测插件。
 - **为什么这么选**：居家摄像头大量画面是背影、逆光、俯视或暗光，纯靠人脸识别极易失效（我们用“手机连家庭 Wi-Fi + 指纹门锁编号 + 进门时间窗”做跨模态身份先验反而准得多），砍掉几百 MB 的 ONNX 权重与各芯片 GPU Delegate 兼容坑能让首包 APK 保持极致轻量（`< 25MB`，不含按需下载的 GGUF 模型）。
 - **相机硬件如实边界**：全屋米家开关/空调/门锁/传感器/音箱纯安卓 100% 直连；因小米未开源安卓版私有相机 P2P 库，开源版安卓主机直接接入**主机手机/平板自身前后置镜头（`CameraX`）+ 标准 RTSP/ONVIF 摄像机**（普通米家私有相机可通过局域网 `go2rtc` 转 RTSP 接入，官方团队 Fork 后直接实现 `CameraSource` 插入内部安卓米家相机 SDK 即可覆盖全系相机）。
 
@@ -57,7 +57,7 @@
 【0. 家庭物理信号源 & 米家中枢底座】
   ├── 米家中枢网关 ──► 100% 确定性硬规则与烟感关阀等硬安防在网关原生 0 延迟执行（物理故障隔离）
   │                    执行结果与硬安防告警通过洁净室 MIoT 驱动 / HA 局域网 WebSocket（官方 Fork 为中枢 mTLS）同步至 Miloco 主机
-  ├── 主机镜头(CameraX) / RTSP 相机 ──► 内存前置隐私涂黑 ──► L0 块级帧差（无帧差仅留内存环缓，绝不写库）
+  ├── 主机镜头(CameraX) / RTSP 相机 ──► L0 块级帧差（无帧差仅留内存环缓，绝不写库）
   ├── 麦克风 / 相机音频 ──► 房间与时段禁录静音门 ──► 能量门 + VAD ──► 本地离线 / 远端语音转写
   ├── 米家设备与传感器 ──► 按属性单调时间戳防乱序倒退 + 精确值去抖 + 量化回执自回声吸附
   └── 到家与在场线索 ──► 家人手机连入家庭 Wi-Fi / NSD 在线探测 + 智能门锁指纹编号
@@ -109,7 +109,7 @@
 | `:core-harness` | **纯 Kotlin/JVM** | **`ButlerHarness` 物理世界管家主循环**、`EpisodeThread` 状态机、`WatchRegistry`、四层 `EpistemicMemory` 管理器、夜间 `DreamingJob`、本机 `RiskRouter` 复核与硬超时降级状态机 |
 | `:core-miot` | **纯 Kotlin/JVM** | 洁净 `MiotHomeDriver`（OAuth2、云端 HTTP、局域网中枢 mTLS、MQTT 实时流、`MiotSpecResolver` 语义属性映射缓存）+ 可选 `HomeAssistantDriver` |
 | `:core-server` | **纯 Kotlin/JVM** | 内嵌 **`Ktor Netty`（`ktor-server-netty`）** 无头服务端（支持 `PKCS12` 密钥库 TLS `sslConnector`；Slice 1–3 未配对前仅绑定 `127.0.0.1`，Slice 4 开启局域网 TLS `18443`）：REST API、增量 WebSocket、QR+SPAKE2 配对与会话 RBAC、一次性高危确认令牌、官方 Kotlin MCP SDK `/mcp`（显式配置 `allowedHosts`/Bearer 非 Cookie 路由放行）、A2A 探活 |
-| `:core-media-android` | **Android Library** | `CameraX` 本机前后镜头抽帧、`Media3/MediaCodec` RTSP 硬解、内存前置隐私矩形涂黑（遮罩变更即清空相机环缓）、`audio_muted` 静音门、16×16 块级帧差、能量门+VAD、保显著帧内存环形缓冲 |
+| `:core-media-android` | **Android Library** | `CameraX` 本机前后镜头抽帧、`Media3/MediaCodec` RTSP 硬解、`audio_muted` 静音门、16×16 块级帧差、能量门+VAD、保显著帧内存环形缓冲 |
 | `:eval` | **纯 Kotlin/JVM CLI** | 冷启动分级场景与难反例集 + 离线回放评测运行器（输出 **6 项硬指标**：`critical_recall`、`false_alarm_rate`、`action_override_rate`[管家动作被接管率]、`override_detection_recall`[人工接管识别率]、`tier2_call_reduction`、`tokens_and_cost_per_day` 及辅助校准 `ece`） |
 | `:app` | **Android Application** | 唯一 `.apk` 壳层（`Application.onCreate()` 按进程名短路隔离 `:inference` 进程）：mDNS 自动主客选角、`HostForegroundService` 保活、`BatteryManager` 三级温控/电量降频、**手机锁竖屏 / 平板横竖屏自适应 Jetpack Compose UI** 与防烧屏纯黑 OLED 常驻看板 |
 
@@ -119,11 +119,11 @@
 
 ### 1. 前置视听隐私流水线与零闪存磨损媒体环缓（`:core-media-android`）
 - **抽帧与硬解**：主机开启 `CameraX`（默认 1 fps，检测到运动升至 2~3 fps）或 `MediaCodec` 硬解局域网 RTSP 关键帧，缩放至分析分辨率（长边 `768px`）以严控内存。
-- **落盘/入缓前硬涂黑（Pre-Buffer Privacy Masking）**：解码得到位图的第一步，立即在内存中把该相机配置的全部 `PrivacyMask` 归一化矩形填充为纯黑像素（`#000000`），并打上不可伪造的 `privacyMasked = true` 标记（`:core-fusion` 与 `EgressGate` 双层强校验 `privacyMasked == true`，未涂黑帧直接抛 `PrivacyGateRejectedException`；**管理员新增或扩大任何 `PrivacyMask` 时立即清空对应相机的内存环形缓冲**，防止旧遮罩历史帧被补看或外发）。
-- **L0 块级帧差减法（保护手机 UFS 闪存寿命）**：将已涂黑帧划分为 `16×16` 亮度均值网格与上一帧比对：
+- **关键帧失效**：移除机位与整家快照导入时清除对应的内存与磁盘帧。缓存代际防止在途抓拍写回，感知休眠暂停实时抓拍并拒绝在途写回。
+- **L0 块级帧差减法（保护手机 UFS 闪存寿命）**：将帧划分为 `16×16` 亮度均值网格与上一帧比对：
   - **无显著变化（帧差 `< 阈值`）**：**仅原地更新内存中的 `PerCameraRingBuffer` 最新帧槽位，绝不往 SQLite `events` 表写任何一行数据**（避免 2 路相机一天产生 20 万次无效 SQLite WAL 刷盘）；该最新静默帧专供“房间有人静坐满 30 分钟”定时巡检或 Tier 2 主动调用 `inspect_camera` 取用。
   - **显著画面变化（帧差 `>= 阈值`）**：将 JPEG 字节存入固定容量内存环形缓冲（每路相机上限 `24` 帧，约 `2~3 MB` RAM，满时优先淘汰 `salienceScore < 0.6` 的旧帧），仅把轻量元数据信封 + `MediaRef(frameId)` 写入 SQLite `EventQueue`。
-- **音频静音门、外发三级显式授权与 VAD**：若当前房间或摄像头处于 `audioMuted = true` 或命中住户设定的静音隐私时段，麦克风/RTSP 音轨直接丢弃不进内存；否则经 RMS 能量门 + 轻量端点检测切出 `1~15 秒` 有效人声片段。外发策略 `EgressPolicy` 显式拆分为三个独立开关：`allowTextStateEgress`（文本状态外发）、`allowKeyframeEgress`（涂黑关键帧外发）与 `allowAudioAsrEgress`（人声切片外发转写，默认关闭走端侧离线 `SpeechTranscriber`，仅住户显式授权才允许走远端 `/v1/audio/transcriptions`；开启 `zeroEgress = true` 纯本地模式时三项强制全部锁定关闭，任何情况下含过热节流均严禁回退远端）。转写完成后以**说话起始物理时刻 `spokenAt` 作为 `eventTime`** 入队。
+- **音频静音门、外发三级显式授权与 VAD**：若当前房间或摄像头处于 `audioMuted = true` 或命中住户设定的静音隐私时段，麦克风/RTSP 音轨直接丢弃不进内存；否则经 RMS 能量门 + 轻量端点检测切出 `1~15 秒` 有效人声片段。外发策略 `EgressPolicy` 显式拆分为三个独立开关：`allowTextStateEgress`（文本状态外发）、`allowKeyframeEgress`（关键帧外发）与 `allowAudioAsrEgress`（人声切片外发转写，默认关闭走端侧离线 `SpeechTranscriber`，仅住户显式授权才允许走远端 `/v1/audio/transcriptions`；开启 `zeroEgress = true` 纯本地模式时三项强制全部锁定关闭，任何情况下含过热节流均严禁回退远端）。转写完成后以**说话起始物理时刻 `spokenAt` 作为 `eventTime`** 入队。
 
 ### 2. 双游标 `EventQueue` SQLite 表结构与连续增量投喂（`:core-storage`）
 常驻守门模型（`GateModel`）在平稳期拦截 85%～95% 无变化巡检；而一旦唤醒管家 Agent，必须保证门禁期间积攒的全部有效铺垫事件按序完整追加进 Agent 的连续长会话：
@@ -168,14 +168,14 @@
   - 提炼压缩点之前所有**未闭环跨时段状态**（如“主卧凌晨 02:40 才熄灯入睡”、“厨房 17:20 开火炖汤仍在保温”、“老人进卫生间时长”）与近 24~48h 关键脉络，确保跨昼夜因果不断档。
 - **第 3 层 · 连续只追加的活体时间线（`Append-Only Live Session Stream`，`0 → 48k` Token 自动 Compaction）**：
   - 每次唤醒将 `(butler_seq .. to_seq]` 去重后的新增物理事件与房间状态变化直接 **Append 追加**到历史会话尾部，Agent 本轮的工具观察、动作决策、`set_watch` 待办也原样留在同一连续消息流中（`48k` Token 足以容纳普通家庭 **1.5～3 整天** 的全部有效事件，每次唤醒前 `95%+` 上下文直接命中 Prefix KV-Cache）；
-  - **图片“过轮瘦身”**：当轮附带的已涂黑关键帧（或纯文本模型经 `VisionDescriber` 转译的客观场景描述），在进入历史轮次后自动瘦身为单句客观文字记录，杜绝历史 base64 撑爆会话。
+  - **图片“过轮瘦身”**：当轮附带的关键帧（或纯文本模型经 `VisionDescriber` 转译的客观场景描述），在进入历史轮次后自动瘦身为单句客观文字记录，杜绝历史 base64 撑爆会话。
 
 ### 2. 标准 Agent 工具集与有界循环（`maxSteps = 8` 安全上限）
 单次唤醒运行标准 Agent 工具调用循环（安全上限 `8` 步防异常死循环，收尾步汇总决策与审计摘要）：
 
 | 工具类别 | 工具签名（强类型编译期 Schema） | 执行语义与安全约束 |
 | :--- | :--- | :--- |
-| **A. 只读主动感知与档案检索**<br>*(同一步内可 `async` 并行执行)* | `inspect_camera(cameraId, roiRect?)`<br>`query_world_state(roomId?, recentMinutes?)`<br>`recall_memory(ftsQuery, roomId?, deviceId?)` | 零物理副作用；`inspect_camera` 从内存环缓或实时流抓最新一帧已涂黑图，单轮最多补看 2 次；`recall_memory` 检索 L2/L3 `FTS5` 长期家庭档案 |
+| **A. 只读主动感知与档案检索**<br>*(同一步内可 `async` 并行执行)* | `inspect_camera(cameraId, roiRect?)`<br>`query_world_state(roomId?, recentMinutes?)`<br>`recall_memory(ftsQuery, roomId?, deviceId?)` | 零物理副作用；`inspect_camera` 从内存环缓或实时流抓最新一帧画面，单轮最多补看 2 次；`recall_memory` 检索 L2/L3 `FTS5` 长期家庭档案 |
 | **B. 记忆写入与物理交互**<br>*(物理控制穿过下方薄拦截器)* | `pin_directive(note, roomId?, expiresAt?)`<br>`propose_memory_candidate(fact, roomId?, deviceId?)`<br>`control_device(deviceId, property, value, reason)`<br>`ask_via_speaker(roomId, shortPrompt)`<br>`notify_owner(severity, title, body)` | `pin_directive` 仅在转达住户显式交代时写入 L1；Agent 自身观察推测一律调 `propose_memory_candidate` 写 L2 候选笔记；`control_device` 穿过工具层薄安全拦截器 |
 | **C. 跨分钟零阻塞挂起与终结** | `set_watch(watchGoal, roomId?, deviceId?, keyword?, checkAfterSecs?, expiresInSecs)`<br>`finish_turn(decision: NO_OP \| ACTED \| WATCHING \| AWAITING_APPROVAL \| ESCALATED, auditSummary)` | `set_watch` 将待办条件落库 `WatchRegistry` 并立刻释放协程；`NO_OP` 为一等公民静默出口 |
 
@@ -241,7 +241,7 @@
    - **搬家身份无缝继承**：主机的 `PKCS12` TLS 身份密钥对（日常在本地由 Keystore 主密钥信封加密存储）与已配对客户端会话表随整家搬家快照一并经用户搬家口令 `AES-256-GCM` 加密迁移至新平板/手机，新主机接管后 `cert_fp` 保持连续，**全家人手机无需重新扫码即可自动无感重连新主机**。
 3. **会话级 RBAC 与高危动作成年人当次核身**：
    - 每个配对客户端会话与外部 MCP Token 均显式绑定 `MemberRole`（`ADMIN` / `MEMBER` / `CHILD` / `GUEST`）：
-     - `ADMIN`：可编辑隐私遮罩、成员名册、导出/导入整家加密快照、设置应用级成年审批 PIN 码及审批高危动作；
+     - `ADMIN`：可管理摄像头授权、编辑成员名册、导出/导入整家加密快照、设置应用级成年审批 PIN 码及审批高危动作；
      - `MEMBER`（成年家庭成员）：日常控家、修改普通记忆；确认 `PendingApproval` 执行开锁/撤防等 `Irreversible` 动作时，**在个人随身私人手机上强制调起 Android `BiometricPrompt` 当次核身；而在客厅公共常驻平板/旧手机看板上（为防止同一平板系统账号录入了儿童指纹），默认禁用系统指纹放行，必须输入应用级独立成年审批 PIN 码或一键转发至家人私人手机确认**；
      - `CHILD` / `GUEST` 及无声纹核身的室内音箱环境语音：**硬性拒绝批准任何 `Irreversible` 动作、拒绝调用 `set_home_note` 篡改永久家庭规则、拒绝读取监控关键帧与完整审计日志**。
 4. **单连接多路复用增量 WebSocket（`/ws?since_seq=...`）**：
@@ -302,8 +302,8 @@
 | **Slice 1 · 纯原生安卓双形态底座、融合心脏与温控保活** | 清理旧跨端原型，立起纯 Kotlin Android Gradle 多模块工程（`:core-domain` / `:core-storage`[`sqlite-bundled`] / `:core-fusion` / `:core-server`[Ktor Netty 仅绑 `127.0.0.1` 回环] / `:app`）；跑通双游标 `EventQueue`、0-Token 融合黑板、Fail-Closed `ActuationGuard`（RBAC + 应用级成年审批 PIN）、精确 `OverrideDetector`、带 `home_epoch` 原子快照、`HostForegroundService`(`connectedDevice`) + `BatteryManager` `>42°C` 温控熔断，以及**手机锁竖屏 + 平板横竖屏自适应 Compose 界面与防烧屏纯黑看板**；在 Linux 宿主机跑通 `./gradlew test` 并打出首个 `app-debug.apk`。 |
 | **Slice 2 · `ButlerHarness` 大脑 + `RiskRouter` + 记忆/Dreaming + MCP + 离线评测** | 完成 `:core-inference`（网关弹性路由器 + 方言抹平）、`:core-harness`（三段式 KV-Cache、`4+1` 步主动感知循环、`set_watch` 挂起续跑、动作前四道关卡与 `action_ledger` 幂等账本、**本机 `RiskRouter` 快轨直通与双阶段 `6s/18s` 超时复核状态机**、四层记忆 `FTS5`、夜间 `DreamingJob`）、官方 Kotlin MCP SDK `/mcp` 3 工具（仅回环/Bearer 鉴权），以及 `:eval` 纯 JVM 离线回放 Benchmark CLI（完整输出 6 项硬指标）。 |
 | **Slice 3 · 接通真实米家全屋设备 + 局域网在场探测（单机主机闭环）** | 完成 `:core-miot`（小米免密扫码 OAuth2、单宅 `homeId` 隔离、`MiotSpecResolver` SQLite 缓存与 Fail-Closed 语义映射、已触发硬安防接入即直通 `RiskRouter` + 支持 `/api/websocket` 局域网实时推送的 `HomeAssistantDriver`）与局域网 Wi-Fi 到家 `ContextSource`；在未开启局域网配对前 Ktor 保持仅绑 `127.0.0.1` 本机且默认锁定一切 `Irreversible` 写操作需本机成年 PIN 确认，安全开启单主机接管真实米家设备 7×24 试运行。 |
-| **Slice 4 · 局域网配对安全与加密搬家 + 本机镜头/RTSP 视听管线** | 开放 `:core-server` 局域网 TLS `18443`（`PKCS12` 密钥库 + `NsdManager` mDNS 自动主客分角 + QR/SPAKE2 原生证书钉扎配对 + 私人手机 `BiometricPrompt` 一次性高危审批令牌 + 继承 `cert_fp` 的 `AES-256-GCM` 整家加密快照搬家），并完成 `:core-media-android`（`CameraX` + `MediaCodec` RTSP、前置涂黑、块级帧差、音频静音门与 VAD→ASR），打通视听传感全模态高危防误报闭环。 |
+| **Slice 4 · 局域网配对安全与加密搬家 + 本机镜头/RTSP 视听管线** | 开放 `:core-server` 局域网 TLS `18443`（`PKCS12` 密钥库 + `NsdManager` mDNS 自动主客分角 + QR/SPAKE2 原生证书钉扎配对 + 私人手机 `BiometricPrompt` 一次性高危审批令牌 + 继承 `cert_fp` 的 `AES-256-GCM` 整家加密快照搬家），并完成 `:core-media-android`（`CameraX` + `MediaCodec` RTSP、块级帧差、音频静音门与 VAD→ASR），打通视听传感全模态高危防误报闭环。 |
 | **Slice 5 · 手机 + 平板多真机协同打磨与真实数据飞轮** | 实机联调“平板横屏/闲置手机作主机 + `K90 Pro Max` 作纯伴随客户端”全链路（锁屏重连增量补齐、跨网 Tailscale/Tunnel 访问、导出即退位防双主切换、沉淀米家规则提案卡片），导出脱敏真实家庭 Episode 扩充 `:eval` 基准集。 |
 | **Slice 6 · 独立 `:inference` 进程隔离推理协议、模型包校验与 Shadow Mode 飞轮** | 完成 Android `:inference` 独立进程 `LocalServerSocket`（同 UID 强校验 + 帧级令牌鉴权 + `Application.onCreate` 进程隔离 + 崩溃自愈监督器）、流式 `SHA-256` 按需模型包校验隔离器（`OnDemandModelPackManager`）与 `NativeInferenceEngineHook`（`llama.cpp` / `Sherpa-ONNX` NDK 挂载缝隙，保持基础 APK `< 50MB` 免捆绑百兆权重）、校准 JEV Logit 特征门禁 Shadow Mode 监控，通过 `:eval` 验证重型调用削减 `>= 90%` 且关键险情零退化。 |
 | **Slice 7 · 骁龙 8 至尊版五代真实 NDK 原生推理引擎（Hexagon NPU + Adreno OpenCL/Vulkan + Sherpa-ONNX）** | 面向红米 K90 Pro Max 等骁龙旗舰交叉编译并打包真实 `llama.cpp` 动态后端（`libggml-hexagon.so` + `libggml-htp-v73..v85.so` + `libggml-opencl.so` + `libggml-vulkan.so` + 全 7 档 `libggml-cpu-android_*.so`）、`Sherpa-ONNX v2.0.3` 与 `libmiloco_native_inference.so`；支持 `Hexagon NPU → Adreno OpenCL → Vulkan → Oryon CPU` 零崩溃自动降级级联、单 GGUF “一鱼两吃”（零生成单步 JEV `"WAKE"/"SLEEP"` Logit + 本地 ChatML Tool-Calling 对话）及 3 档推理路由模式（端云协同 / 纯本地大模型 / 纯云端轻量）与近三个月开源模型一键下载校验热加载。 |
-| **Slice 8 · 经典米家 & 小米风格全量 UI 重构（单机一体机优先）** | 启动即直入单机一体机模式，取消无提示虚假样板间与极客调试术语；采用经典米家浅灰白画布（`#F5F6F8`）+ 圆角浮卡（`#FFFFFF`）+ 米家绿（`#00B578`）+ 小米橙（`#FF6900`），重塑四栏（`首页/米家`、`管家`、`智能`、`我的`）：大白话实时看家英雄卡、米家房间筛选与独立电源键设备瓷砖（弹窗调亮度/温度/音量）、可视化拖拽摄像头隐私涂黑画板、骁龙 NPU/GPU/模型进度条中心及折叠式开发者实验室。 |
+| **Slice 8 · 经典米家 & 小米风格全量 UI 重构（单机一体机优先）** | 启动即直入单机一体机模式，取消无提示虚假样板间与极客调试术语；采用经典米家浅灰白画布（`#F5F6F8`）+ 圆角浮卡（`#FFFFFF`）+ 米家绿（`#00B578`）+ 小米橙（`#FF6900`），重塑四栏（`首页/米家`、`管家`、`智能`、`我的`）：大白话实时看家英雄卡、米家房间筛选与独立电源键设备瓷砖（弹窗调亮度/温度/音量）、骁龙 NPU/GPU/模型进度条中心及折叠式开发者实验室。 |

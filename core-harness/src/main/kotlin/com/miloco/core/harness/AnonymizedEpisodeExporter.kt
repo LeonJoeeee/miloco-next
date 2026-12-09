@@ -6,8 +6,14 @@ import com.miloco.core.domain.Modality
 import com.miloco.core.domain.Salience
 import com.miloco.core.domain.TurnDecision
 import com.miloco.core.fusion.MilocoEngine
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonIgnoreUnknownKeys
+import kotlinx.serialization.json.JsonNames
 
+// Replay datasets may carry event metadata produced by earlier exporters.
+@OptIn(ExperimentalSerializationApi::class)
+@JsonIgnoreUnknownKeys
 @Serializable
 data class SanitizedFlywheelEvent(
     val ingestSeq: Long,
@@ -16,7 +22,8 @@ data class SanitizedFlywheelEvent(
     val modality: Modality,
     val salience: Salience,
     val sanitizedSummary: String,
-    val hadPrivacyMaskedKeyframe: Boolean,
+    @JsonNames("hadPrivacyMaskedKeyframe")
+    val hadKeyframe: Boolean = false,
 )
 
 @Serializable
@@ -137,7 +144,7 @@ object AnonymizedEpisodeExporter {
                     modality = ev.modality,
                     salience = ev.salience,
                     sanitizedSummary = scrubEventSummary(ev.modality, ev.summary),
-                    hadPrivacyMaskedKeyframe = ev.mediaRef?.privacyMasked == true,
+                    hadKeyframe = ev.mediaRef != null,
                 )
             }
             SanitizedFlywheelEpisode(

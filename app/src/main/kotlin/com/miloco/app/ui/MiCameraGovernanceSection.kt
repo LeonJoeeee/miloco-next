@@ -1,6 +1,7 @@
 package com.miloco.app.ui
 
-import androidx.compose.foundation.background
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -19,19 +21,15 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,14 +38,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miloco.core.domain.CameraHealthState
 import com.miloco.core.domain.CameraSpec
 import com.miloco.core.domain.DeviceInfo
-import com.miloco.core.domain.PrivacyMask
-import com.miloco.core.media.AndroidMaskedCameraHub
+import com.miloco.core.media.AndroidCameraHub
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -58,11 +58,11 @@ private val CamFrameTimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH
 /**
  * Clean Xiaomi HyperOS / Material 3 "摄像头与隐私" screen:
  * - Overview separates 3 clear questions:
- *   1. 隐私权限 (Phone foreground camera/mic vs Cloud masked frame egress with explicit opt-in confirmation);
+ *   1. 隐私权限 (phone foreground camera/mic and explicit consent to send frames to the cloud);
  *   2. 家庭摄像头列表 (each camera shows plain-Chinese authorization + actual stream status + mic state, zero raw IDs);
  *   3. 画面存储摘要.
  * - Tapping any camera opens a focused single-camera sheet ordered by resident priority:
- *   Status -> Vision & Mic switches -> Privacy Mask Editor -> Collapsible Connection/Binding -> Destructive Remove.
+ *   Status -> Vision & Mic switches -> Collapsible Connection/Binding -> Destructive Remove.
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -70,7 +70,7 @@ fun MiCameraGovernanceSection(
     cameras: List<CameraSpec>,
     knownRooms: List<Pair<String, String>>, // (roomId, roomName)
     cameraDevices: List<DeviceInfo> = emptyList(),
-    cameraHub: AndroidMaskedCameraHub?,
+    cameraHub: AndroidCameraHub?,
     localSensorsEnabled: Boolean,
     hostMicEnabled: Boolean = false,
     hostMicRoomName: String = "",
@@ -80,13 +80,13 @@ fun MiCameraGovernanceSection(
     cloudServiceLabel: String = "已配置的云端模型",
     keyframeCacheCount: Int,
     keyframeCacheBytes: Long,
+    onTogglePerceptionPaused: (Boolean) -> Unit,
     onToggleLocalSensors: (Boolean) -> Unit,
     onToggleHostMic: (Boolean) -> Unit = {},
     onToggleKeyframeEgress: (Boolean) -> Unit = {},
     onUpsertCamera: (CameraSpec) -> Unit,
     onRemoveCamera: (String) -> Unit,
     onBindSnapshotUrl: (cameraId: String, url: String) -> Unit,
-    onSaveMasks: (cameraId: String, masks: List<PrivacyMask>) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -94,13 +94,11 @@ fun MiCameraGovernanceSection(
     var showAddCameraDialog by remember { mutableStateOf(false) }
     var showCloudEgressConfirm by remember { mutableStateOf(false) }
     var confirmingRemoveCam by remember { mutableStateOf<CameraSpec?>(null) }
-    var previewTick by remember { mutableLongStateOf(0L) }
+    var snapshotUrlRevision by remember { mutableLongStateOf(0L) }
 
     val inspectingCam = cameras.firstOrNull { it.id == inspectingCamId }
     val roomNameMap = remember(knownRooms) { knownRooms.toMap() }
     val enabledCams = remember(cameras) { cameras.filter { it.enabled } }
-    val maskedEnabledCams = remember(enabledCams) { enabledCams.filter { it.privacyMasks.isNotEmpty() } }
-    val unmaskedEnabledCams = remember(enabledCams) { enabledCams.filter { it.privacyMasks.isEmpty() } }
 
     fun describeCameraFrameStatus(cam: CameraSpec, health: CameraHealthState): String {
         val missStatus = com.miloco.app.HostRuntime.cameraLiveStatusLabel(cam.id)
@@ -138,54 +136,29 @@ fun MiCameraGovernanceSection(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "接收服务：$cloudServiceLabel（仅发送单帧画面，不发送声音）。",
+                        text = "将向 $cloudServiceLabel 发送已授权机位的完整单帧画面。此权限仅涵盖画面。",
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = MiColors.TextPrimary,
                     )
-                    if (maskedEnabledCams.isNotEmpty()) {
+                    if (enabledCams.isNotEmpty()) {
                         Text(
-                            text = "已设遮挡（涂黑后发送）：${maskedEnabledCams.joinToString("、") { it.name }}",
+                            text = "已授权机位包括${enabledCams.joinToString("、") { it.name }}。",
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = MiColors.TextSecondary,
                         )
                     }
-                    if (unmaskedEnabledCams.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MiColors.WarnSoft,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "以下机位尚未设置隐私遮挡，开启后将发送完整画面：${unmaskedEnabledCams.joinToString("、") { it.name }}。",
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                color = MiColors.Warn,
-                                modifier = Modifier.padding(12.dp),
-                            )
-                        }
-                    }
                 }
             },
             confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (unmaskedEnabledCams.isNotEmpty()) {
-                        TextButton(
-                            onClick = {
-                                showCloudEgressConfirm = false
-                                inspectingCamId = unmaskedEnabledCams.first().id
-                            },
-                        ) { Text("先设遮挡", color = MiColors.Brand, fontWeight = FontWeight.Medium) }
-                    }
-                    Button(
-                        colors = ButtonDefaults.buttonColors(containerColor = MiColors.Brand, contentColor = MiColors.OnBrand),
-                        onClick = {
-                            onToggleKeyframeEgress(true)
-                            showCloudEgressConfirm = false
-                        },
-                    ) { Text(if (unmaskedEnabledCams.isNotEmpty()) "仍允许发送" else "确认开启") }
-                }
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MiColors.Brand, contentColor = MiColors.OnBrand),
+                    onClick = {
+                        onToggleKeyframeEgress(true)
+                        showCloudEgressConfirm = false
+                    },
+                ) { Text("确认开启") }
             },
             dismissButton = {
                 TextButton(onClick = { showCloudEgressConfirm = false }) { Text("取消") }
@@ -201,7 +174,7 @@ fun MiCameraGovernanceSection(
             title = { Text("移除「${target.name}」？", fontWeight = FontWeight.SemiBold) },
             text = {
                 Text(
-                    "移除后，管家将不再从此摄像头获取画面，已绘制的隐私遮罩配置也会一并清除。",
+                    "移除将停止采集此摄像头的画面，并清理此机位的画面缓存。",
                     fontSize = 14.sp,
                     lineHeight = 21.sp,
                     color = MiColors.TextSecondary,
@@ -324,22 +297,19 @@ fun MiCameraGovernanceSection(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val sheetScrollState = rememberScrollState()
         val health = cameraHub?.cameraHealthState(cam.id, cam) ?: CameraHealthState.OFFLINE_OR_IDLE
-        val registeredUrls = remember(cameraHub, cam.id, previewTick) {
+        val registeredUrls = remember(cameraHub, cam.id, snapshotUrlRevision) {
             cameraHub?.listRegisteredSnapshotUrls().orEmpty()
         }
         var urlDraft by remember(cam.id, registeredUrls) { mutableStateOf(registeredUrls[cam.id].orEmpty()) }
         var promptDraft by remember(cam.id, cam.perceptionPrompt) { mutableStateOf(cam.perceptionPrompt) }
-        var showMaskEditor by remember(cam.id) { mutableStateOf(false) }
         var showConnectionSettings by remember(cam.id) { mutableStateOf(false) }
         var testingCapture by remember(cam.id) { mutableStateOf(false) }
+        val canPreview = cam.enabled && !perceptionPaused && health != CameraHealthState.SHUTTER_SLEEP
+        var capturePreview by remember(cam.id, canPreview) { mutableStateOf<ImageBitmap?>(null) }
 
         val roomLabel = roomNameMap[cam.primaryRoom] ?: cam.primaryRoom
         val streamStatusText = describeCameraFrameStatus(cam, health)
-        val visionSub = when {
-            !cam.enabled -> "关闭后不从此摄像头读取画面"
-            cam.privacyMasks.isEmpty() -> "未设置遮挡，本机可分析完整画面"
-            else -> "已设 ${cam.privacyMasks.size} 处遮挡，本机涂黑后再分析"
-        }
+        val visionSub = if (cam.enabled) "已允许管家分析此摄像头的画面" else "此摄像头的画面接入已关闭"
 
         ModalBottomSheet(
             onDismissRequest = { inspectingCamId = null },
@@ -408,64 +378,7 @@ fun MiCameraGovernanceSection(
                 )
                 MiInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
 
-                // 3. Privacy Mask Canvas Row
-                MiListRow(
-                    title = "设置画面遮挡",
-                    subtitle = if (cam.privacyMasks.isEmpty()) "未设置隐私遮挡区域" else "已设置 ${cam.privacyMasks.size} 处涂黑区域",
-                    trailingText = if (showMaskEditor) "收起" else "编辑",
-                    trailingTextColor = MiColors.Brand,
-                    showChevron = false,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                    onClick = { showMaskEditor = !showMaskEditor },
-                )
-
-                var livePreviewJpeg by remember(cam.id) { mutableStateOf<ByteArray?>(null) }
-                if (showMaskEditor) {
-                    val previewJpeg = livePreviewJpeg
-                        ?: remember(cam.id, previewTick) {
-                            cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id)?.maskedJpegBytes
-                        }
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                        key(cam.id) {
-                            MiPrivacyMaskEditor(
-                                cameraId = cam.id,
-                                cameraName = cam.name,
-                                existingMasks = cam.privacyMasks,
-                                latestPreviewJpeg = previewJpeg,
-                                onRefreshPreview = {
-                                    scope.launch {
-                                        val fresh = runCatching {
-                                            com.miloco.app.HostRuntime.captureLiveCameraSnapshot(cam.id)
-                                        }.getOrNull()
-                                        if (fresh != null && fresh.isNotEmpty()) {
-                                            livePreviewJpeg = fresh
-                                            previewTick += 1L
-                                            onToast("已刷新最新画面（${fresh.size / 1024} KB）")
-                                        } else {
-                                            previewTick += 1L
-                                            onToast(
-                                                if (cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id) != null) {
-                                                    "已刷新最新画面"
-                                                } else {
-                                                    "尚未收到该机位画面，请确认已开启授权且与摄像头在同一局域网"
-                                                },
-                                            )
-                                        }
-                                    }
-                                },
-                                onSaveMasks = { updatedMasks ->
-                                    livePreviewJpeg = null
-                                    onSaveMasks(cam.id, updatedMasks)
-                                    previewTick += 1L
-                                },
-                            )
-                        }
-                    }
-                }
-
-                MiInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
-
-                // 4. Collapsible Connection & Recognition Settings (Physical Binding, Snapshot URL, Test Capture, Notes)
+                // 3. Collapsible connection and recognition settings
                 MiListRow(
                     title = "接入与识别设置",
                     subtitle = if (urlDraft.isNotBlank()) "已配置局域网快照地址" else "配置快照地址、物理联动与画面备注",
@@ -562,11 +475,12 @@ fun MiCameraGovernanceSection(
                                 cam.id.startsWith("cam_miot_") ||
                                 cam.linkedDeviceIds.isNotEmpty()
                             OutlinedButton(
-                                enabled = !testingCapture && canCapture,
+                                enabled = !testingCapture && canCapture && canPreview,
                                 shape = RoundedCornerShape(12.dp),
                                 onClick = {
                                     scope.launch {
                                         testingCapture = true
+                                        capturePreview = null
                                         val bytes = runCatching {
                                             if (urlDraft.isNotBlank()) {
                                                 cameraHub?.testDraftSnapshotUrl(cam.id, urlDraft)
@@ -574,13 +488,11 @@ fun MiCameraGovernanceSection(
                                                 com.miloco.app.HostRuntime.captureLiveCameraSnapshot(cam.id)
                                             }
                                         }.getOrNull()
-                                        if (bytes != null && bytes.isNotEmpty()) {
-                                            livePreviewJpeg = bytes
+                                        capturePreview = bytes?.let {
+                                            BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap()
                                         }
-                                        previewTick += 1L
                                         testingCapture = false
-                                        if (bytes != null && bytes.isNotEmpty()) {
-                                            showMaskEditor = true
+                                        if (bytes != null && capturePreview != null) {
                                             onToast("测试抓拍成功（${bytes.size / 1024} KB）")
                                         } else {
                                             onToast("未能收到有效画面，请确认已开启授权且与摄像头在同一局域网")
@@ -596,15 +508,27 @@ fun MiCameraGovernanceSection(
                                 onClick = {
                                     onBindSnapshotUrl(cam.id, urlDraft)
                                     onUpsertCamera(cam.copy(perceptionPrompt = promptDraft.trim().take(500)))
-                                    previewTick += 1L
+                                    snapshotUrlRevision += 1L
                                 },
                                 modifier = Modifier.weight(1f),
                             ) { Text("保存设置") }
                         }
+
+                        capturePreview?.let { bitmap ->
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = "测试抓拍画面",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(12.dp)),
+                            )
+                        }
                     }
                 }
 
-                // 5. Destructive Action Safely Placed Last (Always available, even for the last camera, with confirmation)
+                // 4. Remove camera
                 Spacer(Modifier.height(10.dp))
                 MiInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
                 Row(
@@ -620,8 +544,21 @@ fun MiCameraGovernanceSection(
         }
     }
 
-    // Main Overview: Separate Phone Sensors vs Home Camera Cloud Permissions clearly!
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        MiGroupCard {
+            MiListRow(
+                title = "全屋感知休眠",
+                subtitle = "暂停后台感知和自动巡检。主动对话和物理安防照常可用。",
+                showChevron = false,
+                trailingContent = {
+                    MiSwitch(
+                        checked = perceptionPaused,
+                        onCheckedChange = onTogglePerceptionPaused,
+                    )
+                },
+            )
+        }
+
         // Group 1: This Phone's Sensors (Separate foreground camera vs runtime ambient mic with honest lifetimes!)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MiSectionLabel("本机传感器")
@@ -657,18 +594,15 @@ fun MiCameraGovernanceSection(
             }
         }
 
-        // Group 2: Home Cameras Cloud Permission (Honest mask disclosure!)
+        // Group 2: Home camera cloud permission
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MiSectionLabel("家庭摄像头的云端权限")
             MiGroupCard {
                 val cloudSub = when {
                     zeroEgress -> "当前为纯本地策略，云端看图已锁定关闭"
-                    !allowKeyframeEgress -> "关闭：所有摄像头画面仅在本机分析"
-                    unmaskedEnabledCams.isEmpty() && maskedEnabledCams.isNotEmpty() ->
-                        "已开启：发送前会涂黑隐私区，不含声音"
-                    unmaskedEnabledCams.isNotEmpty() ->
-                        "已开启：${unmaskedEnabledCams.joinToString("、") { it.name }} 未设遮挡，将发送完整画面"
-                    else -> "已开启：当前尚无已授权机位"
+                    !allowKeyframeEgress -> "已关闭，摄像头画面仅在本机分析"
+                    enabledCams.isNotEmpty() -> "已开启，可向云端发送已授权机位的完整单帧画面"
+                    else -> "已开启，当前尚无已授权机位"
                 }
                 MiListRow(
                     title = "允许向云端发送摄像头画面",

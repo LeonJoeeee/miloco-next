@@ -781,7 +781,7 @@ fun MiEngineeringInspectorSheet(
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         EngKeyValueRow("本地视觉", if (hardwareProfile?.mtmdVisionReady == true) "支持" else "未启用")
-                                        EngKeyValueRow("云端脱敏看图", if (allowKf) "已允许" else "关闭（纯本地）")
+                                        EngKeyValueRow("云端看图", if (allowKf) "已允许" else "关闭（纯本地）")
                                     }
                                     cams.forEach { cam ->
                                         MiInsetDivider(startIndent = 16.dp)
@@ -793,7 +793,7 @@ fun MiEngineeringInspectorSheet(
                                         }
                                         MiListRow(
                                             title = cam.name,
-                                            subtitle = "${resolveRoomDisplayName(cam.primaryRoom, world)} · 遮罩 ${cam.privacyMasks.size} 处 · ${if (cam.audioMuted) "闭麦" else "拾音开"}",
+                                            subtitle = "${resolveRoomDisplayName(cam.primaryRoom, world)} · ${if (cam.audioMuted) "闭麦" else "拾音开"}",
                                             trailingText = trailingLabel,
                                             trailingTextColor = if (cam.enabled && liveHint == "画面正常") MiColors.Brand else MiColors.TextSecondary,
                                             showChevron = false,
@@ -816,17 +816,16 @@ fun MiEngineeringInspectorSheet(
                             item(key = "eyes_evidence") {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     MiSectionLabel(
-                                        text = "脱敏实图证据",
+                                        text = "摄像头画面证据",
                                         trailing = { Text("${evidenceRefs.size} 帧", fontSize = 12.sp, color = MiColors.TextMuted) },
                                     )
                                     MiGroupCard(shape = RoundedCornerShape(16.dp)) {
-                                        val maskFingerprint = world?.topology?.cameras?.map { it.id to it.privacyMasks }
                                         Column(
                                             modifier = Modifier.padding(16.dp),
                                             verticalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             evidenceRefs.forEach { (ep, ref) ->
-                                                val bmp = remember(ref.cameraId, ref.frameId, maskFingerprint, previewRefreshEpoch) {
+                                                val bmp = remember(ref.cameraId, ref.frameId, previewRefreshEpoch) {
                                                     onLoadEvidenceFrame(ref.cameraId, ref.frameId)?.let { bytes ->
                                                         runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
                                                     }
@@ -840,7 +839,7 @@ fun MiEngineeringInspectorSheet(
                                                         )
                                                         Image(
                                                             bitmap = bmp,
-                                                            contentDescription = "脱敏实图证据",
+                                                            contentDescription = "摄像头画面证据",
                                                             contentScale = ContentScale.Crop,
                                                             modifier = Modifier
                                                                 .fillMaxWidth()

@@ -173,7 +173,7 @@ class Slice4PublicToolsAndAuditTest {
                     salience = Salience.URGENT,
                     source = "cam_entryway",
                     summary = "玄关画面变动",
-                    mediaRef = MediaRef("cam_entryway", "kf_parcel_1", nowMs + 1_000L, 0.9f, privacyMasked = true),
+                    mediaRef = MediaRef("cam_entryway", "kf_parcel_1", nowMs + 1_000L, 0.9f),
                 ),
             )!!
             val hits = harness.evaluateSemanticWatchesForEvent(visEv, nowMs = nowMs + 1_000L)
@@ -335,8 +335,8 @@ class Slice4PublicToolsAndAuditTest {
                 fastQaRouter = FastQaDecisionRouter(fakeExec),
                 cameraSource = object : com.miloco.core.domain.CameraSource {
                     override val sourceName: String = "fake-cam"
-                    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray = byteArrayOf(1, 2, 3, 4)
-                    override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray = byteArrayOf(1, 2, 3, 4)
+                    override suspend fun captureSnapshot(cameraId: String): ByteArray = byteArrayOf(1, 2, 3, 4)
+                    override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray = byteArrayOf(1, 2, 3, 4)
                 },
             )
             engine.ingestAmbientAudioSegment(

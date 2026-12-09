@@ -1,6 +1,5 @@
 package com.miloco.core.miot
 
-import com.miloco.core.domain.PrivacyMask
 import java.io.Closeable
 
 /**
@@ -15,14 +14,10 @@ interface CameraOpusStreamDecoder : Closeable {
  * Cross-platform H.265/H.264 Annex-B keyframe decoder contract shared by:
  * - Linux / macOS / Windows `:server-host` (`FfmpegCameraDecoder`), and
  * - Android `:app` / `:core-media-android` (`AndroidMediaCodecKeyframeDecoder`).
- *
- * Implementations MUST enforce solid-black `privacyMasks` strictly BEFORE ROI cropping, JPEG encoding,
- * or 16x16 luma grid sampling so masked regions never leak into buffers or VLM inputs.
  */
 interface CameraKeyframeDecoder {
     fun decodeKeyframeToJpeg(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask> = emptyList(),
         roiRect: List<Float>? = null,
         maxWidth: Int = 1280,
         jpegQuality: Int = 5,
@@ -30,7 +25,6 @@ interface CameraKeyframeDecoder {
 
     fun decodeLumaGrid16x16(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask> = emptyList(),
     ): ByteArray?
 
     fun openOpusStreamDecoder(

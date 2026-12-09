@@ -3,7 +3,6 @@ package com.miloco.core.media
 import com.miloco.core.domain.MediaRef
 import com.miloco.core.domain.Modality
 import com.miloco.core.domain.PerceptEventInput
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.domain.Salience
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -20,52 +19,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Pre-buffer `#000000` solid-black rectangle privacy masker (`docs/architecture.md` §1.4 & §3.3.1).
- * Must execute on raw pixels BEFORE JPEG encoding, RAM ring-buffer storage, SQLite WAL, or VLM egress.
+ * Local ROI cropper (`inspect_camera(cameraId, roiRect)`).
  */
-object PreBufferPrivacyMasker {
-    private const val SOLID_BLACK_ARGB: Int = -0x1000000 // 0xFF000000
-
-    fun maskArgbPixelsInPlace(
-        argbPixels: IntArray,
-        width: Int,
-        height: Int,
-        masks: List<PrivacyMask>,
-    ): Int {
-        require(width > 0 && height > 0 && argbPixels.size >= width * height) {
-            "Invalid frame dimensions ${width}x$height for buffer size ${argbPixels.size}"
-        }
-        var maskedPixels = 0
-        for (mask in masks) {
-            if (mask.rect.size < 4) continue
-            val nx = mask.rect[0].coerceIn(0f, 1f)
-            val ny = mask.rect[1].coerceIn(0f, 1f)
-            val nw = mask.rect[2].coerceIn(0f, 1f - nx)
-            val nh = mask.rect[3].coerceIn(0f, 1f - ny)
-            if (nw <= 0f || nh <= 0f) continue
-
-            val x0 = (nx * width).toInt().coerceIn(0, width)
-            val y0 = (ny * height).toInt().coerceIn(0, height)
-            val x1 = ((nx + nw) * width).roundToInt().coerceIn(x0, width)
-            val y1 = ((ny + nh) * height).roundToInt().coerceIn(y0, height)
-
-            for (y in y0 until y1) {
-                val rowOffset = y * width
-                for (x in x0 until x1) {
-                    argbPixels[rowOffset + x] = SOLID_BLACK_ARGB
-                    maskedPixels += 1
-                }
-            }
-        }
-        return maskedPixels
-    }
-}
-
-/**
- * Privacy-safe local ROI cropper (`inspect_camera(cameraId, roiRect)`):
- * ALWAYS operates on already `#000000` masked pixels so zooming into any region can NEVER leak a masked pixel!
- */
-object MaskedRoiCropper {
+object RoiCropper {
     data class CroppedFrame(
         val argbPixels: IntArray,
         val width: Int,
@@ -73,13 +29,13 @@ object MaskedRoiCropper {
         val clampedRect: List<Float>,
     )
 
-    fun cropMaskedArgb(
-        maskedArgbPixels: IntArray,
+    fun cropArgb(
+        argbPixels: IntArray,
         width: Int,
         height: Int,
         roiRect: List<Float>,
     ): CroppedFrame {
-        require(width > 0 && height > 0 && maskedArgbPixels.size >= width * height) {
+        require(width > 0 && height > 0 && argbPixels.size >= width * height) {
             "Invalid frame dimensions ${width}x$height"
         }
         require(roiRect.size >= 4) { "roiRect 必须包含 [x, y, w, h] 4 个归一化坐标" }
@@ -97,7 +53,7 @@ object MaskedRoiCropper {
 
         val out = IntArray(cw * ch)
         for (ry in 0 until ch) {
-            System.arraycopy(maskedArgbPixels, (y0 + ry) * width + x0, out, ry * cw, cw)
+            System.arraycopy(argbPixels, (y0 + ry) * width + x0, out, ry * cw, cw)
         }
         return CroppedFrame(
             argbPixels = out,
@@ -108,34 +64,31 @@ object MaskedRoiCropper {
     }
 }
 
-data class MaskedFrameEntry(
+data class FrameEntry(
     val mediaRef: MediaRef,
-    val maskedJpegBytes: ByteArray,
+    val jpegBytes: ByteArray,
 )
 
 /**
- * Bounded per-camera RAM ring buffer of already-masked JPEG keyframes (`24` frames/camera).
+ * Bounded per-camera RAM ring buffer of JPEG keyframes (`24` frames/camera).
  * Static/low-diff frames live ONLY here in RAM and NEVER hit SQLite WAL (`STATE.md` `[DEAD END]` #4).
  */
-class MaskedFrameRingBuffer(
+class FrameRingBuffer(
     private val maxFramesPerCamera: Int = 24,
 ) {
-    private val buffers = ConcurrentHashMap<String, ArrayDeque<MaskedFrameEntry>>()
+    private val buffers = ConcurrentHashMap<String, ArrayDeque<FrameEntry>>()
 
-    fun pushMaskedFrame(mediaRef: MediaRef, maskedJpegBytes: ByteArray) {
-        require(mediaRef.privacyMasked) {
-            "Privacy gate violation: refused to buffer unmasked frame '${mediaRef.frameId}' for '${mediaRef.cameraId}'"
-        }
+    fun pushFrame(mediaRef: MediaRef, jpegBytes: ByteArray) {
         val deque = buffers.getOrPut(mediaRef.cameraId) { ArrayDeque(maxFramesPerCamera + 1) }
         synchronized(deque) {
             while (deque.size >= maxFramesPerCamera) {
                 deque.pollFirst()
             }
-            deque.addLast(MaskedFrameEntry(mediaRef, maskedJpegBytes))
+            deque.addLast(FrameEntry(mediaRef, jpegBytes))
         }
     }
 
-    fun latestForCamera(cameraId: String): MaskedFrameEntry? {
+    fun latestForCamera(cameraId: String): FrameEntry? {
         val deque = buffers[cameraId] ?: return null
         return synchronized(deque) { deque.peekLast() }
     }
@@ -143,16 +96,13 @@ class MaskedFrameRingBuffer(
     fun findFrameBytes(cameraId: String, frameId: String): ByteArray? {
         val deque = buffers[cameraId] ?: return null
         return synchronized(deque) {
-            deque.firstOrNull { it.mediaRef.frameId == frameId }?.maskedJpegBytes
+            deque.firstOrNull { it.mediaRef.frameId == frameId }?.jpegBytes
         }
     }
 
     fun findFrameBytesByRef(ref: MediaRef): ByteArray? = findFrameBytes(ref.cameraId, ref.frameId)
 
-    /**
-     * Immediately purges a camera's RAM ring buffer when `PrivacyMask` bounds are updated,
-     * ensuring frames masked under narrower old bounds can never be read or sent to VLM.
-     */
+    /** Drops all buffered frames for this camera. */
     fun purgeCamera(cameraId: String) {
         buffers.remove(cameraId)?.let { deque ->
             synchronized(deque) { deque.clear() }
@@ -173,7 +123,7 @@ class MaskedFrameRingBuffer(
 }
 
 sealed interface FrameGateOutcome {
-    /** Zero/low block diff or filtered global light switch: stored ONLY in `MaskedFrameRingBuffer` RAM; zero SQLite WAL writes! */
+    /** Zero/low block diff or filtered global light switch: stored ONLY in `FrameRingBuffer` RAM; zero SQLite WAL writes! */
     data class BufferedInRamOnly(
         val mediaRef: MediaRef,
         val changedBlockRatio: Float,
@@ -198,26 +148,26 @@ private data class BlockDiffStats(
 )
 
 /**
- * L0 Visual Pre-Masking + `16x16` Block Luminance Frame-Diff Pipeline (`docs/architecture.md` §1.4):
- * - Enforces pre-buffer `#000000` solid-black masking with atomic `maskEpoch` race protection;
+ * L0 `16x16` Block Luminance Frame-Diff Pipeline (`docs/architecture.md` §1.4):
+ * - Rejects stale in-flight frames after camera removal, pause, or snapshot import;
  * - Filters uniform whole-room light-switch luminance jumps (`LIGHT_SWITCH_GLOBAL_LUMA`) without waking Butler;
  * - Maintains per-camera visual motion hold hysteresis (`motionHoldDurationMs`) to avoid flicker oscillation.
  */
 class VisionFrameGatePipeline(
-    val ringBuffer: MaskedFrameRingBuffer = MaskedFrameRingBuffer(),
+    val ringBuffer: FrameRingBuffer = FrameRingBuffer(),
     private val gridSize: Int = 16,
     private val perBlockLumaDeltaThreshold: Int = 14,
     private val changedBlocksFractionThreshold: Float = 0.05f,
     private val motionHoldDurationMs: Long = 8_000L,
 ) {
     private val previousGrids = ConcurrentHashMap<String, IntArray>()
-    private val maskEpochByCamera = ConcurrentHashMap<String, AtomicLong>()
-    private val globalMaskEpoch = AtomicLong(0L)
+    private val generationByCamera = ConcurrentHashMap<String, AtomicLong>()
+    private val globalGeneration = AtomicLong(0L)
     private val lastMotionActiveAtMs = ConcurrentHashMap<String, Long>()
-    private val maskCommitLock = Any()
+    private val frameCommitLock = Any()
 
-    fun currentMaskEpoch(cameraId: String): Long =
-        globalMaskEpoch.get() + maskEpochByCamera.computeIfAbsent(cameraId) { AtomicLong(0L) }.get()
+    fun currentCameraGeneration(cameraId: String): Long =
+        globalGeneration.get() + generationByCamera.computeIfAbsent(cameraId) { AtomicLong(0L) }.get()
 
     fun isMotionHoldActive(cameraId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
         val prev = lastMotionActiveAtMs[cameraId] ?: return false
@@ -242,8 +192,8 @@ class VisionFrameGatePipeline(
     }
 
     fun clearCameraBaseline(cameraId: String) {
-        synchronized(maskCommitLock) {
-            maskEpochByCamera.computeIfAbsent(cameraId) { AtomicLong(0L) }.incrementAndGet()
+        synchronized(frameCommitLock) {
+            generationByCamera.computeIfAbsent(cameraId) { AtomicLong(0L) }.incrementAndGet()
             previousGrids.remove(cameraId)
             lastMotionActiveAtMs.remove(cameraId)
             ringBuffer.purgeCamera(cameraId)
@@ -251,8 +201,8 @@ class VisionFrameGatePipeline(
     }
 
     fun clearAllBaselines() {
-        synchronized(maskCommitLock) {
-            globalMaskEpoch.incrementAndGet()
+        synchronized(frameCommitLock) {
+            globalGeneration.incrementAndGet()
             previousGrids.clear()
             lastMotionActiveAtMs.clear()
             ringBuffer.purgeAll()
@@ -265,40 +215,32 @@ class VisionFrameGatePipeline(
         argbPixels: IntArray,
         width: Int,
         height: Int,
-        masks: List<PrivacyMask>,
         capturedAtMs: Long = System.currentTimeMillis(),
         frameId: String = "frm_${capturedAtMs}_${UUID.randomUUID().toString().take(6)}",
-        expectedMaskEpoch: Long? = null,
+        expectedGeneration: Long? = null,
         jpegEncoder: (IntArray, Int, Int) -> ByteArray,
     ): FrameGateOutcome {
-        // 1. MANDATORY pre-buffer solid-black privacy masking BEFORE JPEG encoding or diffing!
-        PreBufferPrivacyMasker.maskArgbPixelsInPlace(argbPixels, width, height, masks)
-        val maskedJpeg = jpegEncoder(argbPixels, width, height)
+        val jpegBytes = jpegEncoder(argbPixels, width, height)
+        val currentGrid = computeBlockLuminanceGrid(argbPixels, width, height)
 
-        // 2. Compute 16x16 block Rec.601 luminance grid excluding masked pixels
-        val currentGrid = computeBlockLuminanceGrid(argbPixels, width, height, masks)
-
-        // 3. Atomically verify privacy-mask epoch BEFORE updating baseline or publishing to RAM ring buffer,
-        //    so frames masked under a superseded mask set can NEVER re-enter the ring buffer after purge!
         var changedRatio = 0f
         var diffStats = BlockDiffStats(0f, 0f, 0.0, 0.0, 0)
         var prevGrid: IntArray? = null
-        val staleMaskDrop: Boolean
+        val staleDrop: Boolean
         val mediaRef: MediaRef
-        synchronized(maskCommitLock) {
-            val liveEpoch = currentMaskEpoch(cameraId)
-            if (expectedMaskEpoch != null && liveEpoch != expectedMaskEpoch) {
-                staleMaskDrop = true
+        synchronized(frameCommitLock) {
+            val liveGeneration = currentCameraGeneration(cameraId)
+            if (expectedGeneration != null && liveGeneration != expectedGeneration) {
+                staleDrop = true
                 mediaRef = MediaRef(
                     cameraId = cameraId,
                     frameId = frameId,
                     capturedAtMs = capturedAtMs,
                     salienceScore = 0f,
-                    privacyMasked = true,
-                    captionHint = "隐私遮罩已更新，已丢弃旧帧",
+                    captionHint = "缓存已重置，已丢弃旧帧",
                 )
             } else {
-                staleMaskDrop = false
+                staleDrop = false
                 prevGrid = previousGrids.put(cameraId, currentGrid)
                 if (prevGrid != null) {
                     diffStats = computeBlockDiffStats(prevGrid!!, currentGrid)
@@ -309,19 +251,18 @@ class VisionFrameGatePipeline(
                     frameId = frameId,
                     capturedAtMs = capturedAtMs,
                     salienceScore = changedRatio.coerceIn(0f, 1f),
-                    privacyMasked = true,
-                    captionHint = "已前置涂黑关键帧 (16x16 块帧差 ${(changedRatio * 100).roundToInt()}%)",
+                    captionHint = "显著关键帧 (16x16 块帧差 ${(changedRatio * 100).roundToInt()}%)",
                 )
-                ringBuffer.pushMaskedFrame(mediaRef, maskedJpeg)
+                ringBuffer.pushFrame(mediaRef, jpegBytes)
             }
         }
 
-        if (staleMaskDrop || prevGrid == null || changedRatio < changedBlocksFractionThreshold) {
+        if (staleDrop || prevGrid == null || changedRatio < changedBlocksFractionThreshold) {
             return FrameGateOutcome.BufferedInRamOnly(mediaRef = mediaRef, changedBlockRatio = changedRatio)
         }
 
         // Light-switch global luminance jump filter:
-        // When a ceiling light turns on/off, almost every unmasked block shifts in the SAME direction with low spatial variance!
+        // When a ceiling light turns on/off, almost every block shifts in the SAME direction with low spatial variance!
         val isUniformLightSwitch = diffStats.validBlocks >= 16 &&
             diffStats.changedRatio >= 0.72f &&
             diffStats.sameSignFraction >= 0.88f &&
@@ -344,7 +285,7 @@ class VisionFrameGatePipeline(
             modality = Modality.VISION,
             salience = Salience.URGENT,
             source = cameraId,
-            summary = "摄像头 $cameraId 检测到画面显著变化（块级帧差 ${(changedRatio * 100).roundToInt()}%，已完成前置隐私涂黑）",
+            summary = "摄像头 $cameraId 检测到画面显著变化（块级帧差 ${(changedRatio * 100).roundToInt()}%）",
             payload = buildJsonObject {
                 put("camera_id", cameraId)
                 put("changed_block_ratio", changedRatio)
@@ -364,7 +305,6 @@ class VisionFrameGatePipeline(
         argbPixels: IntArray,
         width: Int,
         height: Int,
-        masks: List<PrivacyMask>,
     ): IntArray {
         val grid = IntArray(gridSize * gridSize) { -1 }
         for (by in 0 until gridSize) {
@@ -373,12 +313,6 @@ class VisionFrameGatePipeline(
             for (bx in 0 until gridSize) {
                 val x0 = (bx * width) / gridSize
                 val x1 = ((bx + 1) * width) / gridSize
-                val cx = (x0 + x1) / (2f * width)
-                val cy = (y0 + y1) / (2f * height)
-                if (isPointInsideAnyMask(cx, cy, masks)) {
-                    grid[by * gridSize + bx] = -1
-                    continue
-                }
                 var sumLuma = 0L
                 var count = 0
                 for (y in y0 until y1) {
@@ -427,18 +361,6 @@ class VisionFrameGatePipeline(
             deltaStdDev = sqrt(variance),
             validBlocks = validBlocks,
         )
-    }
-
-    private fun isPointInsideAnyMask(nx: Float, ny: Float, masks: List<PrivacyMask>): Boolean {
-        for (m in masks) {
-            if (m.rect.size < 4) continue
-            val mx = m.rect[0]
-            val my = m.rect[1]
-            val mw = m.rect[2]
-            val mh = m.rect[3]
-            if (nx >= mx && nx <= mx + mw && ny >= my && ny <= my + mh) return true
-        }
-        return false
     }
 }
 

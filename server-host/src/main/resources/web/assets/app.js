@@ -37,7 +37,7 @@ const SLASH_COMMANDS = [
   { cmd: '/mind', aliases: ['/心智', '/认知'], desc: '打开工程模式「心智状态」实时认知板', local: true },
   { cmd: '/cameras', aliases: ['/摄像头', '/画面'], desc: '打开工程模式「视觉机位」实时 MJPEG 视频流', local: true },
   { cmd: '/memory', aliases: ['/记忆', '/家规'], desc: '打开「管家记忆中心」管理家规与习惯', local: true },
-  { cmd: '/privacy', aliases: ['/隐私', '/遮罩'], desc: '打开「隐私遮罩与感知休眠」控制面板', local: true },
+  { cmd: '/privacy', aliases: ['/隐私', '/休眠', '/感知休眠'], desc: '打开「感知休眠」控制面板', local: true },
   { cmd: '/help', aliases: ['/帮助', '/?'], desc: '列出全部快捷斜杠命令（不消耗模型 Token）', local: true },
 ];
 
@@ -1030,7 +1030,7 @@ function runLocalSlashCommand(canonicalCmd, rawText = canonicalCmd) {
       openMemoryCenterSheet();
       return true;
     case '/privacy':
-      openPrivacyAndMaskSheet();
+      openPerceptionPauseSheet();
       return true;
     case '/help': {
       const lines = SLASH_COMMANDS.map(c => `- \`${c.cmd}\` — ${c.desc}`).join('\n');
@@ -1315,7 +1315,6 @@ function renderEngineeringBody(forceRebuildEyes = false) {
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button type="button" class="eng-mini-btn" data-mjpeg-toggle="${esc(c.cameraId)}">${paused ? '恢复流' : '暂停流'}</button>
                 <button type="button" class="eng-mini-btn" data-snap-zoom="${esc(snapUrl)}" data-snap-name="${esc(c.name)}">抓拍放大</button>
-                <button type="button" class="eng-mini-btn" data-edit-mask="${esc(c.cameraId)}">隐私遮罩</button>
               </div>
               <div style="display:flex;gap:6px">
                 <button type="button" class="eng-mini-btn ${c.audioListening ? 'active' : ''}" data-eye-aud="${esc(c.cameraId)}" data-eye-aud-cur="${c.audioListening ? '1' : '0'}">${c.audioListening ? '拾音开' : '拾音关'}</button>
@@ -1368,9 +1367,6 @@ function renderEngineeringBody(forceRebuildEyes = false) {
         const base = btn.dataset.snapZoom.split('?')[0];
         openLightbox(`${base}?t=${Date.now()}`, `${btn.dataset.snapName} 实时抓拍`);
       });
-    });
-    body.querySelectorAll('[data-edit-mask]').forEach(btn => {
-      btn.addEventListener('click', () => openPrivacyAndMaskSheet(btn.dataset.editMask));
     });
     body.querySelectorAll('[data-eye-enable]').forEach(btn => {
       btn.addEventListener('click', async () => {
@@ -2018,7 +2014,7 @@ function openDeviceDetailSheet(dev) {
     return;
   }
 
-  // 2. Camera live MJPEG preview + quick enable/mic + privacy mask sheet
+  // 2. Camera live MJPEG preview and vision/mic controls
   if (dev.category === 'CAMERA') {
     const cam = (state.camerasLive || []).find(c => c.did === dev.id);
     if (!cam) return;
@@ -2042,10 +2038,6 @@ function openDeviceDetailSheet(dev) {
           <div class="group-row-main"><div class="group-row-title">开启听觉拾音（耳）</div><div class="group-row-sub">${cam.enabled ? '本地离线 VAD + SenseVoice 实时转写与「管家」唤醒' : '需先开启上方「接入视觉画面」后方可启用拾音'}</div></div>
           <button type="button" id="shCamAudSw" class="mi-switch ${cam.enabled && cam.audioListening ? 'on' : ''}" ${cam.enabled ? '' : 'disabled'}></button>
         </div>
-        <button type="button" class="group-row group-row-btn" id="shCamMaskBtn">
-          <div class="group-row-main"><div class="group-row-title">配置前置隐私遮罩</div><div class="group-row-sub">在送入大模型前本地永久涂黑床铺/屏幕/保险柜区域</div></div>
-          <span class="group-row-chevron">›</span>
-        </button>
       </div>
     `;
     openSheet(cam.name, html, (el) => {
@@ -2056,7 +2048,6 @@ function openDeviceDetailSheet(dev) {
         if (ph) ph.hidden = false;
       });
       img?.addEventListener('click', () => openLightbox(`${snapUrl.split('?')[0]}?t=${Date.now()}`, `${cam.name} 实时抓拍`));
-      el.querySelector('#shCamMaskBtn')?.addEventListener('click', () => openPrivacyAndMaskSheet(cam.cameraId));
       const applyAccess = async (en, aud) => {
         try {
           await apiJson(`/api/cameras/${encodeURIComponent(cam.cameraId)}/access`, {
@@ -2572,10 +2563,10 @@ function renderMineView() {
         </div>
         <span class="group-row-chevron">›</span>
       </button>
-      <button type="button" class="group-row group-row-btn" id="mineOpenPrivacyBtn">
+      <button type="button" class="group-row group-row-btn" id="mineOpenPerceptionPauseBtn">
         <div class="group-row-main">
-          <div class="group-row-title">隐私遮罩与感知休眠</div>
-          <div class="group-row-sub">${pausedPerception ? '当前已开启全屋感知休眠（停止主动视觉与巡检）' : '配置各机位前置涂黑隐私遮罩，或一键暂停主动感知'}</div>
+          <div class="group-row-title">全屋感知休眠</div>
+          <div class="group-row-sub">${pausedPerception ? '当前已开启全屋感知休眠（停止主动视觉与巡检）' : '一键暂停后台主动视觉与巡检，物理安防硬告警不受影响'}</div>
         </div>
         <span class="group-row-chevron">›</span>
       </button>
@@ -2614,6 +2605,10 @@ function renderMineView() {
       <div class="group-row">
         <div class="group-row-main"><div class="group-row-title">纯本地零出网总闸</div><div class="group-row-sub">开启后阻断所有云端 LLM、参考照外发与室外天气请求</div></div>
         <button type="button" id="zeroEgressSw" class="mi-switch ${ai.zeroEgress ? 'on' : ''}"></button>
+      </div>
+      <div class="group-row">
+        <div class="group-row-main"><div class="group-row-title">允许云端看图授权</div><div class="group-row-sub">关闭零出网且使用云端视觉模型时，允许发送摄像头关键帧画面</div></div>
+        <button type="button" id="allowKeyframeEgressSw" class="mi-switch ${ai.allowKeyframeEgress ? 'on' : ''}"></button>
       </div>
     </div>
 
@@ -2699,6 +2694,7 @@ function renderMineView() {
   el.querySelectorAll('[data-effort]').forEach(b => b.addEventListener('click', () => patchAi({ reasoningEffort: b.dataset.effort })));
   el.querySelectorAll('[data-sens]').forEach(b => b.addEventListener('click', () => patchAi({ disturbanceSensitivity: b.dataset.sens })));
   el.querySelector('#zeroEgressSw')?.addEventListener('click', () => patchAi({ zeroEgress: !ai.zeroEgress }));
+  el.querySelector('#allowKeyframeEgressSw')?.addEventListener('click', () => patchAi({ allowKeyframeEgress: !ai.allowKeyframeEgress }));
   el.querySelector('#mineRefreshWeatherBtn')?.addEventListener('click', async () => {
     showToast('正在刷新天气…');
     await refreshWeather(true);
@@ -2721,11 +2717,11 @@ function renderMineView() {
   el.querySelector('#mineQrBtn')?.addEventListener('click', openXiaomiQrSheet);
   el.querySelector('#mineOpenProfileBtn')?.addEventListener('click', openHouseholdProfileSheet);
   el.querySelector('#mineOpenMemoryBtn')?.addEventListener('click', openMemoryCenterSheet);
-  el.querySelector('#mineOpenPrivacyBtn')?.addEventListener('click', () => openPrivacyAndMaskSheet());
+  el.querySelector('#mineOpenPerceptionPauseBtn')?.addEventListener('click', openPerceptionPauseSheet);
   el.querySelector('#mineOpenGatewayBtn')?.addEventListener('click', openCustomGatewaySheet);
 }
 
-// ---------------- v5 Management Drawers: Family Profile + Portraits, Memories, Privacy Masks, Custom Gateway ----------------
+// ---------------- Management Drawers ----------------
 async function openHouseholdProfileSheet() {
   try { state.profile = await apiJson('/api/profile'); } catch (_) {}
   const p = state.profile || { members: [] };
@@ -2963,119 +2959,32 @@ async function openMemoryCenterSheet() {
   });
 }
 
-async function openPrivacyAndMaskSheet(focusCamId = null) {
-  await Promise.allSettled([refreshWorldAndOverview(), refreshCamerasLive()]);
+async function openPerceptionPauseSheet() {
+  await refreshWorldAndOverview();
   const paused = state.overview?.perceptionPaused === true;
-  const cams = state.world?.topology?.cameras || [];
-  let selectedCamId = focusCamId || cams[0]?.id || '';
-
-  const renderMaskSheet = () => {
-    const cam = cams.find(c => c.id === selectedCamId) || cams[0] || null;
-    const masks = cam?.privacyMasks || [];
-    const snapUrl = cam ? `/api/cameras/${encodeURIComponent(cam.id)}/snapshot.jpg?t=${Date.now()}` : '';
-    const html = `
-      <div class="sheet-form">
-        <div class="group-card">
-          <div class="group-row">
-            <div class="group-row-main">
-              <div class="group-row-title">全屋感知休眠（一键暂停巡检）</div>
-              <div class="group-row-sub">开启后暂停后台被动视觉看图与自动巡检，仅响应你的主动对话</div>
-            </div>
-            <button type="button" id="privPauseSw" class="mi-switch ${paused ? 'on' : ''}"></button>
+  const html = `
+    <div class="sheet-form">
+      <div class="group-card">
+        <div class="group-row">
+          <div class="group-row-main">
+            <div class="group-row-title">全屋感知休眠（一键暂停巡检）</div>
+            <div class="group-row-sub">开启后暂停后台被动看图与自动巡检，仍可主动对话。物理烟感/水浸等硬告警照常触发。</div>
           </div>
+          <button type="button" id="perceptionPauseSwitch" class="mi-switch ${paused ? 'on' : ''}" role="switch" aria-label="全屋感知休眠" aria-checked="${paused}"></button>
         </div>
-
-        ${cams.length ? `
-          <div class="section-label">机位前置隐私涂黑遮罩（修改后立即清空旧图缓存）</div>
-          <select id="maskCamSel" class="mi-select" style="width:100%">
-            ${cams.map(c => `<option value="${esc(c.id)}" ${c.id === cam?.id ? 'selected' : ''}>${esc(c.name)} (${(c.privacyMasks || []).length} 个遮罩)</option>`).join('')}
-          </select>
-          ${cam?.enabled ? `
-            <div class="eng-evidence-wrap" style="margin-top:4px">
-              <img class="eng-evidence-img" src="${esc(snapUrl)}" alt="${esc(cam.name)}" style="max-height:190px" />
-              <div class="eng-evidence-bar"><span>当前涂黑后实拍预览</span><span>坐标 0.0~1.0</span></div>
-            </div>
-          ` : `<div class="eng-meta">该机位未开启视觉接入，配置好的遮罩会在接入后自动生效。</div>`}
-
-          <div class="group-card">
-            ${masks.length ? masks.map((mk, idx) => {
-              const r = Array.isArray(mk.rect) && mk.rect.length >= 4 ? mk.rect : [0, 0, 0, 0];
-              return `
-              <div class="group-row">
-                <div class="group-row-main">
-                  <div class="group-row-title">${esc(mk.label || `遮罩 #${idx + 1}`)}</div>
-                  <div class="group-row-sub">x=${Number(r[0]).toFixed(2)}, y=${Number(r[1]).toFixed(2)}, w=${Number(r[2]).toFixed(2)}, h=${Number(r[3]).toFixed(2)}</div>
-                </div>
-                <button type="button" class="eng-mini-btn" data-mask-del="${idx}">删除</button>
-              </div>
-            `;
-            }).join('') : `<div class="group-row"><div class="group-row-sub">当前机位暂无隐私涂黑遮罩。</div></div>`}
-          </div>
-
-          <div class="sheet-row-2">
-            <input id="mkLabel" class="sheet-input" placeholder="区域名称（如床铺/电脑屏）" />
-            <div style="display:flex;gap:6px">
-              <button type="button" id="mkPresetBottomRight" class="eng-mini-btn" style="flex:1">右下角快捷遮罩</button>
-            </div>
-          </div>
-          <div class="sheet-row-2">
-            <input id="mkX" type="number" step="0.05" min="0" max="0.95" value="0.0" class="sheet-input" placeholder="x (0~1)" />
-            <input id="mkY" type="number" step="0.05" min="0" max="0.95" value="0.6" class="sheet-input" placeholder="y (0~1)" />
-          </div>
-          <div class="sheet-row-2">
-            <input id="mkW" type="number" step="0.05" min="0.05" max="1" value="0.4" class="sheet-input" placeholder="宽 width" />
-            <input id="mkH" type="number" step="0.05" min="0.05" max="1" value="0.4" class="sheet-input" placeholder="高 height" />
-          </div>
-          <button type="button" id="mkAddBtn" class="primary-btn">添加并立即生效</button>
-        ` : `<div class="eng-card"><div class="eng-meta">当前住宅暂无摄像头机位。</div></div>`}
       </div>
-    `;
-    openSheet('隐私遮罩与感知休眠', html, (el) => {
-      el.querySelector('#privPauseSw')?.addEventListener('click', async () => {
-        try {
-          await apiJson('/api/perception/paused', { method: 'POST', body: JSON.stringify({ paused: !paused }) });
-          showToast(!paused ? '已开启全屋感知休眠' : '已恢复全屋实时感知');
-          await refreshWorldAndOverview();
-          renderMineView();
-          openPrivacyAndMaskSheet(selectedCamId);
-        } catch (e) { showToast(e.message); }
-      });
-      el.querySelector('#maskCamSel')?.addEventListener('change', (ev) => {
-        selectedCamId = ev.target.value;
-        renderMaskSheet();
-      });
-      const saveMasks = async (nextMasks) => {
-        if (!cam) return;
-        try {
-          await apiJson(`/api/privacy-masks/${encodeURIComponent(cam.id)}`, {
-            method: 'POST',
-            body: JSON.stringify({ masks: nextMasks }),
-          });
-          showToast('隐私遮罩已保存并已清空该机位历史帧缓存');
-          await refreshWorldAndOverview();
-          openPrivacyAndMaskSheet(cam.id);
-        } catch (e) { showToast(e.message); }
-      };
-      el.querySelectorAll('[data-mask-del]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const next = masks.filter((_, i) => i !== Number(btn.dataset.maskDel));
-          saveMasks(next);
-        });
-      });
-      el.querySelector('#mkPresetBottomRight')?.addEventListener('click', () => {
-        saveMasks([...masks, { label: '右下角隐私区', rect: [0.55, 0.55, 0.45, 0.45] }]);
-      });
-      el.querySelector('#mkAddBtn')?.addEventListener('click', () => {
-        const x = Math.max(0, Math.min(0.95, Number(el.querySelector('#mkX').value || 0)));
-        const y = Math.max(0, Math.min(0.95, Number(el.querySelector('#mkY').value || 0)));
-        const width = Math.max(0.05, Math.min(1, Number(el.querySelector('#mkW').value || 0.3)));
-        const height = Math.max(0.05, Math.min(1, Number(el.querySelector('#mkH').value || 0.3)));
-        const label = el.querySelector('#mkLabel').value.trim() || `隐私区 ${masks.length + 1}`;
-        saveMasks([...masks, { label, rect: [x, y, width, height] }]);
-      });
+    </div>
+  `;
+  openSheet('全屋感知休眠', html, (el) => {
+    el.querySelector('#perceptionPauseSwitch')?.addEventListener('click', async () => {
+      try {
+        await apiJson('/api/perception/paused', { method: 'POST', body: JSON.stringify({ paused: !paused }) });
+        showToast(!paused ? '已开启全屋感知休眠' : '已恢复全屋实时感知');
+        await openPerceptionPauseSheet();
+        renderMineView();
+      } catch (e) { showToast(e.message); }
     });
-  };
-  renderMaskSheet();
+  });
 }
 
 function openCustomGatewaySheet() {

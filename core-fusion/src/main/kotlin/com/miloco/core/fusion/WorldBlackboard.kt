@@ -16,7 +16,6 @@ import com.miloco.core.domain.MediaRef
 import com.miloco.core.domain.Modality
 import com.miloco.core.domain.OccupancyStatus
 import com.miloco.core.domain.PerceptEvent
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.domain.Room
 import com.miloco.core.domain.RoomOccupancy
 import com.miloco.core.domain.RoomSnapshot
@@ -66,7 +65,7 @@ object EgressGate {
  * 0-Token in-memory World Blackboard maintaining exact-type live device properties
  * (guarded by per-property monotonic `eventTimeMs`), rolling telemetry slopes across sparse
  * intervals, room occupancy confidence with exact-value debounce, cross-modal identity priors,
- * and bounded per-camera privacy-masked keyframe ring buffers.
+ * and bounded per-camera keyframe ring buffers.
  */
 class WorldBlackboard private constructor(
     var homeEpoch: Long,
@@ -364,19 +363,6 @@ class WorldBlackboard private constructor(
         cameraFrames.clear(); cameraFrames.putAll(other.cameraFrames)
     }
 
-    /**
-     * Updates a camera's privacy masks and IMMEDIATELY purges its in-memory keyframe ring buffer
-     * so older frames masked under narrower bounds can never be inspected or sent out.
-     */
-    fun updateCameraPrivacyMasks(cameraId: String, newMasks: List<PrivacyMask>) {
-        topology = topology.copy(
-            cameras = topology.cameras.map { cam ->
-                if (cam.id == cameraId) cam.copy(privacyMasks = newMasks) else cam
-            },
-        )
-        cameraFrames.remove(cameraId)
-    }
-
     fun upsertCameraSpec(spec: com.miloco.core.domain.CameraSpec) {
         val cleanSpec = spec.copy(
             id = spec.id.trim(),
@@ -449,7 +435,7 @@ class WorldBlackboard private constructor(
 
     fun applyEvent(event: PerceptEvent): FusionEffects {
         val alerts = ArrayList<Pair<String?, String>>()
-        event.mediaRef?.takeIf { it.privacyMasked }?.let { pushMediaFrame(it) }
+        event.mediaRef?.let { pushMediaFrame(it) }
 
         when (event.modality) {
             Modality.PRESENCE -> applyPresence(event)
@@ -485,7 +471,6 @@ class WorldBlackboard private constructor(
     }
 
     private fun pushMediaFrame(media: MediaRef) {
-        if (!media.privacyMasked) return
         val buf = cameraFrames.getOrPut(media.cameraId) { ArrayDeque() }
         if (buf.size >= maxFramesPerCamera) {
             val lowSalience = buf.firstOrNull { it.salienceScore < 0.6f }
@@ -901,7 +886,7 @@ class WorldBlackboard private constructor(
                     modality = ev.modality,
                     salience = ev.salience,
                     text = textBuilder.toString(),
-                    mediaRef = ev.mediaRef?.takeIf { it.privacyMasked },
+                    mediaRef = ev.mediaRef,
                 ),
             )
         }
@@ -949,7 +934,7 @@ class WorldBlackboard private constructor(
             visualChangeSeen -> {
                 newEvents
                     .mapNotNull { it.mediaRef }
-                    .filter { it.privacyMasked && "${it.cameraId}::${it.frameId}" in activeFrameIds }
+                    .filter { "${it.cameraId}::${it.frameId}" in activeFrameIds }
                     .sortedByDescending { it.salienceScore }
                     .take(4)
                     .sortedBy { it.capturedAtMs }
@@ -958,7 +943,7 @@ class WorldBlackboard private constructor(
                 topology.cameras
                     .filter { it.enabled && prolongedStillRoom.roomId in it.visibleRooms }
                     .mapNotNull { cam ->
-                        cameraFrames[cam.id]?.reversed()?.firstOrNull { it.privacyMasked }
+                        cameraFrames[cam.id]?.lastOrNull()
                     }
                     .take(1)
             }
@@ -1038,11 +1023,11 @@ class WorldBlackboard private constructor(
             }
         }
         if (keyframes.isNotEmpty()) {
-            append("[附带已涂黑显著关键帧] ${keyframes.size} 张: ")
+            append("[附带显著关键帧] ${keyframes.size} 张: ")
             append(keyframes.joinToString(", ") { "${it.cameraId}:${it.frameId}" })
             append('\n')
         } else {
-            append("[附带已涂黑显著关键帧] 0 张（纯文本黑板低功耗巡检）\n")
+            append("[附带显著关键帧] 0 张（纯文本黑板低功耗巡检）\n")
         }
         append("[重点房间详细状态]\n")
         for (r in primaryRooms) {

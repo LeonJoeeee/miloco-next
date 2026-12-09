@@ -324,11 +324,6 @@ object ProviderDialects {
                                 }
                                 if (hasImgParts) {
                                     for (img in msg.images) {
-                                        if (!img.privacyMasked) {
-                                            throw MilocoException.PrivacyGateRejected(
-                                                "camera '${img.cameraId}' frame '${img.frameId}' has privacyMasked=false at EgressGate",
-                                            )
-                                        }
                                         add(
                                             buildJsonObject {
                                                 put("type", "image_url")
@@ -398,7 +393,7 @@ object ProviderDialects {
 
 /**
  * Caller-owned resilient LLM Gateway router:
- * - Enforces `EgressPolicy` (`zeroEgress`, `allowTextStateEgress`, `allowKeyframeEgress`, `privacyMasked == true`);
+ * - Enforces `EgressPolicy` (`zeroEgress`, `allowTextStateEgress`, `allowKeyframeEgress`);
  * - Instant 0ms fallback from primary model to fallback models upon quota/weekly-cap exhaustion
  *   (`402` or `400/403/429` matching `1310` / `使用上限` / `限额` / `套餐` / `额度` / `余额` / `quota`), caching
  *   the exhausted model for `quotaCooldownMs` (default 5m) so multi-step turns don't waste repeated 429 roundtrips;
@@ -515,17 +510,6 @@ class ResilientLlmRouter(
     }
 
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
-        // Hard pre-flight check on unmasked images even before checking egress mode
-        for (msg in request.messages) {
-            for (img in msg.images) {
-                if (!img.privacyMasked) {
-                    throw MilocoException.PrivacyGateRejected(
-                        "camera '${img.cameraId}' frame '${img.frameId}' has privacyMasked=false",
-                    )
-                }
-            }
-        }
-
         fun effectiveEgressPolicy(): EgressPolicy {
             val reqPol = request.egressPolicy
             val livePol = liveEgressPolicyProvider?.invoke() ?: return reqPol
@@ -544,15 +528,19 @@ class ResilientLlmRouter(
         val hasImageAttachment = request.messages.any { it.images.isNotEmpty() }
         fun localFallbackSupports(fb: InferenceBackend): Boolean =
             (!hasAudioAttachment || fb.supportsAudio) && (!hasImageAttachment || fb.supportsVision)
+        fun allowsRemoteRequest(policy: EgressPolicy): Boolean =
+            !policy.zeroEgress && policy.allowTextStateEgress &&
+                (!hasImageAttachment || policy.canSendKeyframes) &&
+                (!hasAudioAttachment || policy.canSendAudioAsr)
 
         val initialPolicy = effectiveEgressPolicy()
         val isEmergencyVerifier = request.profile == InferenceCallProfile.EMERGENCY_VERIFIER
-        if (initialPolicy.zeroEgress || !initialPolicy.allowTextStateEgress) {
+        if (!allowsRemoteRequest(initialPolicy)) {
             if (!isEmergencyVerifier) {
                 localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
             }
             throw MilocoException.PrivacyGateRejected(
-                "当前 EgressPolicy 禁止远端文本状态外发 (zeroEgress=${initialPolicy.zeroEgress})",
+                "当前 EgressPolicy 禁止本次远端请求所含数据外发 (zeroEgress=${initialPolicy.zeroEgress})",
             )
         }
         val (connectSecs, readSecs, totalBudgetMs, maxAttempts) = when (request.profile) {
@@ -589,31 +577,26 @@ class ResilientLlmRouter(
         modelLoop@ for ((modelIdx, model) in activeModels.withIndex()) {
             if (modelIdx > 0) anyFallback = true
             val attemptPolicy = effectiveEgressPolicy()
-            if (attemptPolicy.zeroEgress || !attemptPolicy.allowTextStateEgress) {
+            if (!allowsRemoteRequest(attemptPolicy)) {
                 if (!isEmergencyVerifier) {
                     localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
                 }
                 throw MilocoException.PrivacyGateRejected("外发策略在重试期间已收紧，中止远端请求")
             }
-            val allowImages = attemptPolicy.canSendKeyframes
-            val allowAudio = attemptPolicy.canSendAudioAsr
             // Never silently strip an attached audio clip or camera image by failing over to an incompatible cloud model!
-            if (hasAudioAttachment && (!allowAudio || !ProviderDialects.modelSupportsAudio(model))) {
+            if (hasAudioAttachment && !ProviderDialects.modelSupportsAudio(model)) {
                 lastError = IOException("Model '$model' does not support native audio input; cannot silently drop audio attachment")
                 continue@modelLoop
             }
-            if (hasImageAttachment && (!allowImages || !ProviderDialects.modelSupportsVision(model))) {
-                lastError = IOException("Model '$model' does not support vision input or keyframe egress revoked; cannot silently drop image attachment")
+            if (hasImageAttachment && !ProviderDialects.modelSupportsVision(model)) {
+                lastError = IOException("Model '$model' does not support vision input; cannot silently drop image attachment")
                 continue@modelLoop
             }
 
             for (attempt in 1..maxAttempts) {
                 // Re-check live egress authorization before EVERY outbound HTTP attempt (including backoff retries)!
                 val liveNow = effectiveEgressPolicy()
-                if (liveNow.zeroEgress || !liveNow.allowTextStateEgress ||
-                    (hasImageAttachment && !liveNow.canSendKeyframes) ||
-                    (hasAudioAttachment && !liveNow.canSendAudioAsr)
-                ) {
+                if (!allowsRemoteRequest(liveNow)) {
                     if (!isEmergencyVerifier) {
                         localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
                     }
@@ -822,7 +805,7 @@ class ResilientLlmRouter(
 
 /**
  * Automatic keyframe vision-to-text describer (`docs/architecture.md` §4.1) when the primary Tier 2
- * model (`glm-5.3-flash`) is text-only: routes masked keyframes through vision-capable fallback models
+ * model (`glm-5.3-flash`) is text-only: routes keyframes through vision-capable fallback models
  * ONLY when `EgressPolicy` permits keyframe egress.
  */
 class GatewayVisionDescriber(
@@ -842,16 +825,12 @@ class GatewayVisionDescriber(
         }
         val attachments = ArrayList<ChatImageAttachment>()
         for (kf in keyframes) {
-            if (!kf.privacyMasked) {
-                throw MilocoException.PrivacyGateRejected("camera '${kf.cameraId}' frame '${kf.frameId}' privacyMasked=false")
-            }
             val bytes = frameBytesLookup(kf) ?: continue
             attachments.add(
                 ChatImageAttachment(
                     cameraId = kf.cameraId,
                     frameId = kf.frameId,
                     base64Data = Base64.getEncoder().encodeToString(bytes),
-                    privacyMasked = true,
                 ),
             )
         }

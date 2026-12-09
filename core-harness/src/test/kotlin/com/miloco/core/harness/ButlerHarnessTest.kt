@@ -946,7 +946,7 @@ class ButlerHarnessTest {
             source = "cam_living",
             summary = "客厅 画面显著变化 (diff=0.14)",
             payload = buildJsonObject {},
-            mediaRef = com.miloco.core.domain.MediaRef("cam_living", "f_pkg", mon2155 + 20_000L, 0.8f, privacyMasked = true),
+            mediaRef = com.miloco.core.domain.MediaRef("cam_living", "f_pkg", mon2155 + 20_000L, 0.8f),
         )
         // With default allowKeyframeEgress=false, privacy gate blocks cloud VLM description:
         assertTrue(vlmHarness.evaluateSemanticWatchesForEvent(rawCamEv, mon2155 + 20_000L).isEmpty())
@@ -1051,20 +1051,20 @@ class ButlerHarnessTest {
         assertTrue(r3.generatedRuleProposals.isEmpty(), "Dismissed habit sourceMemoryId must remain permanently muted")
 
         // 3. Privacy-safe inspect_camera(roiRect) delivers actual cropped JPEG bytes to multimodal LLM / VisionDescriber
-        //    AND honors EgressPolicy, while pre-turn evidence snapshot survives ring rollover AND rejects concurrent mask purge!
+        //    AND honors EgressPolicy, while pre-turn evidence snapshot survives ring rollover AND rejects concurrent camera cache purge!
         val croppedPayload = byteArrayOf(9, 8, 7, 6)
         var roiCalled: List<Float>? = null
         val stubCam = object : com.miloco.core.domain.CameraSource {
             override val sourceName: String = "stub-cam"
-            override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray = byteArrayOf(1, 2, 3)
-            override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray {
+            override suspend fun captureSnapshot(cameraId: String): ByteArray = byteArrayOf(1, 2, 3)
+            override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray {
                 roiCalled = roiRect
                 return croppedPayload
             }
         }
         val kfDir = kotlin.io.path.createTempDirectory("miloco_ep_kf_").toFile()
         try {
-            val diskCache = com.miloco.core.storage.MaskedKeyframeDiskCache(kfDir, maxQuotaBytes = 1024 * 1024L)
+            val diskCache = com.miloco.core.storage.KeyframeDiskCache(kfDir, maxQuotaBytes = 1024 * 1024L)
             engine.setEgressPolicy(
                 com.miloco.core.domain.EgressPolicy(
                     zeroEgress = false,
@@ -1105,12 +1105,12 @@ class ButlerHarnessTest {
             assertEquals(
                 java.util.Base64.getEncoder().encodeToString(croppedPayload),
                 receivedZoomAttachmentB64,
-                "inspect_camera(roiRect) must attach actual cropped masked JPEG bytes to the next multimodal step",
+                "inspect_camera(roiRect) must attach actual cropped JPEG bytes to the next multimodal step",
             )
 
-            // Verify pre-turn evidence snapshot survives ring rollover AND concurrent mask purge blocks stale disk persistence!
+            // Verify pre-turn evidence snapshot survives ring rollover AND concurrent camera cache purge blocks stale disk persistence!
             var ringAvailable = true
-            val evRef1 = com.miloco.core.domain.MediaRef("cam_living", "kf_survive", t0 + 100L, 0.9f, privacyMasked = true)
+            val evRef1 = com.miloco.core.domain.MediaRef("cam_living", "kf_survive", t0 + 100L, 0.9f)
             val ev1 = engine.ingestEvent(
                 PerceptEventInput(
                     eventTimeMs = t0 + 100L,
@@ -1144,10 +1144,10 @@ class ButlerHarnessTest {
             )
             val epSurvived = rolloverHarness.runWakeTurn(WakeReason.ImmediateWake(listOf(ev1.ingestSeq)), nowMs = t0 + 200L)
             assertTrue(epSurvived.evidenceFrameRefs.any { it.frameId == "kf_survive" }, "Pre-turn snapshot must survive ring rollover")
-            assertTrue(diskCache.readMaskedKeyframe("cam_living", "kf_survive") != null)
+            assertTrue(diskCache.readKeyframe("cam_living", "kf_survive") != null)
 
-            // Now simulate concurrent mask purge mid-turn -> stale frame MUST NOT be written to disk or attached to episode!
-            val evRef2 = com.miloco.core.domain.MediaRef("cam_living", "kf_stale_mask", t0 + 300L, 0.9f, privacyMasked = true)
+            // Now simulate concurrent camera cache purge mid-turn -> stale frame MUST NOT be written to disk or attached to episode!
+            val evRef2 = com.miloco.core.domain.MediaRef("cam_living", "kf_stale_generation", t0 + 300L, 0.9f)
             val ev2 = engine.ingestEvent(
                 PerceptEventInput(
                     eventTimeMs = t0 + 300L,
@@ -1155,7 +1155,7 @@ class ButlerHarnessTest {
                     modality = Modality.VISION,
                     salience = Salience.URGENT,
                     source = "cam_living",
-                    summary = "客厅遮罩更新前画面",
+                    summary = "客厅缓存清理前画面",
                     mediaRef = evRef2,
                 ),
             )!!
@@ -1170,7 +1170,7 @@ class ButlerHarnessTest {
                             modelUsed = "mimo-v2.6-pro",
                             content = "",
                             toolCalls = listOf(
-                                ChatToolCall("f2", "finish_turn", """{"decision":"ACTED","auditSummary":"遮罩更新并发测试"}"""),
+                                ChatToolCall("f2", "finish_turn", """{"decision":"ACTED","auditSummary":"相机缓存清理并发测试"}"""),
                             ),
                         )
                     }
@@ -1179,8 +1179,8 @@ class ButlerHarnessTest {
                 keyframeDiskCache = diskCache,
             )
             val epPurged = purgeRaceHarness.runWakeTurn(WakeReason.ImmediateWake(listOf(ev2.ingestSeq)), nowMs = t0 + 400L)
-            assertEquals(null, diskCache.readMaskedKeyframe("cam_living", "kf_stale_mask"), "Concurrent mask purge must block stale disk write")
-            assertTrue(epPurged.evidenceFrameRefs.none { it.frameId == "kf_stale_mask" }, "Rejected stale frame must not be linked on episode")
+            assertEquals(null, diskCache.readKeyframe("cam_living", "kf_stale_generation"), "Concurrent camera cache purge must block stale disk write")
+            assertTrue(epPurged.evidenceFrameRefs.none { it.frameId == "kf_stale_generation" }, "Rejected stale frame must not be linked on episode")
 
             // Diagnostic pack must scrub resident names & household name in userFeedbackNote too!
             val worldHomeName = engine.worldSummary().homeName
@@ -1598,7 +1598,7 @@ class ButlerHarnessTest {
         val cacheDir = java.nio.file.Files.createTempDirectory("miloco-v4-kf-").toFile().apply { deleteOnExit() }
         val store = MilocoStore.openInMemory()
         val engine = MilocoEngine.createWithMock(store)
-        val kfCache = com.miloco.core.storage.MaskedKeyframeDiskCache(cacheDir)
+        val kfCache = com.miloco.core.storage.KeyframeDiskCache(cacheDir)
         val t0 = 1_700_300_000_000L
 
         engine.setEgressPolicy(EgressPolicy(allowTextStateEgress = true, allowKeyframeEgress = true))
@@ -1676,8 +1676,8 @@ class ButlerHarnessTest {
         val fakeJpeg2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x03, 0x04, 0x05, 0xFF.toByte(), 0xD9.toByte())
         val camSrc = object : CameraSource {
             override val sourceName: String = "test-cam"
-            override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray = fakeJpeg1
-            override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray = fakeJpeg2
+            override suspend fun captureSnapshot(cameraId: String): ByteArray = fakeJpeg1
+            override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray = fakeJpeg2
         }
         var chatStep = 0
         val spokenEvents = ArrayList<Pair<String, String>>()
@@ -1722,8 +1722,8 @@ class ButlerHarnessTest {
         val fid1 = toolTraces[0].evidenceFrameId
         val fid2 = toolTraces[1].evidenceFrameId
         assertTrue(fid1 != null && fid2 != null && fid1 != fid2, "Two inspect_camera calls in same turn must get unique frameIds")
-        assertEquals(fakeJpeg1.size, kfCache.readMaskedKeyframe("cam_study", fid1!!)?.size)
-        assertEquals(fakeJpeg2.size, kfCache.readMaskedKeyframe("cam_study", fid2!!)?.size)
+        assertEquals(fakeJpeg1.size, kfCache.readKeyframe("cam_study", fid1!!)?.size)
+        assertEquals(fakeJpeg2.size, kfCache.readKeyframe("cam_study", fid2!!)?.size)
         assertTrue(spokenEvents.isEmpty(), "TEXT_CHAT must never spontaneously speak on speaker")
 
         val persistedTurn = store.listSessionTurns().last()
@@ -1973,11 +1973,11 @@ class ButlerHarnessTest {
         }
 
         val tmpKfDir = java.nio.file.Files.createTempDirectory("miloco-s2-kf").toFile()
-        val kfCache = com.miloco.core.storage.MaskedKeyframeDiskCache(tmpKfDir)
+        val kfCache = com.miloco.core.storage.KeyframeDiskCache(tmpKfDir)
         val liveJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0x33, 0xFF.toByte(), 0xD9.toByte())
         val portraitJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x44, 0x55, 0xFF.toByte(), 0xD9.toByte())
-        val vRef = MediaRef(cameraId = "cam_living", frameId = "proactive_1", capturedAtMs = t0, salienceScore = 0.8f, privacyMasked = true)
-        kfCache.retainMaskedKeyframe(vRef, liveJpeg, kfCache.currentCameraGeneration("cam_living"))
+        val vRef = MediaRef(cameraId = "cam_living", frameId = "proactive_1", capturedAtMs = t0, salienceScore = 0.8f)
+        kfCache.retainKeyframe(vRef, liveJpeg, kfCache.currentCameraGeneration("cam_living"))
 
         // Ingest a proactive VISION event + casual friend AUDIO event
         engine.ingestEvent(
@@ -2022,6 +2022,7 @@ class ButlerHarnessTest {
                                 "update_situation_state",
                                 """{"roomId":"living_room","presentPeople":"主人, 阿明","activitySummary":"正在聊周末公园露营","occupancyState":"PRESENT","conversationSummary":"讨论周末公园露营","speakersHint":"主人与阿明"}""",
                             ),
+                            ChatToolCall("s2_duplicate", "update_situation_state", """{"roomId":"living_room","conversationSummary":"重复记录"}"""),
                         ),
                     )
                 } else {
@@ -2038,7 +2039,7 @@ class ButlerHarnessTest {
             engine = engine,
             llmBackend = digestBackend,
             keyframeDiskCache = kfCache,
-            frameBytesLookup = { ref -> kfCache.readMaskedKeyframe(ref.cameraId, ref.frameId) },
+            frameBytesLookup = { ref -> kfCache.readKeyframe(ref.cameraId, ref.frameId) },
             memberPhotoLookup = { id -> if (id == "m_leon") portraitJpeg else null },
             speakerAskHandler = { room, text ->
                 spokenList.add(room to text)
@@ -2047,16 +2048,19 @@ class ButlerHarnessTest {
         )
 
         // 1. Passive conversation digest MUST expose ONLY update_situation_state + finish_turn (zero control_device/trigger_scene!)
-        // AND attach live frame + member reference portrait on Step 1, then strip base64 images on Step 2!
+        // Attach the live frame and reference portrait, then conclude as soon as the situation is saved.
         val digestEp = harness.runPassiveSituationDigest(nowMs = t0 + 2_000L)
         assertTrue(digestEp != null)
         assertEquals(listOf("update_situation_state", "finish_turn"), observedStepTools[0])
-        assertEquals(2, observedStepImageCounts[0], "Step 1 must include 1 masked live frame + 1 member reference portrait")
-        assertEquals(0, observedStepImageCounts[1], "Step 2 must strip Step-1 base64 images so follow-up steps never re-upload")
+        assertEquals(2, observedStepImageCounts[0], "Step 1 must include 1 live frame + 1 member reference portrait")
+        assertEquals(1, digestEp.stepsUsed)
+        assertEquals(1, observedStepTools.size)
+        assertEquals(TurnDecision.NO_OP, digestEp.decision)
 
         val sit = harness.currentLivingSituation(t0 + 3_000L)
         assertEquals(listOf("主人", "阿明"), sit.roomSituations["living_room"]?.presentPeople)
-        assertTrue(sit.conversationNotes.any { it.summary.contains("周末公园露营") })
+        assertEquals(listOf("讨论周末公园露营"), sit.conversationNotes.map { it.summary })
+        assertTrue(engine.store.listSessionTurns().last().toolExchanges.none { it.resultSummary == "SKIPPED" })
 
         // 2. CHILD/GUEST prompt assembly MUST strip private conversationNotes!
         val guestPrompt = PromptAssembler.assembleContinuousSession(

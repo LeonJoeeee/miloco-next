@@ -13,6 +13,7 @@ import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.harness.ButlerHarness
 import com.miloco.core.harness.ScriptedButlerBackend
 import com.miloco.core.miot.HomeAssistantDriver
+import com.miloco.core.storage.HomeSnapshotPayload
 import com.miloco.core.storage.MilocoStore
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -39,6 +40,29 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class MilocoHttpServerTest {
+    @Test
+    fun plainSnapshotRouteVerifiesLegacyPayloadBeforeImporting() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val harness = ButlerHarness(engine, ScriptedButlerBackend())
+            application { configureMilocoModule(engine = engine, harness = harness) }
+            val payload = engine.exportSnapshot().payload
+            val legacyPayload = MilocoStore.json.encodeToString(HomeSnapshotPayload.serializer(), payload)
+                .replaceFirst("\"audioMuted\":true", "\"privacyMasks\":[],\"audioMuted\":true")
+            val raw = """{"schemaVersion":1,"exportedAtMs":1,"checksumSha256":"${MilocoStore.sha256Hex(legacyPayload)}","payload":$legacyPayload}"""
+            var importNotifications = 0
+            engine.registerSnapshotImportedListener { importNotifications++ }
+
+            val response = client.post("/api/snapshot/import") {
+                contentType(ContentType.Application.Json)
+                setBody(raw)
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(1, importNotifications)
+            assertEquals(payload.topology, engine.worldSummary().topology)
+        }
+    }
+
     @Test
     fun ktorServerRoutesMcpStreamableHttpRbacAndA2AChallengeGateWorkEndToEnd() = testApplication {
         val store = MilocoStore.openInMemory()
@@ -413,7 +437,7 @@ class MilocoHttpServerTest {
                     .get()
                     .build(),
             ).execute().use { resp ->
-                assertEquals(403, resp.code, "CHILD must be denied masked camera keyframe access")
+                assertEquals(403, resp.code, "CHILD must be denied camera keyframe access")
             }
             // Slice 11 RBAC: CHILD must be denied schedules, semantic watches, billing, and perception pause; MEMBER allowed!
             for (restrictedPath in listOf("/api/schedules", "/api/semantic-watches", "/api/billing/summary", "/api/cameras")) {

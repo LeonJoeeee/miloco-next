@@ -16,13 +16,14 @@ import com.miloco.core.miot.G711ALawDecoder
 import com.miloco.core.miot.MiotMissCameraSession
 import com.miloco.core.miot.MissCrypto
 import com.miloco.core.miot.MissMediaPacket
-import com.miloco.core.storage.MaskedKeyframeDiskCache
+import com.miloco.core.storage.KeyframeDiskCache
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -43,18 +44,18 @@ import kotlinx.serialization.json.put
  * - Connects ONLY to explicitly enabled, non-sleeping Xiaomi MIoT cameras when perception is active;
  * - Single shared CS2 session carries H.265/H.264 video (and optional legacy camera audio when enabled);
  * - Always closes sessions cleanly (`cmdVideoStop + msgClose`) to preserve Xiaomi's limited camera slots;
- * - Enforces atomic `privacyMasks` generation TOCTOU protection before caching or returning any JPEG;
+ * - Invalidates in-flight captures when a camera is removed, perception pauses, or a snapshot is imported;
  * - Runs zero-token 16x16 luma proactive scene-change sensing (respecting battery/thermal throttling).
  */
 class MiotMissCameraHub(
     private val engine: MilocoEngine,
     private val miotBridge: MiotBridgeManager,
     private val decoder: CameraKeyframeDecoder,
-    private val keyframeCache: MaskedKeyframeDiskCache? = null,
+    private val keyframeCache: KeyframeDiskCache? = null,
     private val enableCameraAudioStream: Boolean = false,
-    private val onDecodedCameraAudioPcm16k: ((cameraId: String, pcm16k: ByteArray) -> Unit)? = null,
+    private val onDecodedCameraAudioPcm16k: ((cameraId: String, pcm16k: ByteArray, perceptionGeneration: Long) -> Unit)? = null,
     private val onCameraAudioSessionReset: ((cameraId: String) -> Unit)? = null,
-    private val onProactiveFrameCaptured: (suspend (cameraId: String, roomId: String, changedBlocks: Int, jpegBytes: ByteArray, capturedAtMs: Long) -> Unit)? = null,
+    private val onProactiveFrameCaptured: ((cameraId: String, roomId: String, changedBlocks: Int, jpegBytes: ByteArray, capturedAtMs: Long) -> Unit)? = null,
 ) : CameraSource, Closeable {
     override val sourceName: String = "xiaomi-miss-cs2-hub"
 
@@ -85,7 +86,6 @@ class MiotMissCameraHub(
     private data class CachedJpeg(
         val keyframeTsMs: Long,
         val decodedAtMs: Long,
-        val maskGen: Long?,
         val bytes: ByteArray,
     )
 
@@ -167,23 +167,32 @@ class MiotMissCameraHub(
         return listCameraStatuses().first { it.cameraId == cameraId }
     }
 
-    fun onPrivacyMasksChanged(cameraId: String) {
-        synchronized(cacheLock) { decodedSnapshotCache.remove(cameraId) }
-    }
-
-    fun onAllPrivacyMasksReset() {
-        synchronized(cacheLock) { decodedSnapshotCache.clear() }
+    fun clearStreams() {
+        val oldWorkers = synchronized(cacheLock) {
+            workers.values.toList().also {
+                workers.clear()
+                latestKeyframes.clear()
+                decodedSnapshotCache.clear()
+                telemetry.clear()
+                lastRoomVoiceAtMs.clear()
+            }
+        }
+        oldWorkers.forEach { it.cancelAndClose() }
     }
 
     fun onCameraRemoved(cameraId: String) {
-        workers.remove(cameraId)?.cancelAndClose()
-        latestKeyframes.remove(cameraId)
-        decodedSnapshotCache.remove(cameraId)
-        telemetry.remove(cameraId)
+        val worker = synchronized(cacheLock) {
+            latestKeyframes.remove(cameraId)
+            decodedSnapshotCache.remove(cameraId)
+            telemetry.remove(cameraId)
+            workers.remove(cameraId)
+        }
+        worker?.cancelAndClose()
     }
 
     suspend fun syncStreamsWithTopology() = syncMutex.withLock {
         if (closed.get()) return@withLock
+        val generation = engine.currentPerceptionGeneration()
         val paused = engine.isPerceptionPaused()
         val cams = engine.worldSummary().topology.cameras
         val desired = cams.filter { cam ->
@@ -211,20 +220,30 @@ class MiotMissCameraHub(
             val resolvedDid = resolveDidForCamera(spec)
             val sessionRef = AtomicReference<MiotMissCameraSession?>(null)
             val opusRef = AtomicReference<CameraOpusStreamDecoder?>(null)
-            val job = hubScope.launch {
-                runCameraStreamLoop(spec, enableAudio, sessionRef, opusRef)
+            val job = hubScope.launch(start = CoroutineStart.LAZY) {
+                runCameraStreamLoop(spec, enableAudio, generation, sessionRef, opusRef)
             }
-            workers[camId] = StreamWorkerState(camId, resolvedDid, enableAudio, job, sessionRef, opusRef)
+            synchronized(cacheLock) {
+                if (generation == engine.currentPerceptionGeneration() &&
+                    !closed.get() && engine.latestTopologySnapshot().cameras.any { it == spec }
+                ) {
+                    workers[camId] = StreamWorkerState(camId, resolvedDid, enableAudio, job, sessionRef, opusRef)
+                    job.start()
+                } else {
+                    job.cancel()
+                }
+            }
         }
     }
 
-    override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? =
+    override suspend fun captureSnapshot(cameraId: String): ByteArray? =
         captureInternal(cameraId, roiRect = null)
 
-    override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
+    override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
         captureInternal(cameraId, roiRect = roiRect)
 
     private suspend fun captureInternal(cameraId: String, roiRect: List<Float>?): ByteArray? {
+        val generation = engine.currentPerceptionGeneration()
         if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) return null
         val initialSpec = engine.worldSummary().topology.cameras.firstOrNull { it.id == cameraId } ?: return null
         if (!initialSpec.enabled || !isMiotCameraSpec(initialSpec)) return null
@@ -232,13 +251,19 @@ class MiotMissCameraHub(
         if (workers[cameraId]?.job?.isActive != true) {
             syncStreamsWithTopology()
         }
+        val worker = workers[cameraId] ?: return null
+        fun canUseFrame(): Boolean =
+            !closed.get() && generation == engine.currentPerceptionGeneration() &&
+                workers[cameraId] === worker && !engine.isPerceptionPaused() &&
+                !engine.isCameraShutterClosed(cameraId) &&
+                engine.latestTopologySnapshot().cameras.any { it.id == cameraId && it.enabled }
 
         val nowCheck = System.currentTimeMillis()
         var bundle = latestKeyframes[cameraId]?.takeIf { nowCheck - it.capturedAtMs <= MAX_LIVE_KEYFRAME_AGE_MS }
         if (bundle == null) {
             val deadline = System.currentTimeMillis() + 5_500L
             while (bundle == null && System.currentTimeMillis() < deadline) {
-                if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) return null
+                if (!canUseFrame()) return null
                 delay(120L)
                 val ts = System.currentTimeMillis()
                 bundle = latestKeyframes[cameraId]?.takeIf { ts - it.capturedAtMs <= MAX_LIVE_KEYFRAME_AGE_MS }
@@ -246,54 +271,36 @@ class MiotMissCameraHub(
         }
         val ready = bundle ?: return null
         if (System.currentTimeMillis() - ready.capturedAtMs > MAX_LIVE_KEYFRAME_AGE_MS) return null
-        if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) return null
+        if (!canUseFrame()) return null
 
-        val curMaskGen = keyframeCache?.currentCameraGeneration(cameraId)
         if (roiRect == null) {
             val cached = synchronized(cacheLock) { decodedSnapshotCache[cameraId] }
             val now = System.currentTimeMillis()
             if (cached != null &&
                 cached.keyframeTsMs == ready.capturedAtMs &&
-                cached.maskGen == curMaskGen &&
                 (now - cached.decodedAtMs) < 1_500L
             ) {
-                return cached.bytes
+                return cached.bytes.takeIf { canUseFrame() }
             }
         }
 
-        val maskGenBefore = keyframeCache?.currentCameraGeneration(cameraId)
-        val freshSpec = engine.worldSummary().topology.cameras.firstOrNull { it.id == cameraId } ?: return null
-        if (!freshSpec.enabled || engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) return null
-        val masksSnapshot = freshSpec.privacyMasks
         val jpg = withContext(Dispatchers.IO) {
-            decoder.decodeKeyframeToJpeg(
-                bundle = ready,
-                privacyMasks = masksSnapshot,
-                roiRect = roiRect,
-            )
+            decoder.decodeKeyframeToJpeg(bundle = ready, roiRect = roiRect)
         } ?: return null
 
-        val postSpec = engine.worldSummary().topology.cameras.firstOrNull { it.id == cameraId }
-        if (postSpec == null || !postSpec.enabled || engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) {
-            return null
-        }
-        val accepted = synchronized(cacheLock) {
-            val genNow = keyframeCache?.currentCameraGeneration(cameraId)
-            if (maskGenBefore != null && genNow != maskGenBefore) {
-                false
-            } else {
-                if (roiRect == null) {
-                    decodedSnapshotCache[cameraId] = CachedJpeg(ready.capturedAtMs, System.currentTimeMillis(), genNow, jpg)
-                }
-                true
+        return synchronized(cacheLock) {
+            if (!canUseFrame()) return@synchronized null
+            if (roiRect == null) {
+                decodedSnapshotCache[cameraId] = CachedJpeg(ready.capturedAtMs, System.currentTimeMillis(), jpg)
             }
+            jpg
         }
-        return if (accepted) jpg else null
     }
 
     private suspend fun runCameraStreamLoop(
         spec: CameraSpec,
         enableAudio: Boolean,
+        generation: Long,
         sessionRef: AtomicReference<MiotMissCameraSession?>,
         opusRef: AtomicReference<CameraOpusStreamDecoder?>,
     ) {
@@ -302,12 +309,17 @@ class MiotMissCameraHub(
         var attempt = 0
         val workerJob = currentCoroutineContext()[Job]
         val childSupervisor = SupervisorJob(workerJob)
+        fun clearWorkerFrames() = synchronized(cacheLock) {
+            if (workers[spec.id]?.job == workerJob) {
+                latestKeyframes.remove(spec.id)
+                decodedSnapshotCache.remove(spec.id)
+            }
+        }
 
         try {
             outerLoop@ while (currentCoroutineContext().isActive && !closed.get()) {
                 if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(spec.id)) {
-                    latestKeyframes.remove(spec.id)
-                    decodedSnapshotCache.remove(spec.id)
+                    clearWorkerFrames()
                     break@outerLoop
                 }
                 val miotDriver = miotBridge.activeMiotDriverRef()
@@ -363,8 +375,7 @@ class MiotMissCameraHub(
 
                     while (currentCoroutineContext().isActive && !closed.get()) {
                         if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(spec.id)) {
-                            latestKeyframes.remove(spec.id)
-                            decodedSnapshotCache.remove(spec.id)
+                            clearWorkerFrames()
                             break@outerLoop
                         }
                         val pkt = session.readMediaPacket(timeoutMs = 10_000L)
@@ -378,7 +389,10 @@ class MiotMissCameraHub(
                             }
                             val kf = extractor.ingest(pkt.codecId, pkt.payload, now)
                             if (kf != null) {
-                                latestKeyframes[spec.id] = kf
+                                synchronized(cacheLock) {
+                                    if (workers[spec.id]?.job != workerJob) return
+                                    latestKeyframes[spec.id] = kf
+                                }
                                 if (now - lastStatusEmitMs >= 3_000L) {
                                     lastStatusEmitMs = now
                                     updateTelemetry(
@@ -403,7 +417,7 @@ class MiotMissCameraHub(
                                     lastMotionCheckMs = now
                                     val liveCam = engine.worldSummary().topology.cameras.firstOrNull { it.id == spec.id }
                                     if (liveCam != null && liveCam.enabled && !engine.isPerceptionPaused() && !engine.isCameraShutterClosed(spec.id)) {
-                                        val grid = decoder.decodeLumaGrid16x16(kf, liveCam.privacyMasks)
+                                        val grid = decoder.decodeLumaGrid16x16(kf)
                                         if (grid != null) {
                                             val prev = prevLumaGrid
                                             prevLumaGrid = grid
@@ -433,7 +447,7 @@ class MiotMissCameraHub(
                                                     val isMotion = motionTrigger
                                                     if (workerJob?.isActive == true && !closed.get()) {
                                                         hubScope.launch(childSupervisor) {
-                                                            emitProactiveVisionEvent(capturedSpec, capturedKf, changed, now, isMotion)
+                                                            emitProactiveVisionEvent(capturedSpec, capturedKf, changed, now, isMotion, generation)
                                                         }
                                                     }
                                                 }
@@ -455,7 +469,7 @@ class MiotMissCameraHub(
                                         opusDecoder = decoder.openOpusStreamDecoder(
                                             channels = ch,
                                             inputSampleRate = pkt.audioSampleRate(),
-                                            onPcm16kChunk = { chunk -> onDecodedCameraAudioPcm16k.invoke(spec.id, chunk) },
+                                            onPcm16kChunk = { chunk -> onDecodedCameraAudioPcm16k.invoke(spec.id, chunk, generation) },
                                         )
                                         opusRef.set(opusDecoder)
                                     }
@@ -465,12 +479,12 @@ class MiotMissCameraHub(
                                 MissMediaPacket.CODEC_PCMA -> {
                                     val pcmRaw = G711ALawDecoder.decodeToPcm16Le(pkt.payload)
                                     val pcm16k = if (pkt.audioSampleRate() == 8_000) upsample8kTo16k(pcmRaw) else pcmRaw
-                                    onDecodedCameraAudioPcm16k.invoke(spec.id, pcm16k)
+                                    onDecodedCameraAudioPcm16k.invoke(spec.id, pcm16k, generation)
                                 }
 
                                 MissMediaPacket.CODEC_PCM -> {
                                     val pcm16k = if (pkt.audioSampleRate() == 8_000) upsample8kTo16k(pkt.payload) else pkt.payload
-                                    onDecodedCameraAudioPcm16k.invoke(spec.id, pcm16k)
+                                    onDecodedCameraAudioPcm16k.invoke(spec.id, pcm16k, generation)
                                 }
                             }
                         }
@@ -481,8 +495,7 @@ class MiotMissCameraHub(
                     if (!currentCoroutineContext().isActive || closed.get()) break
                     val waitMs = backoffDelays[attempt.coerceAtMost(backoffDelays.lastIndex)]
                     attempt += 1
-                    latestKeyframes.remove(spec.id)
-                    decodedSnapshotCache.remove(spec.id)
+                    clearWorkerFrames()
                     updateTelemetry(
                         spec.id,
                         LiveTelemetry(
@@ -496,8 +509,7 @@ class MiotMissCameraHub(
                     )
                     delay(waitMs)
                 } finally {
-                    latestKeyframes.remove(spec.id)
-                    decodedSnapshotCache.remove(spec.id)
+                    clearWorkerFrames()
                     opusRef.set(null)
                     sessionRef.set(null)
                     runCatching { opusDecoder?.close() }
@@ -506,8 +518,10 @@ class MiotMissCameraHub(
             }
         } finally {
             childSupervisor.cancel()
-            if (workers[spec.id]?.job == workerJob) {
-                workers.remove(spec.id)
+            synchronized(cacheLock) {
+                if (workers[spec.id]?.job == workerJob) {
+                    workers.remove(spec.id)
+                }
             }
         }
     }
@@ -517,18 +531,22 @@ class MiotMissCameraHub(
         kf: AnnexBKeyframeBundle,
         changedBlocks: Int,
         capturedAtMs: Long,
-        isMotionTrigger: Boolean = true,
+        isMotionTrigger: Boolean,
+        generation: Long,
     ) {
-        if (closed.get() || engine.isPerceptionPaused() || engine.isCameraShutterClosed(spec.id)) return
+        fun canUseFrame(): Boolean = !closed.get() && !engine.isPerceptionPaused() &&
+            !engine.isCameraShutterClosed(spec.id) && generation == engine.currentPerceptionGeneration() &&
+            engine.latestTopologySnapshot().cameras.any { it.id == spec.id && it.enabled }
+        if (!canUseFrame()) return
         val expectedGen = keyframeCache?.currentCameraGeneration(spec.id)
         val liveWorld = engine.worldSummary()
         val liveCam = liveWorld.topology.cameras.firstOrNull { it.id == spec.id }
         if (liveCam == null || !liveCam.enabled) return
-        val masksSnapshot = liveCam.privacyMasks
 
         val jpg = withContext(Dispatchers.IO) {
-            decoder.decodeKeyframeToJpeg(bundle = kf, privacyMasks = masksSnapshot)
+            decoder.decodeKeyframeToJpeg(bundle = kf)
         } ?: return
+        if (!canUseFrame()) return
 
         val frameId = "proactive_${spec.id}_${capturedAtMs}"
         val ref = MediaRef(
@@ -536,25 +554,23 @@ class MiotMissCameraHub(
             frameId = frameId,
             capturedAtMs = capturedAtMs,
             salienceScore = (changedBlocks / 256f).coerceIn(0.1f, 1f),
-            privacyMasked = true,
         )
-        keyframeCache?.let { cache ->
-            val currentGen = cache.currentCameraGeneration(spec.id)
-            if (expectedGen != null && currentGen != expectedGen) {
-                return
+        engine.writeCurrentCameraCapture(spec.id, generation) {
+            keyframeCache?.let { cache ->
+                val file = runCatching {
+                    cache.retainKeyframe(
+                        mediaRef = ref,
+                        jpegBytes = jpg,
+                        expectedGeneration = expectedGen,
+                    )
+                }.getOrNull()
+                if (file == null) return@writeCurrentCameraCapture null
             }
-            val retained = runCatching {
-                cache.retainMaskedKeyframe(
-                    mediaRef = ref,
-                    maskedJpegBytes = jpg,
-                    expectedGeneration = expectedGen ?: currentGen,
-                )
-            }.getOrNull()
-            if (retained == null) return
-        }
-        runCatching {
-            onProactiveFrameCaptured?.invoke(liveCam.id, liveCam.primaryRoom, changedBlocks, jpg, capturedAtMs)
-        }
+            runCatching {
+                onProactiveFrameCaptured?.invoke(liveCam.id, liveCam.primaryRoom, changedBlocks, jpg, capturedAtMs)
+            }
+            Unit
+        } ?: return
         val roomName = liveWorld.topology.roomName(liveCam.primaryRoom)
         runCatching {
             engine.ingestEvent(
@@ -573,6 +589,7 @@ class MiotMissCameraHub(
                     },
                     mediaRef = ref,
                 ),
+                expectedPerceptionGeneration = generation,
             )
         }
     }

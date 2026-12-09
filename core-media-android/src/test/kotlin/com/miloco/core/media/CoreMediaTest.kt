@@ -1,6 +1,5 @@
 package com.miloco.core.media
 
-import com.miloco.core.domain.PrivacyMask
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.test.Test
@@ -11,65 +10,43 @@ import kotlin.test.assertTrue
 
 class CoreMediaTest {
     @Test
-    fun preBufferPrivacyMaskerPaintsSolidBlackAndZeroDiffStaysInRamOnlyWhileMotionEmitsEvent() {
+    fun zeroDiffStaysInRamOnlyWhileMotionEmitsEvent() {
         val width = 64
         val height = 64
-        val masks = listOf(
-            PrivacyMask(label = "沙发隐私遮罩", rect = listOf(0.0f, 0.0f, 0.5f, 0.5f)),
-        )
         val pipeline = VisionFrameGatePipeline(
             changedBlocksFractionThreshold = 0.05f,
         )
 
-        // Frame 1: bright gray background + bright white secret inside masked top-left quadrant
-        val frame1 = IntArray(width * height) { idx ->
-            val x = idx % width
-            val y = idx / width
-            if (x < 32 && y < 32) 0xFFFFFFFF.toInt() else 0xFF606060.toInt()
-        }
-        var lastEncodedPixels: IntArray? = null
+        // Frame 1: baseline gray scene
+        val frame1 = IntArray(width * height) { 0xFF606060.toInt() }
         val out1 = pipeline.processRawFrame(
             cameraId = "cam_living",
             roomId = "living_room",
             argbPixels = frame1,
             width = width,
             height = height,
-            masks = masks,
             capturedAtMs = 1_000L,
             frameId = "f1",
-            jpegEncoder = { px, _, _ ->
-                lastEncodedPixels = px.clone()
-                byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1)
-            },
+            jpegEncoder = { _, _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1) },
         )
         assertIs<FrameGateOutcome.BufferedInRamOnly>(out1)
-        // Verify top-left masked quadrant was overwritten with solid 0xFF000000 BEFORE jpegEncoder saw it!
-        val enc1 = lastEncodedPixels!!
-        assertEquals(0xFF000000.toInt(), enc1[0])
-        assertEquals(0xFF000000.toInt(), enc1[15 * width + 15])
-        assertEquals(0xFF606060.toInt(), enc1[48 * width + 48])
 
-        // Frame 2: identical unmasked scene, even if pixels inside masked region had changed -> ZERO visual diff!
-        val frame2 = IntArray(width * height) { idx ->
-            val x = idx % width
-            val y = idx / width
-            if (x < 32 && y < 32) 0xFF123456.toInt() else 0xFF606060.toInt()
-        }
+        // Frame 2: identical static scene -> ZERO visual diff!
+        val frame2 = IntArray(width * height) { 0xFF606060.toInt() }
         val out2 = pipeline.processRawFrame(
             cameraId = "cam_living",
             roomId = "living_room",
             argbPixels = frame2,
             width = width,
             height = height,
-            masks = masks,
             capturedAtMs = 2_000L,
             frameId = "f2",
             jpegEncoder = { _, _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 2) },
         )
-        assertIs<FrameGateOutcome.BufferedInRamOnly>(out2, "Static unmasked scene MUST NOT trigger SQLite event")
+        assertIs<FrameGateOutcome.BufferedInRamOnly>(out2, "Static scene MUST NOT trigger SQLite event")
         assertEquals(2, pipeline.ringBuffer.bufferedCount("cam_living"))
 
-        // Frame 3: bright person enters bottom-right unmasked quadrant -> crosses 5% block diff -> emits VISION event!
+        // Frame 3: bright person enters bottom-right quadrant -> crosses 5% block diff -> emits VISION event!
         val frame3 = IntArray(width * height) { idx ->
             val x = idx % width
             val y = idx / width
@@ -81,17 +58,15 @@ class CoreMediaTest {
             argbPixels = frame3,
             width = width,
             height = height,
-            masks = masks,
             capturedAtMs = 3_000L,
             frameId = "f3",
             jpegEncoder = { _, _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 3) },
         )
         val motion = assertIs<FrameGateOutcome.SignificantVisualDiff>(out3)
-        assertTrue(motion.mediaRef.privacyMasked)
         assertTrue(motion.changedBlockRatio > 0.08f)
 
-        // Updating privacy masks immediately purges all older buffered frames from RAM!
-        val staleEpoch = pipeline.currentMaskEpoch("cam_living")
+        // Clearing camera baseline immediately purges all older buffered frames from RAM!
+        val staleEpoch = pipeline.currentCameraGeneration("cam_living")
         pipeline.clearCameraBaseline("cam_living")
         assertNull(pipeline.ringBuffer.latestForCamera("cam_living"))
 
@@ -102,10 +77,9 @@ class CoreMediaTest {
             argbPixels = IntArray(width * height) { 0xFFFFFFFF.toInt() },
             width = width,
             height = height,
-            masks = emptyList(),
             capturedAtMs = 4_000L,
             frameId = "f_stale",
-            expectedMaskEpoch = staleEpoch,
+            expectedGeneration = staleEpoch,
             jpegEncoder = { _, _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 4) },
         )
         assertIs<FrameGateOutcome.BufferedInRamOnly>(staleOut)
@@ -151,11 +125,10 @@ class CoreMediaTest {
     }
 
     @Test
-    fun `light-switch global luma jump is filtered, ROI crop preserves solid-black masks, and neural VAD hook gates non-speech`() {
+    fun `light-switch global luma jump is filtered, ROI crop works, and neural VAD hook gates non-speech`() {
         val pipeline = VisionFrameGatePipeline()
         val w = 64
         val h = 64
-        val mask = PrivacyMask("bed", listOf(0.0f, 0.0f, 0.25f, 0.25f))
 
         fun solidFrame(gray: Int): IntArray {
             val px = (0xFF shl 24) or (gray shl 16) or (gray shl 8) or gray
@@ -164,12 +137,12 @@ class CoreMediaTest {
 
         // Frame 1: dark room baseline (gray=40)
         assertIs<FrameGateOutcome.BufferedInRamOnly>(
-            pipeline.processRawFrame("cam_1", "living", solidFrame(40), w, h, listOf(mask), capturedAtMs = 1_000L) { _, _, _ -> byteArrayOf(1) },
+            pipeline.processRawFrame("cam_1", "living", solidFrame(40), w, h, capturedAtMs = 1_000L) { _, _, _ -> byteArrayOf(1) },
         )
 
-        // Frame 2: ceiling light switched ON uniformly (gray=180 across all unmasked blocks) -> MUST be filtered!
+        // Frame 2: ceiling light switched ON uniformly (gray=180 across all blocks) -> MUST be filtered!
         val lightOn = assertIs<FrameGateOutcome.BufferedInRamOnly>(
-            pipeline.processRawFrame("cam_1", "living", solidFrame(180), w, h, listOf(mask), capturedAtMs = 2_000L) { _, _, _ -> byteArrayOf(2) },
+            pipeline.processRawFrame("cam_1", "living", solidFrame(180), w, h, capturedAtMs = 2_000L) { _, _, _ -> byteArrayOf(2) },
         )
         assertEquals("LIGHT_SWITCH_GLOBAL_LUMA", lightOn.filteredReason)
 
@@ -181,18 +154,15 @@ class CoreMediaTest {
             }
         }
         val diff = assertIs<FrameGateOutcome.SignificantVisualDiff>(
-            pipeline.processRawFrame("cam_1", "living", motionFrame, w, h, listOf(mask), capturedAtMs = 3_000L) { _, _, _ -> byteArrayOf(3) },
+            pipeline.processRawFrame("cam_1", "living", motionFrame, w, h, capturedAtMs = 3_000L) { _, _, _ -> byteArrayOf(3) },
         )
         assertTrue(diff.changedBlockRatio >= 0.20f)
         assertTrue(pipeline.isMotionHoldActive("cam_1", 5_000L))
 
-        // Privacy-safe ROI crop overlapping the masked top-left corner MUST keep masked pixels 0xFF000000 black!
-        val maskedPixels = solidFrame(200)
-        PreBufferPrivacyMasker.maskArgbPixelsInPlace(maskedPixels, w, h, listOf(mask))
-        val cropped = MaskedRoiCropper.cropMaskedArgb(maskedPixels, w, h, listOf(0.0f, 0.0f, 0.5f, 0.5f))
+        // ROI crop returns expected dimensions
+        val cropped = RoiCropper.cropArgb(solidFrame(200), w, h, listOf(0.0f, 0.0f, 0.5f, 0.5f))
         assertEquals(32, cropped.width)
         assertEquals(32, cropped.height)
-        assertEquals(0xFF000000.toInt(), cropped.argbPixels[0], "Top-left masked pixel inside ROI crop must remain solid black")
 
         // Neural VAD hook rejects loud non-speech (e.g. TV/fan) when speech probability < 0.50
         val speechChunk = ShortArray(320) { idx ->

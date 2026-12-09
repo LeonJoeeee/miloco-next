@@ -17,7 +17,6 @@ import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.MilocoException
 import com.miloco.core.domain.Modality
 import com.miloco.core.domain.PerceptEventInput
-import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.domain.Salience
 import com.miloco.core.domain.SchedulerConfig
 import com.miloco.core.domain.ThermalStage
@@ -395,26 +394,11 @@ class MilocoEngineTest {
     }
 
     @Test
-    fun sparseSensorSlopePrivacyMaskPurgeStillnessDebounceAndThermalCutoffAllHold() = runTest {
+    fun sparseSensorSlopeStillnessDebounceAndThermalCutoffAllHold() = runTest {
         val engine = newTestEngine()
         val t0 = System.currentTimeMillis() - 40 * 60 * 1_000L
 
-        // 1. Unmasked frame is rejected
-        assertFailsWith<MilocoException.PrivacyGateRejected> {
-            engine.ingestEvent(
-                PerceptEventInput(
-                    eventTimeMs = t0,
-                    roomId = "living_room",
-                    modality = Modality.VISION,
-                    salience = Salience.URGENT,
-                    source = "cam_living",
-                    summary = "未涂黑帧",
-                    mediaRef = MediaRef("cam_living", "bad", t0, 0.9f, privacyMasked = false),
-                ),
-            )
-        }
-
-        // 2. Masked frame sits in buffer;person sits still for 40m with duplicate `presence=true` radar heartbeats
+        // 1. Frame sits in buffer; person sits still for 40m with duplicate `presence=true` radar heartbeats
         engine.ingestEvent(
             PerceptEventInput(
                 eventTimeMs = t0,
@@ -424,7 +408,7 @@ class MilocoEngineTest {
                 source = "cam_living",
                 summary = "入座沙发",
                 payload = buildJsonObject { put("person_count", 1) },
-                mediaRef = MediaRef("cam_living", "masked_old", t0, 0.8f, privacyMasked = true),
+                mediaRef = MediaRef("cam_living", "frame_old", t0, 0.8f),
             ),
         )
         engine.runButlerWakePass(WakeReason.ManualTick, nowMs = t0 + 1_000L)
@@ -461,29 +445,7 @@ class MilocoEngineTest {
             ),
         )
         val stillWake = engine.runButlerWakePass(WakeReason.PeriodicTick)
-        assertEquals(1, stillWake.selectedKeyframes.size, "30m stillness must attach 1 buffered masked frame")
-
-        // Queuing an unconsumed visual-change frame BEFORE expanding PrivacyMask MUST ALSO be invalidated!
-        val tMask = System.currentTimeMillis() - 10_000L
-        engine.ingestEvent(
-            PerceptEventInput(
-                eventTimeMs = tMask,
-                roomId = "living_room",
-                modality = Modality.VISION,
-                salience = Salience.URGENT,
-                source = "cam_living",
-                summary = "旧遮罩下排队的视觉变化帧",
-                payload = buildJsonObject { put("visual_change", true) },
-                mediaRef = MediaRef("cam_living", "queued_under_narrow_mask", tMask, 0.95f, privacyMasked = true),
-            ),
-        )
-        // Expanding PrivacyMask MUST immediately purge both buffered AND queued pre-mask frame selections!
-        engine.updateCameraPrivacyMasks(
-            "cam_living",
-            listOf(PrivacyMask("扩大禁区", listOf(0.5f, 0.0f, 0.5f, 1.0f))),
-        )
-        val afterMaskExpand = engine.runButlerWakePass(WakeReason.PeriodicTick)
-        assertEquals(0, afterMaskExpand.selectedKeyframes.size, "old frames must be purged when PrivacyMask changes")
+        assertEquals(1, stillWake.selectedKeyframes.size, "30m stillness must attach 1 buffered frame")
 
         // EgressGate strips keyframes when allowKeyframeEgress == false
         val stripped = EgressGate.sanitizePacketForRemote(
@@ -538,7 +500,7 @@ class MilocoEngineTest {
                 salience = Salience.URGENT,
                 source = "cam_living",
                 summary = "40.5°C 未回落至 38°C 前继续暂停抽帧",
-                mediaRef = MediaRef("cam_living", "hot_f", System.currentTimeMillis(), 0.9f, privacyMasked = true),
+                mediaRef = MediaRef("cam_living", "hot_f", System.currentTimeMillis(), 0.9f),
             ),
         )
         assertNull(droppedAt40C)
@@ -786,7 +748,7 @@ class MilocoEngineTest {
                     salience = Salience.PASSIVE,
                     source = "cam_living",
                     summary = "客厅有人走动",
-                    mediaRef = MediaRef("cam_living", "f1", 10_000L, 0.7f, privacyMasked = true),
+                    mediaRef = MediaRef("cam_living", "f1", 10_000L, 0.7f),
                 ),
             )
             assertEquals(null, droppedVision, "Routine vision must be dropped when perceptionPaused=true")
@@ -815,7 +777,7 @@ class MilocoEngineTest {
     }
 
     @Test
-    fun `multi-camera governance, shutter sleep awareness, disturbance sensitivity, and 50MB masked keyframe LRU cache`() = kotlinx.coroutines.runBlocking {
+    fun `multi-camera governance, shutter sleep awareness, disturbance sensitivity, and 50MB keyframe LRU cache`() = kotlinx.coroutines.runBlocking {
         val store = MilocoStore.openInMemory()
         val engine = MilocoEngine.createWithMock(store)
 
@@ -829,19 +791,13 @@ class MilocoEngineTest {
             perceptionPrompt = "书桌镜子反光不要误报陌生人",
         )
         assertTrue(newCam.audioMuted, "New cameras must default to audioMuted=true (opt-in)")
-        val maskPurgeCalls = ArrayList<String>()
         val removedCamCalls = ArrayList<String>()
-        engine.registerPrivacyMasksListener { camId, _ -> maskPurgeCalls.add(camId) }
         engine.registerCameraRemovedListener { camId -> removedCamCalls.add(camId) }
 
         engine.upsertCameraSpec(newCam)
         assertTrue(engine.worldSummary().topology.cameras.any { it.id == "cam_study" && it.perceptionPrompt.contains("镜子") })
-        // Editing only perceptionPrompt or audioMuted must NOT wipe retained keyframes!
         engine.upsertCameraSpec(newCam.copy(perceptionPrompt = "更新须知", audioMuted = false))
-        assertTrue("cam_study" !in maskPurgeCalls, "Non-mask upsert must not trigger mask purge listener")
-        // Editing privacyMasks MUST fire mask purge listener!
-        engine.upsertCameraSpec(newCam.copy(privacyMasks = listOf(PrivacyMask("窗外", listOf(0f, 0f, 0.2f, 0.2f)))))
-        assertTrue("cam_study" in maskPurgeCalls, "Mask-changing upsert must trigger mask purge listener")
+        assertTrue(engine.worldSummary().topology.cameras.any { it.id == "cam_study" && !it.audioMuted })
 
         // 2. Physical camera shutter sleep awareness (camera-control:on = false -> isCameraShutterClosed = true)
         engine.swapDriver(
@@ -862,63 +818,51 @@ class MilocoEngineTest {
         assertTrue(engine.removeCameraSpec("cam_study"))
         assertTrue("cam_study" in removedCamCalls, "removeCameraSpec must fire cameraRemovedListeners")
 
-        // Snapshot import MUST broadcast ALL_CAMERAS_MASK_RESET to purge stale persistent frames!
-        val snap = engine.exportSnapshot()
-        maskPurgeCalls.clear()
-        engine.importSnapshot(snap)
-        assertTrue(MilocoEngine.ALL_CAMERAS_MASK_RESET in maskPurgeCalls, "importSnapshot must trigger full mask cache reset")
-
         // 3. Disturbance sensitivity persisted
         engine.setDisturbanceSensitivity(com.miloco.core.domain.DisturbanceSensitivity.QUIET)
         assertEquals(com.miloco.core.domain.DisturbanceSensitivity.QUIET, engine.overview().disturbanceSensitivity)
 
-        // 4. Bounded MaskedKeyframeDiskCache enforces privacyMasked=true, true LRU read touch, atomic generation guard,
-        //    mask purge, purgeAll, and restart-durable HTTP 410 Gone tracking
+        // 4. Bounded KeyframeDiskCache enforces true LRU read touch, atomic generation guard,
+        //    purgeCamera, purgeAll, and restart-durable HTTP 410 Gone tracking
         val cacheDir = kotlin.io.path.createTempDirectory("miloco_kf_lru_").toFile()
         try {
-            val cache = com.miloco.core.storage.MaskedKeyframeDiskCache(cacheDir, maxQuotaBytes = 250L)
-            assertTrue(
-                runCatching {
-                    cache.retainMaskedKeyframe(MediaRef("cam_1", "bad", 1L, 0.5f, privacyMasked = false), ByteArray(50))
-                }.isFailure,
-                "Unmasked keyframe must be rejected at disk cache gate",
-            )
-            cache.retainMaskedKeyframe(MediaRef("cam_1", "f1", 1_000L, 0.8f, privacyMasked = true), ByteArray(120) { 1 })
-            cache.retainMaskedKeyframe(MediaRef("cam_1", "f2", 2_000L, 0.8f, privacyMasked = true), ByteArray(120) { 2 })
+            val cache = com.miloco.core.storage.KeyframeDiskCache(cacheDir, maxQuotaBytes = 250L)
+            cache.retainKeyframe(MediaRef("cam_1", "f1", 1_000L, 0.8f), ByteArray(120) { 1 })
+            cache.retainKeyframe(MediaRef("cam_1", "f2", 2_000L, 0.8f), ByteArray(120) { 2 })
             // Reading f1 refreshes its LRU recency so f2 (not f1!) is evicted when f3 arrives!
-            assertTrue(cache.readMaskedKeyframe("cam_1", "f1", nowMs = 5_000L) != null)
-            cache.retainMaskedKeyframe(MediaRef("cam_1", "f3", 3_000L, 0.8f, privacyMasked = true), ByteArray(120) { 3 })
-            assertEquals(null, cache.readMaskedKeyframe("cam_1", "f2"), "Unread older frame f2 must be evicted ahead of recently-read f1")
-            assertTrue(cache.readMaskedKeyframe("cam_1", "f1") != null, "Recently-read frame f1 must remain retained")
+            assertTrue(cache.readKeyframe("cam_1", "f1", nowMs = 5_000L) != null)
+            cache.retainKeyframe(MediaRef("cam_1", "f3", 3_000L, 0.8f), ByteArray(120) { 3 })
+            assertEquals(null, cache.readKeyframe("cam_1", "f2"), "Unread older frame f2 must be evicted ahead of recently-read f1")
+            assertTrue(cache.readKeyframe("cam_1", "f1") != null, "Recently-read frame f1 must remain retained")
             assertTrue(cache.wasEvictedByQuota("cam_1", "f2"), "Evicted frame f2 must be tracked for HTTP 410 Gone")
 
-            // Restart durability: fresh MaskedKeyframeDiskCache instance over the same directory still knows f2 was evicted!
-            val restartedCache = com.miloco.core.storage.MaskedKeyframeDiskCache(cacheDir, maxQuotaBytes = 250L)
+            // Restart durability: fresh KeyframeDiskCache instance over the same directory still knows f2 was evicted!
+            val restartedCache = com.miloco.core.storage.KeyframeDiskCache(cacheDir, maxQuotaBytes = 250L)
             assertTrue(restartedCache.wasEvictedByQuota("cam_1", "f2"), "HTTP 410 Gone eviction ledger must survive restarts")
 
-            // Atomic TOCTOU guard: purging between generation capture and write MUST reject stale pre-mask frame!
+            // Atomic TOCTOU guard: purging between generation capture and write MUST reject stale frame!
             val preGen = cache.currentCameraGeneration("cam_1")
             cache.purgeCamera("cam_1")
             assertEquals(
                 null,
-                cache.retainMaskedKeyframe(
-                    MediaRef("cam_1", "stale_pre_mask", 4_000L, 0.9f, privacyMasked = true),
+                cache.retainKeyframe(
+                    MediaRef("cam_1", "stale_pre_purge", 4_000L, 0.9f),
                     ByteArray(60) { 9 },
                     expectedGeneration = preGen,
                 ),
-                "Stale pre-mask write after concurrent purgeCamera must be atomically rejected",
+                "Stale write after concurrent purgeCamera must be atomically rejected",
             )
             assertEquals(0, cache.retainedFrameCount())
 
             // purgeAll invalidates all cameras atomically!
             val genCam2 = cache.currentCameraGeneration("cam_2")
-            cache.retainMaskedKeyframe(MediaRef("cam_2", "f9", 9_000L, 0.8f, privacyMasked = true), ByteArray(80) { 4 })
+            cache.retainKeyframe(MediaRef("cam_2", "f9", 9_000L, 0.8f), ByteArray(80) { 4 })
             cache.purgeAll()
             assertEquals(0, cache.retainedFrameCount())
             assertEquals(
                 null,
-                cache.retainMaskedKeyframe(
-                    MediaRef("cam_2", "stale_after_import", 9_500L, 0.8f, privacyMasked = true),
+                cache.retainKeyframe(
+                    MediaRef("cam_2", "stale_after_import", 9_500L, 0.8f),
                     ByteArray(80) { 5 },
                     expectedGeneration = genCam2,
                 ),
@@ -929,6 +873,94 @@ class MilocoEngineTest {
         }
 
         store.close()
+    }
+
+    @Test
+    fun snapshotImportPurgesCameraEvidenceAndRejectsInFlightFrames() = runTest {
+        val cacheDir = kotlin.io.path.createTempDirectory("miloco_import_frames_").toFile()
+        try {
+            MilocoStore.openInMemory().use { store ->
+                val engine = MilocoEngine.createWithMock(store)
+                val cache = com.miloco.core.storage.KeyframeDiskCache(cacheDir)
+                val snapshot = engine.exportSnapshot()
+                val nextHome = MilocoStore.buildSnapshot(
+                    snapshot.payload.copy(topology = snapshot.payload.topology.copy(homeId = "imported_home")),
+                )
+                val cameraId = snapshot.payload.topology.cameras.first().id
+                val frame = MediaRef(cameraId, "old_household", 1_000L, 0.8f)
+                val generation = cache.currentCameraGeneration(cameraId)
+                val perceptionGeneration = engine.currentPerceptionGeneration()
+                engine.registerSnapshotImportedListener { cache.purgeAll() }
+                cache.retainKeyframe(frame, byteArrayOf(1), generation)
+
+                assertFailsWith<MilocoException.InvalidSnapshot> {
+                    engine.importSnapshot(nextHome.copy(checksumSha256 = "bad checksum"))
+                }
+                assertEquals(1, cache.retainedFrameCount())
+
+                engine.importSnapshot(nextHome)
+
+                assertEquals("imported_home", engine.worldSummary().topology.homeId)
+                assertTrue(engine.currentPerceptionGeneration() > perceptionGeneration)
+                assertNull(cache.readKeyframe(cameraId, frame.frameId))
+                assertNull(cache.retainKeyframe(frame, byteArrayOf(2), generation))
+                assertNull(
+                    engine.writeCurrentCameraCapture(cameraId, perceptionGeneration) {
+                        error("Capture from the prior household must not reach writeback")
+                    },
+                )
+            }
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pauseRejectsInFlightKeyframeWriteAndRetainsHistoricalEvidence() = runTest {
+        val cacheDir = kotlin.io.path.createTempDirectory("miloco_pause_frames_").toFile()
+        try {
+            MilocoStore.openInMemory().use { store ->
+                val engine = MilocoEngine.createWithMock(store)
+                val cache = com.miloco.core.storage.KeyframeDiskCache(cacheDir)
+                val camera = engine.worldSummary().topology.cameras.first()
+                val cameraId = camera.id
+                val frame = MediaRef(cameraId, "history", 1_000L, 0.8f)
+                engine.registerCameraRemovedListener(cache::purgeCamera)
+                engine.registerPerceptionPausedListener { paused ->
+                    if (paused) cache.invalidateInFlightWrites()
+                }
+                val generation = cache.currentCameraGeneration(cameraId)
+                val perceptionGeneration = engine.currentPerceptionGeneration()
+                assertTrue(
+                    engine.writeCurrentCameraCapture(cameraId, perceptionGeneration) {
+                        cache.retainKeyframe(frame, byteArrayOf(1), generation)
+                    } != null,
+                )
+                engine.setPerceptionPaused(true)
+                engine.setPerceptionPaused(false)
+
+                assertNull(cache.retainKeyframe(frame.copy(frameId = "in_flight"), byteArrayOf(2), generation))
+                assertNull(
+                    engine.writeCurrentCameraCapture(cameraId, perceptionGeneration) {
+                        error("A capture that predates perception pause must not reach writeback")
+                    },
+                )
+                assertEquals(1, cache.retainedFrameCount())
+                assertTrue(cache.readKeyframe(cameraId, frame.frameId) != null)
+
+                val afterPause = engine.currentPerceptionGeneration()
+                val beforeRemoval = cache.currentCameraGeneration(cameraId)
+                engine.removeCameraSpec(cameraId)
+                engine.upsertCameraSpec(camera)
+                assertNull(
+                    engine.writeCurrentCameraCapture(cameraId, afterPause) {
+                        cache.retainKeyframe(frame, byteArrayOf(3), beforeRemoval)
+                    },
+                )
+            }
+        } finally {
+            cacheDir.deleteRecursively()
+        }
     }
 
     @Test

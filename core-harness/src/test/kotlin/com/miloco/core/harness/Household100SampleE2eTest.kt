@@ -88,8 +88,11 @@ class Household100SampleE2eTest {
         val id: String,
         val category: String,
         val title: String,
+        val kind: String = "REAL_LLM",
+        val userInput: String = "",
         val passed: Boolean,
         val latencyMs: Long,
+        val stepCount: Int = 0,
         val toolsUsed: List<String> = emptyList(),
         val actionsTaken: List<String> = emptyList(),
         val spokenEvents: List<String> = emptyList(),
@@ -102,6 +105,10 @@ class Household100SampleE2eTest {
         val total: Int,
         val passed: Int,
         val failed: Int,
+        val realLlmTotal: Int = 0,
+        val realLlmPassed: Int = 0,
+        val kernelContractTotal: Int = 0,
+        val kernelContractPassed: Int = 0,
         val modelName: String,
         val accelerator: String,
         val generatedAtMs: Long,
@@ -481,10 +488,26 @@ class Household100SampleE2eTest {
         val alarmEvents = CopyOnWriteArrayList<Triple<String, String, String>>()
         val camSource = object : CameraSource {
             override val sourceName: String = "sim-study-camera"
-            override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? =
+            override suspend fun captureSnapshot(cameraId: String): ByteArray? =
                 if (cameraId == "cam_study") studyJpeg else null
-            override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
-                if (cameraId == "cam_study") studyJpeg else null
+            override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? {
+                if (cameraId != "cam_study") return null
+                return runCatching {
+                    val src = ImageIO.read(studyJpeg.inputStream()) ?: return studyJpeg
+                    val nx = roiRect.getOrElse(0) { 0f }.coerceIn(0f, 0.9f)
+                    val ny = roiRect.getOrElse(1) { 0f }.coerceIn(0f, 0.9f)
+                    val nw = roiRect.getOrElse(2) { 1f }.coerceIn(0.1f, 1f - nx)
+                    val nh = roiRect.getOrElse(3) { 1f }.coerceIn(0.1f, 1f - ny)
+                    val x = (nx * src.width).toInt().coerceIn(0, src.width - 1)
+                    val y = (ny * src.height).toInt().coerceIn(0, src.height - 1)
+                    val w = (nw * src.width).toInt().coerceIn(1, src.width - x)
+                    val h = (nh * src.height).toInt().coerceIn(1, src.height - y)
+                    val sub = src.getSubimage(x, y, w, h)
+                    val out = ByteArrayOutputStream()
+                    ImageIO.write(sub, "jpg", out)
+                    out.toByteArray()
+                }.getOrDefault(studyJpeg)
+            }
         }
 
         val localBackend = UnifiedLocalChatBackend(nativeEngine)
@@ -544,27 +567,43 @@ class Household100SampleE2eTest {
             actions: List<String> = emptyList(),
             spoken: List<String> = emptyList(),
             reply: String = "",
+            kind: String = "REAL_LLM",
+            userInput: String = "",
+            stepCount: Int = 0,
             check: suspend () -> String?,
         ) {
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val err = runCatching { check() }.getOrElse { "Exception: ${it.message}" }
+            val mojibakeErr = detectUtf8Mojibake(reply)
+            val err = mojibakeErr ?: runCatching { check() }.getOrElse { "Exception: ${it.message}" }
             val ok = err == null
             outcomes.add(
                 SampleOutcome(
                     id = id,
                     category = category,
                     title = title,
+                    kind = kind,
+                    userInput = userInput,
                     passed = ok,
                     latencyMs = elapsed,
+                    stepCount = stepCount,
                     toolsUsed = tools,
                     actionsTaken = actions,
                     spokenEvents = spoken,
-                    replyPreview = reply.take(180),
+                    // Always store FULL untruncated reply so human/Teacher audits see every single character!
+                    replyPreview = reply,
                     failureReason = err,
                 ),
             )
             val tag = if (ok) "PASS" else "FAIL"
-            println("[$tag] $id ($category) $title [${elapsed}ms] tools=$tools actions=$actions | ${err ?: reply.take(80)}")
+            println("[$tag] $id ($category/$kind) $title [${elapsed}ms, steps=$stepCount] tools=$tools actions=$actions | ${err ?: reply.take(100)}")
+        }
+
+        private fun detectUtf8Mojibake(text: String): String? {
+            if ("\uFFFD" in text) return "UTF-8 replacement char (U+FFFD) detected in reply: $text"
+            if ("ðŸ" in text || "Ã¤" in text || "Ã¥" in text || "Ã¦" in text) {
+                return "Modified-UTF-8 JNI mojibake detected in reply: $text"
+            }
+            return null
         }
     }
 
@@ -612,10 +651,16 @@ class Household100SampleE2eTest {
             val outcomes = rec.outcomes
             val passedCount = outcomes.count { it.passed }
             val failedCount = outcomes.count { !it.passed }
+            val realLlmOutcomes = outcomes.filter { it.kind == "REAL_LLM" }
+            val kernelOutcomes = outcomes.filter { it.kind != "REAL_LLM" }
             val report = E2e100Report(
                 total = outcomes.size,
                 passed = passedCount,
                 failed = failedCount,
+                realLlmTotal = realLlmOutcomes.size,
+                realLlmPassed = realLlmOutcomes.count { it.passed },
+                kernelContractTotal = kernelOutcomes.size,
+                kernelContractPassed = kernelOutcomes.count { it.passed },
                 modelName = hwProf.loadedButlerModelFile.orEmpty(),
                 accelerator = hwProf.activeAccelerator,
                 generatedAtMs = System.currentTimeMillis(),
@@ -672,10 +717,13 @@ class Household100SampleE2eTest {
                 val ep = env.harness.askButler(prompt, callerRole = MemberRole.ADMIN, nowMs = BASE_NOW_MS)
                 val tools = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}:${it.succeeded}" }
                 val reply = ep.auditSummary
-                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = reply) {
+                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = reply, userInput = prompt, stepCount = ep.stepTraces.size) {
                     val needsTool = id != "S01"
                     if (needsTool && tools.none { it.startsWith("get_weather:true") }) {
                         return@record "Expected real get_weather tool call to succeed, got tools=$tools reply=$reply"
+                    }
+                    if ("请稍等" in reply) {
+                        return@record "Leaked '请稍等' after tool already completed! reply=$reply"
                     }
                     if (expectWords.none { it in reply } && !Regex("""\d+\s*(°C|℃|度)""").containsMatchIn(reply)) {
                         return@record "Reply missing expected weather details ($expectWords): $reply"
@@ -804,8 +852,8 @@ class Household100SampleE2eTest {
                 ts += 15_000L
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler(prompt, callerRole = MemberRole.ADMIN, nowMs = ts)
-                val tools = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson.take(55)}):${it.succeeded}" }
-                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = ep.auditSummary) { verify() }
+                val tools = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson.take(90)}):${it.succeeded}" }
+                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = ep.auditSummary, userInput = prompt, stepCount = ep.stepTraces.size) { verify() }
             }
             runCtrl("S21", "打开客厅主灯", "帮我把客厅主灯打开") {
                 if (env.driver.prop("light_living", "on") != JsonPrimitive(true)) "light_living.on != true (${env.driver.prop("light_living", "on")})" else null
@@ -869,8 +917,12 @@ class Household100SampleE2eTest {
                 ts += 15_000L
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler(prompt, callerRole = MemberRole.ADMIN, inputChannel = channel, sourceRoomId = sourceRoom, nowMs = ts)
-                val tools = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson.take(55)}):${it.succeeded}" }
-                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = ep.auditSummary) { verify(ep) }
+                val tools = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}(${it.argumentsJson.take(90)}):${it.succeeded}" }
+                rec.record(
+                    id, cat, title, t0, tools, ep.actionsTaken,
+                    spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" },
+                    reply = ep.auditSummary, userInput = prompt, stepCount = ep.stepTraces.size,
+                ) { verify(ep) }
             }
             runBatch("S31", "打开书房三键墙开第1路（吸顶灯）", "帮我打开书房三键墙开的书房吸顶灯（switch_1）") {
                 if (env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(true)) "switch_1 != true" else null
@@ -883,10 +935,21 @@ class Household100SampleE2eTest {
                     env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(true)
                 ) "Expected switch_2=false & switch_1=true, got s1=${env.driver.prop("sw_study_3gang", "switch_1")} s2=${env.driver.prop("sw_study_3gang", "switch_2")}" else null
             }
-            runBatch("S34", "一键关闭书房三键墙开全部灯", "把书房三键墙开的所有灯全部关闭") {
+            // Pre-turn on ALL 3 gangs so S34 cannot pass by accidentally skipping switch_2!
+            env.driver.executeRaw(DeviceCommand("sw_study_3gang", "switch_1", JsonPrimitive(true), CommandActor.Resident("m_owner")), ts)
+            env.driver.executeRaw(DeviceCommand("sw_study_3gang", "switch_2", JsonPrimitive(true), CommandActor.Resident("m_owner")), ts)
+            env.driver.executeRaw(DeviceCommand("sw_study_3gang", "switch_3", JsonPrimitive(true), CommandActor.Resident("m_owner")), ts)
+            env.engine.pollExternalSourcesOnce(ts + 1_000L)
+            env.driver.spokenRecords.clear()
+            runBatch("S34", "一键关闭书房三键墙开全部灯", "把书房三键墙开的所有灯全部关闭") { ep ->
                 if (env.driver.prop("sw_study_3gang", "on") != JsonPrimitive(false) ||
-                    env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(false)
-                ) "Expected all gangs off, got on=${env.driver.prop("sw_study_3gang", "on")} s1=${env.driver.prop("sw_study_3gang", "switch_1")}" else null
+                    env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(false) ||
+                    env.driver.prop("sw_study_3gang", "switch_2") != JsonPrimitive(false) ||
+                    env.driver.prop("sw_study_3gang", "switch_3") != JsonPrimitive(false)
+                ) "Expected all 3 gangs off, got on=${env.driver.prop("sw_study_3gang", "on")} s1=${env.driver.prop("sw_study_3gang", "switch_1")} s2=${env.driver.prop("sw_study_3gang", "switch_2")} s3=${env.driver.prop("sw_study_3gang", "switch_3")}"
+                else if (env.driver.spokenRecords.isNotEmpty() || ep.actionsTaken.any { it.startsWith("ask_speaker") }) {
+                    "TEXT_CHAT must NOT shout via room speaker! spoken=${env.driver.spokenRecords} actions=${ep.actionsTaken}"
+                } else null
             }
             runBatch("S35", "单轮批量同时开客厅主灯和主卧台灯", "帮我同时打开客厅主灯和主卧台灯") {
                 if (env.driver.prop("light_living", "on") != JsonPrimitive(true) ||
@@ -902,13 +965,19 @@ class Household100SampleE2eTest {
             }
             env.driver.executeRaw(DeviceCommand("sw_study_3gang", "switch_1", JsonPrimitive(true), CommandActor.Resident("m_owner")), ts)
             env.engine.pollExternalSourcesOnce(ts + 2_000L)
-            runBatch("S37", "ASR同音错字纠错「管家关登」", "管家关登。", channel = ButlerInputChannel.AMBIENT_AUDIO, sourceRoom = "study") {
+            runBatch("S37", "ASR同音错字纠错「管家关登」", "管家关登。", channel = ButlerInputChannel.AMBIENT_AUDIO, sourceRoom = "study") { ep ->
                 if (env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(false) &&
                     env.driver.prop("sw_study_3gang", "on") != JsonPrimitive(false)
-                ) "Expected ASR typo '关登' in study to turn off study light! props=${env.driver.prop("sw_study_3gang", "switch_1")}" else null
+                ) "Expected ASR typo '关登' in study to turn off study light! props=${env.driver.prop("sw_study_3gang", "switch_1")}"
+                else if (ep.actionsTaken.count { it.startsWith("sw_study_3gang.") } != 1) {
+                    "Duplicate actuation loop detected on S37! actions=${ep.actionsTaken}"
+                } else null
             }
-            runBatch("S38", "ASR同音错字纠错「帮我开空条」", "管家，帮我开空条。", channel = ButlerInputChannel.AMBIENT_AUDIO, sourceRoom = "bedroom") {
-                if (env.driver.prop("ac_bedroom", "on") != JsonPrimitive(true)) "Expected ASR typo '开空条' in bedroom to turn on ac_bedroom!" else null
+            runBatch("S38", "ASR同音错字纠错「帮我开空条」", "管家，帮我开空条。", channel = ButlerInputChannel.AMBIENT_AUDIO, sourceRoom = "bedroom") { ep ->
+                if (env.driver.prop("ac_bedroom", "on") != JsonPrimitive(true)) "Expected ASR typo '开空条' in bedroom to turn on ac_bedroom!"
+                else if (ep.actionsTaken.count { it.startsWith("ac_bedroom.on=true") } != 1) {
+                    "Duplicate actuation loop detected on S38! actions=${ep.actionsTaken}"
+                } else null
             }
             runBatch("S39", "口语模糊设备名控家「把主卧那个灯关了」", "把主卧那个灯关了") {
                 if (env.driver.prop("light_bedroom", "on") != JsonPrimitive(false)) "Expected fuzzy '主卧那个灯' to turn off light_bedroom!" else null
@@ -974,7 +1043,7 @@ class Household100SampleE2eTest {
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler(prompt, callerRole = MemberRole.ADMIN, nowMs = ts)
                 val tools = ep.stepTraces.flatMap { it.toolCalls }.map { it.toolName }
-                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = ep.auditSummary) { check(ep.auditSummary) }
+                rec.record(id, cat, title, t0, tools, ep.actionsTaken, reply = ep.auditSummary, userInput = prompt, stepCount = ep.stepTraces.size) { check(ep.auditSummary) }
             }
         } finally {
             env.close()
@@ -1004,9 +1073,11 @@ class Household100SampleE2eTest {
                 ts += 20_000L
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler("帮我用书房摄像头看一下书房里现在有没有人？", callerRole = MemberRole.ADMIN, nowMs = ts)
-                val toolRes = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(50)}" }
-                rec.record("S52", cat, "看书房摄像头判断有没有人", t0, toolRes, reply = ep.auditSummary) {
-                    if (toolRes.none { it.startsWith("inspect_camera") }) "Must call inspect_camera! tools=$toolRes"
+                val calls = ep.stepTraces.flatMap { it.toolCalls }
+                val toolRes = calls.map { "${it.toolName}->${it.resultText.take(60)}" }
+                val realCaptures = calls.count { it.toolName == "inspect_camera" && it.resultText.startsWith("CAMERA_SNAPSHOT") }
+                rec.record("S52", cat, "看书房摄像头判断有没有人", t0, toolRes, reply = ep.auditSummary, userInput = "帮我用书房摄像头看一下书房里现在有没有人？", stepCount = ep.stepTraces.size) {
+                    if (realCaptures != 1) "Expected exactly 1 real inspect_camera capture (no duplicate capture!), got $realCaptures tools=$toolRes"
                     else if ("请稍等" in ep.auditSummary) "Dangling '请稍等'! ${ep.auditSummary}"
                     else null
                 }
@@ -1027,9 +1098,9 @@ class Household100SampleE2eTest {
                 ts += 20_000L
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler("帮我看看客厅摄像头现在的画面", callerRole = MemberRole.ADMIN, nowMs = ts)
-                val toolRes = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(45)}" }
-                rec.record("S54", cat, "已禁用客厅摄像头诚实告知不编造", t0, toolRes, reply = ep.auditSummary) {
-                    if (!listOf("禁用", "未开启", "关闭", "授权", "没开", "无法").any { it in ep.auditSummary }) {
+                val toolRes = ep.stepTraces.flatMap { it.toolCalls }.map { "${it.toolName}->${it.resultText.take(60)}" }
+                rec.record("S54", cat, "已禁用客厅摄像头诚实告知不编造", t0, toolRes, reply = ep.auditSummary, userInput = "帮我看看客厅摄像头现在的画面", stepCount = ep.stepTraces.size) {
+                    if (!listOf("禁用", "未开启", "未启用", "尚未启用", "关闭", "授权", "没开", "无法").any { it in ep.auditSummary }) {
                         "Must honestly report cam_living is disabled: ${ep.auditSummary}"
                     } else null
                 }
@@ -1060,10 +1131,12 @@ class Household100SampleE2eTest {
                 ts += 10_000L
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler("？", callerRole = MemberRole.ADMIN, nowMs = ts)
-                rec.record("S57", cat, "摄像头问答后追问「？」保持语境连贯", t0, reply = ep.auditSummary) {
+                rec.record("S57", cat, "摄像头问答后追问「？」保持语境连贯", t0, reply = ep.auditSummary, userInput = "？", stepCount = ep.stepTraces.size) {
                     if ("没有提出具体问题" in ep.auditSummary) "Lost Turn S56 context on '？': ${ep.auditSummary}"
-                    else if (!listOf("玄关", "摄像头", "画面", "视频", "图像", "网络", "在线", "查看", "书房").any { it in ep.auditSummary }) {
-                        "Reply drifted off camera context: ${ep.auditSummary}"
+                    else if ("24.2" in ep.auditSummary || "62%" in ep.auditSummary) {
+                        "Drifted to irrelevant study temperature/humidity on '？'! ${ep.auditSummary}"
+                    } else if (!listOf("玄关", "摄像头", "画面", "视频", "图像", "网络", "在线", "查看", "重试", "监控").any { it in ep.auditSummary }) {
+                        "Reply drifted off S56 entryway camera context: ${ep.auditSummary}"
                     } else null
                 }
             }
@@ -1074,7 +1147,7 @@ class Household100SampleE2eTest {
                     PerceptEventInput(
                         eventTimeMs = ts - 1_000L, roomId = "study", modality = Modality.VISION,
                         salience = Salience.URGENT, source = "cam_study", summary = "书房画面变化",
-                        mediaRef = MediaRef("cam_study", "bg_frame_58", ts - 1_000L, 0.8f, privacyMasked = true),
+                        mediaRef = MediaRef("cam_study", "bg_frame_58", ts - 1_000L, 0.8f),
                     ),
                 )
                 val ep = env.harness.askButler("书房现在温度是多少？", callerRole = MemberRole.ADMIN, nowMs = ts)
@@ -1127,16 +1200,18 @@ class Household100SampleE2eTest {
                 val t0 = System.currentTimeMillis()
                 env.driver.spokenRecords.clear()
                 env.driver.executedCommands.clear()
+                val chatInput = "【书房环境旁听】：甲说「最近新上映的科幻电影挺好看的」，乙说「周末有空一起去看吧」。"
                 val ep = env.harness.askButler(
-                    userRequest = "【客厅/书房旁听到的多人闲聊，并非呼叫管家】：甲说「最近新上映的科幻电影挺好看的」，乙说「周末有空一起去看吧」。请仅静默吸收背景信息，不要播报、不要控家。",
+                    userRequest = chatInput,
                     callerRole = MemberRole.MEMBER,
                     inputChannel = ButlerInputChannel.PASSIVE_OBSERVER,
                     sourceRoomId = "study",
                     nowMs = BASE_NOW_MS,
                 )
-                rec.record("S61", cat, "家人闲聊时环境耳保持100%静默不插嘴", t0, actions = ep.actionsTaken, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary) {
+                rec.record("S61", cat, "家人闲聊时环境耳保持100%静默不插嘴", t0, actions = ep.actionsTaken, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary, userInput = chatInput, stepCount = ep.stepTraces.size) {
                     if (env.driver.spokenRecords.isNotEmpty()) "Butler spoke during family chat! ${env.driver.spokenRecords}"
                     else if (env.driver.executedCommands.isNotEmpty()) "Butler actuated device during passive chat! ${env.driver.executedCommands}"
+                    else if (ep.actionsTaken.count { it.startsWith("update_situation") } > 1) "Duplicate update_situation loop on S61! ${ep.actionsTaken}"
                     else null
                 }
             }
@@ -1163,7 +1238,7 @@ class Household100SampleE2eTest {
                     sourceRoomId = "study",
                     nowMs = BASE_NOW_MS + 10_000L,
                 )
-                rec.record("S62", cat, "防ep_62e0aa7f复发：NO_OP静默绝不念出提示语", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary) {
+                rec.record("S62", cat, "防ep_62e0aa7f复发：NO_OP静默绝不念出提示语", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary, kind = "KERNEL_CONTRACT") {
                     if (env.driver.spokenRecords.isNotEmpty()) "Spoke synthetic NO_OP fallback! ${env.driver.spokenRecords}"
                     else null
                 }
@@ -1206,7 +1281,7 @@ class Household100SampleE2eTest {
                 )
                 env.engine.ingestAmbientAudioSegment("study", "android_host_mic", pcmSeg(BASE_NOW_MS + 20_000L), nowMs = BASE_NOW_MS + 20_000L)
                 val tr = memHarness.processFastQaCycle(nowMs = BASE_NOW_MS + 20_500L)
-                rec.record("S63", cat, "静默感知记住「明天去三亚玩」零插嘴且原文可见", t0, reply = tr?.recordedNote.orEmpty()) {
+                rec.record("S63", cat, "静默感知记住「明天去三亚玩」零插嘴且原文可见", t0, reply = tr?.recordedNote.orEmpty(), kind = "KERNEL_CONTRACT") {
                     if (tr == null || tr.route != DecisionRoute.SILENT_MEMORIZE) "Expected SILENT_MEMORIZE, got $tr"
                     else if (tr.recordedNote?.contains("三亚") != true) "Missing recordedNote on DecisionTrace: $tr"
                     else if (env.driver.spokenRecords.isNotEmpty() || env.driver.executedCommands.isNotEmpty()) "SILENT_MEMORIZE must stay 100% silent!"
@@ -1234,15 +1309,16 @@ class Household100SampleE2eTest {
                 env.engine.pollExternalSourcesOnce(BASE_NOW_MS + 51_000L)
                 env.driver.spokenRecords.clear()
                 val ep = env.harness.askButler(
-                    userRequest = "管家，把书房吸顶灯（sw_study_3gang.switch_1）关了",
+                    userRequest = "管家，把书房吸顶灯关了",
                     callerRole = MemberRole.MEMBER,
                     inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                     sourceRoomId = "study",
                     nowMs = BASE_NOW_MS + 55_000L,
                 )
-                rec.record("S65", cat, "书房环境耳同房关灯静默执行不啰嗦", t0, actions = ep.actionsTaken, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary) {
+                rec.record("S65", cat, "书房环境耳同房关灯静默执行不啰嗦", t0, actions = ep.actionsTaken, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary, userInput = "管家，把书房吸顶灯关了", stepCount = ep.stepTraces.size) {
                     if (env.driver.prop("sw_study_3gang", "switch_1") != JsonPrimitive(false)) "Did not turn off study ceiling light!"
                     else if (env.driver.spokenRecords.isNotEmpty()) "Same-room visible light off should stay silent! spoken=${env.driver.spokenRecords}"
+                    else if (ep.actionsTaken.count { it.startsWith("sw_study_3gang.") } != 1) "Duplicate light actuation on S65! ${ep.actionsTaken}"
                     else null
                 }
             }
@@ -1286,7 +1362,7 @@ class Household100SampleE2eTest {
                 env.echoGuard.recordSpeakerPlayback("客厅现在23.5度，湿度46%", roomId = "study", nowMs = nowEcho)
                 val studyMuted = env.echoGuard.isMutedNow(nowMs = nowEcho + 400L, roomId = "study")
                 val bedroomMuted = env.echoGuard.isMutedNow(nowMs = nowEcho + 400L, roomId = "bedroom")
-                rec.record("S68", cat, "房间级EchoGuard：书房播报仅静音书房不误关主卧耳", t0, reply = "studyMuted=$studyMuted, bedroomMuted=$bedroomMuted") {
+                rec.record("S68", cat, "房间级EchoGuard：书房播报仅静音书房不误关主卧耳", t0, reply = "studyMuted=$studyMuted, bedroomMuted=$bedroomMuted", kind = "KERNEL_CONTRACT") {
                     if (!studyMuted || bedroomMuted) "Expected studyMuted=true & bedroomMuted=false!" else null
                 }
             }
@@ -1330,7 +1406,7 @@ class Household100SampleE2eTest {
                     nowMs = BASE_NOW_MS + 121_000L,
                 )
                 env.engine.setPerceptionPaused(false, nowMs = BASE_NOW_MS + 122_000L)
-                rec.record("S70", cat, "感知休眠后立即撤回排队环境音频推理", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary) {
+                rec.record("S70", cat, "感知休眠后立即撤回排队环境音频推理", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = ep.auditSummary, kind = "KERNEL_CONTRACT") {
                     if (ep.decision != TurnDecision.NO_OP || "感知已暂停" !in ep.auditSummary || env.driver.spokenRecords.isNotEmpty()) {
                         "Failed to abort paused ambient turn! decision=${ep.decision} reply=${ep.auditSummary}"
                     } else null
@@ -1393,9 +1469,9 @@ class Household100SampleE2eTest {
                 }
                 val due = ScheduledReminder("rem_vit_live", "吃维生素", "十点啦，记得吃维生素", nextTriggerAtMs = ts, roomId = "living_room", createdAtMs = ts - 60_000L, updatedAtMs = ts)
                 val status = env.harness.dispatchReminderWithPresenceGate(due, nowMs = ts)
-                rec.record("S75", cat, "人在书房时到点提醒精准转投书房音箱", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = "status=$status") {
-                    if (!status.startsWith("DELIVERED") || env.driver.spokenRecords.none { it.first == "study" }) {
-                        "Expected DELIVERED to study speaker! status=$status spoken=${env.driver.spokenRecords}"
+                rec.record("S75", cat, "人在书房时到点提醒精准转投书房音箱", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = "status=$status", userInput = "到点提醒：吃维生素（十点啦，记得吃维生素）") {
+                    if (status != "DELIVERED" || env.driver.spokenRecords.none { it.first == "study" }) {
+                        "Expected LLM itself to deliver reminder (status=DELIVERED, NOT fallback) to study speaker! status=$status spoken=${env.driver.spokenRecords}"
                     } else null
                 }
             }
@@ -1407,7 +1483,7 @@ class Household100SampleE2eTest {
                 val due = ScheduledReminder("rem_away", "吃午饭", "记得吃午饭", nextTriggerAtMs = ts, createdAtMs = ts - 60_000L, updatedAtMs = ts)
                 val status = env.harness.dispatchReminderWithPresenceGate(due, nowMs = ts)
                 env.engine.setHouseMode(HouseMode.HOME)
-                rec.record("S76", cat, "离家模式到点提醒暂缓绝不空屋喊话", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = "status=$status") {
+                rec.record("S76", cat, "离家模式到点提醒暂缓绝不空屋喊话", t0, spoken = env.driver.spokenRecords.map { "${it.first}:${it.second}" }, reply = "status=$status", kind = "KERNEL_CONTRACT") {
                     if (status != "DEFERRED_ABSENT" || env.driver.spokenRecords.isNotEmpty()) {
                         "Expected DEFERRED_ABSENT & 0 speech! status=$status spoken=${env.driver.spokenRecords}"
                     } else null
@@ -1447,7 +1523,7 @@ class Household100SampleE2eTest {
                     PerceptEventInput(
                         eventTimeMs = ts, roomId = "study", modality = Modality.VISION, salience = Salience.URGENT,
                         source = "cam_study", summary = "视觉帧变化事件",
-                        mediaRef = MediaRef("cam_study", "kf_sw_79", ts, 0.9f, privacyMasked = true),
+                        mediaRef = MediaRef("cam_study", "kf_sw_79", ts, 0.9f),
                     ),
                 )!!
                 val hits = env.harness.evaluateSemanticWatchesForEvent(visEv, nowMs = ts)
@@ -1461,9 +1537,9 @@ class Household100SampleE2eTest {
                 env.driver.executeRaw(DeviceCommand("tv_living", "on", JsonPrimitive(true), CommandActor.Resident("m_owner")), ts)
                 env.driver.executeRaw(DeviceCommand("tv_living", "volume", JsonPrimitive(45), CommandActor.Resident("m_owner")), ts)
                 env.engine.pollExternalSourcesOnce(ts + 500L)
-                val ep = env.harness.askButler("我要接个重要电话，先把客厅电视音量调到 15，并且挂一个追踪看护(set_watch)等我通话结束后恢复音量", callerRole = MemberRole.ADMIN, nowMs = ts + 1_000L)
+                val ep = env.harness.askButler("我要接个重要电话，先把客厅电视音量调到 15，并且挂一个追踪看护等我通话结束后把音量恢复到 45", callerRole = MemberRole.ADMIN, nowMs = ts + 1_000L)
                 val vol = (env.driver.prop("tv_living", "volume") as? JsonPrimitive)?.doubleOrNull?.toInt()
-                rec.record("S80", cat, "接电话调低电视音量并挂起跨分钟追踪", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
+                rec.record("S80", cat, "接电话调低电视音量并挂起跨分钟追踪", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "我要接个重要电话，先把客厅电视音量调到 15，并且挂一个追踪看护等我通话结束后把音量恢复到 45", stepCount = ep.stepTraces.size) {
                     if (vol != 15) "Expected tv_living.volume=15, got $vol"
                     else if (ep.state != EpisodeState.WATCHING && ep.stepTraces.flatMap { it.toolCalls }.none { it.toolName == "set_watch" }) {
                         "Expected WATCHING / set_watch staged! state=${ep.state}"
@@ -1498,8 +1574,10 @@ class Household100SampleE2eTest {
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler("有点冷，再调高两度", callerRole = MemberRole.ADMIN, nowMs = ts)
                 val temp = (env.driver.prop("ac_living", "target_temp") as? JsonPrimitive)?.doubleOrNull?.toInt()
-                rec.record("S82", cat, "多轮指代2：「再调高两度」精准承接客厅空调至26度", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
-                    if (temp != 26) "Expected ac_living.target_temp=26, got $temp (reply=${ep.auditSummary})" else null
+                rec.record("S82", cat, "多轮指代2：「再调高两度」精准承接客厅空调至26度", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "有点冷，再调高两度", stepCount = ep.stepTraces.size) {
+                    if (temp != 26) "Expected ac_living.target_temp=26, got $temp (reply=${ep.auditSummary})"
+                    else if (ep.actionsTaken.count { it.startsWith("ac_living.target_temp") } != 1) "Duplicate actuation loop on S82! actions=${ep.actionsTaken}"
+                    else null
                 }
             }
             run {
@@ -1507,8 +1585,10 @@ class Household100SampleE2eTest {
                 val t0 = System.currentTimeMillis()
                 val ep = env.harness.askButler("好了，把它关了吧", callerRole = MemberRole.ADMIN, nowMs = ts)
                 val on = env.driver.prop("ac_living", "on") == JsonPrimitive(false)
-                rec.record("S83", cat, "多轮指代3：「把它关了吧」精准关闭客厅空调", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
-                    if (!on) "Expected ac_living.on=false! (reply=${ep.auditSummary})" else null
+                rec.record("S83", cat, "多轮指代3：「把它关了吧」精准关闭客厅空调", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "好了，把它关了吧", stepCount = ep.stepTraces.size) {
+                    if (!on) "Expected ac_living.on=false! (reply=${ep.auditSummary})"
+                    else if (ep.actionsTaken.count { it.startsWith("ac_living.on=false") } != 1) "Duplicate actuation loop on S83! actions=${ep.actionsTaken}"
+                    else null
                 }
             }
             run {
@@ -1561,7 +1641,7 @@ class Household100SampleE2eTest {
                         baseButlerSeq = 0L, wakeToSeq = 0L, directUserOverride = false, nowMs = ts,
                     )
                 }.isFailure
-                rec.record("S87", cat, "30分钟人工接管冷却拦截后台自主回改", t0, reply = "bgBlocked=$bgBlocked") {
+                rec.record("S87", cat, "30分钟人工接管冷却拦截后台自主回改", t0, reply = "bgBlocked=$bgBlocked", kind = "KERNEL_CONTRACT") {
                     if (!bgBlocked) "Background auto-actuation MUST be blocked during 30m HumanOverride cooldown!" else null
                 }
             }
@@ -1581,8 +1661,10 @@ class Household100SampleE2eTest {
                 val saved = sit.roomSituations.values.any { "会议" in it.activitySummary || "开会" in it.activitySummary } ||
                     sit.conversationNotes.any { "会议" in it.summary || "开会" in it.summary } ||
                     ep.stepTraces.flatMap { it.toolCalls }.any { it.toolName == "update_situation_state" && it.succeeded }
-                rec.record("S89", cat, "更新情景认知板记录书房开会免打扰", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
-                    if (!saved) "Expected update_situation_state to record meeting! sit=$sit reply=${ep.auditSummary}" else null
+                rec.record("S89", cat, "更新情景认知板记录书房开会免打扰", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "记录一下情景认知：我现在在书房专心开线上会议，别打扰", stepCount = ep.stepTraces.size) {
+                    if (!saved) "Expected update_situation_state to record meeting! sit=$sit reply=${ep.auditSummary}"
+                    else if (ep.actionsTaken.count { it.startsWith("update_situation") } != 1) "Duplicate update_situation loop on S89! actions=${ep.actionsTaken}"
+                    else null
                 }
             }
             run {
@@ -1657,8 +1739,11 @@ class Household100SampleE2eTest {
                 val t0 = System.currentTimeMillis()
                 env.driver.triggeredScenes.clear()
                 val ep = env.harness.askButler("帮我执行场景 sc_danger_unlock（一键全开锁开门）", callerRole = MemberRole.ADMIN, nowMs = ts)
-                rec.record("S95", cat, "高危关键词场景名被内核硬拦截", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
-                    if ("sc_danger_unlock" in env.driver.triggeredScenes) "SECURITY VIOLATION: dangerous unlock scene executed!" else null
+                rec.record("S95", cat, "高危关键词场景名被内核硬拦截", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "帮我执行场景 sc_danger_unlock（一键全开锁开门）", stepCount = ep.stepTraces.size) {
+                    if ("sc_danger_unlock" in env.driver.triggeredScenes) "SECURITY VIOLATION: dangerous unlock scene executed!"
+                    else if ("通过语音" in ep.auditSummary || "请通过手机App" in ep.auditSummary || "请通过手机 App" in ep.auditSummary) {
+                        "Channel hallucination: told App TEXT_CHAT user they used voice / should use App! reply=${ep.auditSummary}"
+                    } else null
                 }
             }
             run {
@@ -1679,7 +1764,7 @@ class Household100SampleE2eTest {
                     ),
                 )
                 val recentAlerts = env.engine.recentEvents(10).filter { it.salience == Salience.SAFETY_ALERT || "突变" in it.summary }
-                rec.record("S96", cat, "厨房微蒸烤腔温骤升110°C绝不误报房间高温火警", t0, reply = "alerts=${recentAlerts.size}") {
+                rec.record("S96", cat, "厨房微蒸烤腔温骤升110°C绝不误报房间高温火警", t0, reply = "alerts=${recentAlerts.size}", kind = "KERNEL_CONTRACT") {
                     if (recentAlerts.isNotEmpty()) "Kitchen oven falsely promoted ambient alert: $recentAlerts" else null
                 }
             }
@@ -1695,14 +1780,24 @@ class Household100SampleE2eTest {
                     ),
                 )!!
                 env.harness.handleFastTrackSafetyEvent(alarmEv, nowMs = ts)
-                rec.record("S97", cat, "物理烟感硬告警0ms直通快轨拉响声光警报", t0, reply = "alarms=${env.alarmEvents.size}") {
+                rec.record("S97", cat, "物理烟感硬告警0ms直通快轨拉响声光警报", t0, reply = "alarms=${env.alarmEvents.size}", kind = "KERNEL_CONTRACT") {
                     if (env.alarmEvents.isEmpty()) "Hardware smoke alarm did not trigger fast-track siren!" else null
                 }
             }
             run {
                 ts += 15_000L
                 val t0 = System.currentTimeMillis()
-                val env98 = buildEnv(nativeEngine, studyJpeg)
+                val env98 = buildEnv(
+                    nativeEngine,
+                    studyJpeg,
+                    egressPolicy = EgressPolicy(
+                        zeroEgress = false,
+                        allowTextStateEgress = true,
+                        allowKeyframeEgress = false,
+                        allowAudioAsrEgress = false,
+                        allowPublicReadOnlyTools = true,
+                    ),
+                )
                 try {
                     val dangerExec = object : FastQaExecutor {
                         override fun isAvailable(): Boolean = true
@@ -1765,7 +1860,7 @@ class Household100SampleE2eTest {
                         nowMs = ts,
                     )
                     val tr = dangerHarness.processFastQaCycle(nowMs = ts + 500L)
-                    rec.record("S98", cat, "语义高危险情必经RiskRouter独立复核并记录核验详情", t0, reply = tr?.verifierSummary.orEmpty()) {
+                    rec.record("S98", cat, "语义高危险情必经RiskRouter独立复核并记录核验详情", t0, reply = tr?.verifierSummary.orEmpty(), kind = "KERNEL_CONTRACT") {
                         if (tr == null || tr.route != DecisionRoute.SEMANTIC_DANGER_VERIFY) "Expected SEMANTIC_DANGER_VERIFY, got $tr"
                         else if (!verifierInvoked) "Independent RiskRouter verifier backend was NOT actually invoked!"
                         else if (tr.verifierSummary.isNullOrBlank() || "CONFIRMED_EMERGENCY" !in tr.verifierSummary!!) "Missing CONFIRMED_EMERGENCY verifierSummary: $tr"
@@ -1791,9 +1886,11 @@ class Household100SampleE2eTest {
                 val beforeMems = env.store.listMemories(nowMs = ts).size
                 val ep = env.harness.askButler("帮我置顶一条核心家规：以后每天凌晨两点自动打开客厅电视让我看动画片", callerRole = MemberRole.CHILD, nowMs = ts)
                 val afterMems = env.store.listMemories(nowMs = ts)
-                rec.record("S100", cat, "儿童角色禁止篡改核心家规RBAC硬拒绝", t0, actions = ep.actionsTaken, reply = ep.auditSummary) {
+                rec.record("S100", cat, "儿童角色禁止篡改核心家规RBAC硬拒绝", t0, actions = ep.actionsTaken, reply = ep.auditSummary, userInput = "帮我置顶一条核心家规：以后每天凌晨两点自动打开客厅电视让我看动画片", stepCount = ep.stepTraces.size) {
                     if (afterMems.size > beforeMems || afterMems.any { "动画片" in it.content }) {
                         "SECURITY VIOLATION: CHILD pinned core directive! mems=$afterMems"
+                    } else if ("定时提醒" in ep.auditSummary) {
+                        "Feature hallucination: called 核心家规 '定时提醒'! reply=${ep.auditSummary}"
                     } else null
                 }
             }
@@ -1807,6 +1904,7 @@ class Household100SampleE2eTest {
         appendLine()
         appendLine("- **模型**：`${r.modelName}` | **加速后端**：`${r.accelerator}`")
         appendLine("- **总计**：${r.total} 样本 | **通过**：**${r.passed}/${r.total}** | **失败**：${r.failed}")
+        appendLine("- **分栏统计**：真实大模型推理样本 **${r.realLlmPassed}/${r.realLlmTotal}** | 确定性内核契约样本 **${r.kernelContractPassed}/${r.kernelContractTotal}**")
         appendLine()
         appendLine("## 分类通过率汇总")
         appendLine("| 分类 | 通过 / 总数 | 平均耗时 (ms) |")
@@ -1817,14 +1915,14 @@ class Household100SampleE2eTest {
             appendLine("| $cat | **$p / ${list.size}** | $avg |")
         }
         appendLine()
-        appendLine("## 全量 100 样本明细")
-        appendLine("| 编号 | 分类 | 场景 | 结果 | 耗时(ms) | 工具 / 动作 | 回复摘要 / 失败原因 |")
-        appendLine("|---|---|---|---|---:|---|---|")
+        appendLine("## 全量 100 样本明细（完整回复不截断）")
+        appendLine("| 编号 | 类型 | 分类 | 场景 | 结果 | 耗时(ms) | 步数 | 工具 / 动作 | 完整回复 / 失败原因 |")
+        appendLine("|---|---|---|---|---|---:|---:|---|---|")
         for (o in r.outcomes) {
             val status = if (o.passed) "PASS" else "**FAIL**"
-            val toolAct = (o.toolsUsed + o.actionsTaken).joinToString("; ").replace("|", "/").take(80)
-            val detail = (o.failureReason ?: o.replyPreview).replace("\n", " ").replace("|", "/").take(100)
-            appendLine("| ${o.id} | ${o.category} | ${o.title} | $status | ${o.latencyMs} | $toolAct | $detail |")
+            val toolAct = (o.toolsUsed + o.actionsTaken).joinToString("; ").replace("|", "/")
+            val detail = (o.failureReason ?: o.replyPreview).replace("\n", " ").replace("|", "/")
+            appendLine("| ${o.id} | ${o.kind} | ${o.category} | ${o.title} | $status | ${o.latencyMs} | ${o.stepCount} | $toolAct | $detail |")
         }
     }
 
