@@ -1,0 +1,4100 @@
+package com.miloco.core.harness
+
+import com.miloco.core.domain.ActionLedgerEntry
+import com.miloco.core.domain.ActionLedgerStatus
+import com.miloco.core.domain.ActuationRisk
+import com.miloco.core.domain.ButlerInputChannel
+import com.miloco.core.domain.classifyActuationRisk
+import com.miloco.core.domain.CameraSource
+import com.miloco.core.domain.ChatAudioAttachment
+import com.miloco.core.domain.ChatCompletionRequest
+import com.miloco.core.domain.ChatImageAttachment
+import com.miloco.core.domain.ChatMessage
+import com.miloco.core.domain.ChatRole
+import com.miloco.core.domain.ChatToolCall
+import com.miloco.core.domain.ChatToolSpec
+import com.miloco.core.domain.CommandActor
+import com.miloco.core.domain.CommandOutcome
+import com.miloco.core.domain.ConversationNote
+import com.miloco.core.domain.DecisionRoute
+import com.miloco.core.domain.DecisionTrace
+import com.miloco.core.domain.DecisionVector
+import com.miloco.core.domain.DeferredReminderOccurrence
+import com.miloco.core.domain.DeviceCategory
+import com.miloco.core.domain.DeviceCommand
+import com.miloco.core.domain.EmergencyCategory
+import com.miloco.core.domain.EmergencyStatus
+import com.miloco.core.domain.EpisodeRecord
+import com.miloco.core.domain.EpisodeState
+import com.miloco.core.domain.FusedContextPacket
+import com.miloco.core.domain.GateModel
+import com.miloco.core.domain.HarnessStepTrace
+import com.miloco.core.domain.HouseMode
+import com.miloco.core.domain.HouseholdMemberProfile
+import com.miloco.core.domain.HouseholdProfile
+import com.miloco.core.domain.InferenceBackend
+import com.miloco.core.domain.InferenceCallProfile
+import com.miloco.core.domain.LiveButlerProgress
+import com.miloco.core.domain.LivingSituationState
+import com.miloco.core.domain.MediaRef
+import com.miloco.core.domain.MemberRole
+import com.miloco.core.domain.MilocoException
+import com.miloco.core.domain.Modality
+import com.miloco.core.domain.NotificationChannel
+import com.miloco.core.domain.NotificationDelegationState
+import com.miloco.core.domain.NotificationMode
+import com.miloco.core.domain.OccupancyStatus
+import com.miloco.core.domain.PerceptEvent
+import com.miloco.core.domain.ProactiveOutreachRecord
+import com.miloco.core.domain.ReminderScheduleKind
+import com.miloco.core.domain.RoomConnection
+import com.miloco.core.domain.RoomSituation
+import com.miloco.core.domain.Salience
+import com.miloco.core.domain.ScheduledReminder
+import com.miloco.core.domain.SemanticWatchRule
+import com.miloco.core.domain.ThermalStage
+import com.miloco.core.domain.TokenUsage
+import com.miloco.core.domain.TokenUsageRecord
+import com.miloco.core.domain.ToolCallTrace
+import com.miloco.core.domain.TurnDecision
+import com.miloco.core.domain.TurnPriority
+import com.miloco.core.domain.VisionDescriber
+import com.miloco.core.domain.WakeReason
+import com.miloco.core.domain.WatchTriggerFilter
+import com.miloco.core.domain.booleanOrNullCompat
+import com.miloco.core.fusion.HostSpeakerEchoGuard
+import com.miloco.core.fusion.KernelSafetyGrant
+import com.miloco.core.fusion.MilocoEngine
+import com.miloco.core.fusion.WsEvent
+import com.miloco.core.inference.SupervisorIsolatedInferenceClient
+import com.miloco.core.storage.MaskedKeyframeDiskCache
+import com.miloco.core.storage.MilocoStore
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * Tracks persisted `EpisodeState.WATCHING` suspensions (`set_watch`) in memory + SQLite
+ * with zero blocked threads (`docs/architecture.md` §4.2 & §4.4).
+ */
+class WatchRegistry(
+    private val store: MilocoStore,
+) {
+    private val activeWatches = ConcurrentHashMap<String, EpisodeRecord>()
+
+    suspend fun recoverFromStore(nowMs: Long = System.currentTimeMillis()): List<EpisodeRecord> {
+        activeWatches.clear()
+        val persisted = store.listEpisodesByState(EpisodeState.WATCHING)
+        val dueImmediately = ArrayList<EpisodeRecord>()
+        for (ep in persisted) {
+            if (ep.expiresAtMs != null && ep.expiresAtMs!! <= nowMs) {
+                val closed = ep.copy(
+                    state = EpisodeState.CLOSED,
+                    auditSummary = "${ep.auditSummary} (挂起超时自然结案)",
+                    updatedAtMs = nowMs,
+                )
+                store.saveEpisode(closed)
+            } else if (ep.checkAfterMs != null && ep.checkAfterMs!! <= nowMs) {
+                dueImmediately.add(ep)
+            } else {
+                activeWatches[ep.episodeId] = ep
+            }
+        }
+        return dueImmediately
+    }
+
+    suspend fun registerWatch(record: EpisodeRecord) {
+        activeWatches[record.episodeId] = record
+        store.saveEpisode(record)
+    }
+
+    fun listActiveWatches(): List<EpisodeRecord> = activeWatches.values.sortedBy { it.updatedAtMs }
+
+    suspend fun cancelWatch(episodeId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val removed = activeWatches.remove(episodeId)
+        val existing = removed ?: store.listEpisodesByState(EpisodeState.WATCHING).firstOrNull { it.episodeId == episodeId }
+            ?: return false
+        store.saveEpisode(
+            existing.copy(
+                state = EpisodeState.CLOSED,
+                auditSummary = "${existing.auditSummary}（已手动取消盯守）",
+                updatedAtMs = nowMs,
+            ),
+        )
+        return true
+    }
+
+    suspend fun pollDueTimedWatches(nowMs: Long = System.currentTimeMillis()): List<EpisodeRecord> {
+        val due = ArrayList<EpisodeRecord>()
+        val iter = activeWatches.entries.iterator()
+        while (iter.hasNext()) {
+            val ep = iter.next().value
+            if (ep.expiresAtMs != null && ep.expiresAtMs!! <= nowMs) {
+                iter.remove()
+                store.saveEpisode(
+                    ep.copy(
+                        state = EpisodeState.CLOSED,
+                        auditSummary = "${ep.auditSummary} (挂起观察期结束结案)",
+                        updatedAtMs = nowMs,
+                    ),
+                )
+            } else if (ep.checkAfterMs != null && ep.checkAfterMs!! <= nowMs) {
+                iter.remove()
+                due.add(ep)
+            }
+        }
+        return due
+    }
+
+    fun matchIncomingEvent(event: PerceptEvent, nowMs: Long = System.currentTimeMillis()): EpisodeRecord? {
+        for ((id, ep) in activeWatches) {
+            if (ep.expiresAtMs != null && ep.expiresAtMs!! <= nowMs) continue
+            val f = ep.watchFilter ?: continue
+            val roomOk = f.roomId == null || f.roomId == event.roomId
+            val modOk = f.modality == null || f.modality == event.modality
+            val devId = event.payload["device_id"]?.jsonPrimitive?.contentOrNull
+                ?: event.payload["deviceId"]?.jsonPrimitive?.contentOrNull
+            val devOk = f.deviceId == null || f.deviceId == devId
+            val kwOk = f.keyword.isNullOrBlank() ||
+                event.summary.contains(f.keyword!!, ignoreCase = true) ||
+                event.payload.toString().contains(f.keyword!!, ignoreCase = true)
+            if (roomOk && modOk && devOk && kwOk) {
+                activeWatches.remove(id)
+                return ep
+            }
+        }
+        return null
+    }
+}
+
+class TurnPreemptedException(message: String) : CancellationException(message)
+
+private data class RunningTurnSlot(
+    val priority: TurnPriority,
+    val job: Job,
+)
+
+private data class PendingWatchSpec(
+    val goal: String,
+    val filter: WatchTriggerFilter?,
+    val checkAfterSecs: Long?,
+    val expiresInSecs: Long,
+)
+
+/**
+ * Physical-world stateful `ButlerHarness` (`docs/architecture.md` §4):
+ * - 3-segment KV-Cache prompt assembly (`PromptAssembler`);
+ * - Bounded `4+1`-step `Perceive -> Verify -> Act -> Finish` coroutine loop;
+ * - Priority preemption (`PERIODIC < URGENT < DIRECT_USER < SAFETY`) backed by `base_butler_seq` `action_ledger`;
+ * - `set_watch` zero-blocking persistence via `WatchRegistry`;
+ * - `RiskRouter` fast-track 0ms hardware safety bypass + 6s/16s/18s hard-deadline independent verification.
+ */
+class ButlerHarness(
+    val engine: MilocoEngine,
+    private val llmBackend: InferenceBackend,
+    val memoryManager: EpistemicMemoryManager = EpistemicMemoryManager(engine.store),
+    val riskRouter: RiskRouter = RiskRouter(engine.store, llmBackend),
+    val watchRegistry: WatchRegistry = WatchRegistry(engine.store),
+    val semanticWatchEvaluator: SemanticWatchEvaluator = SemanticWatchEvaluator(engine.store),
+    val dreamingJob: DreamingJob = DreamingJob(engine.store, memoryManager),
+    val weatherService: WeatherService = WeatherService(),
+    private val visionDescriber: VisionDescriber? = null,
+    private val cameraSource: CameraSource? = null,
+    private val frameBytesLookup: suspend (MediaRef) -> ByteArray? = { null },
+    private val keyframeDiskCache: MaskedKeyframeDiskCache? = null,
+    private val speakerAskHandler: suspend (roomId: String, prompt: String) -> String? = { _, _ -> null },
+    private val voiceReplySpeakerHandler: (suspend (roomId: String, text: String) -> com.miloco.core.domain.SpeakerSpeakResult)? = null,
+    private val memberPhotoLookup: suspend (memberId: String) -> ByteArray? = { null },
+    private val homeScopeIdProvider: (suspend () -> String?)? = null,
+    private val defaultReasoningEffortProvider: () -> String = { "auto" },
+    private val hasActiveClientsProvider: () -> Boolean = { false },
+    val fastQaRouter: FastQaDecisionRouter? = null,
+    private val echoGuardProvider: () -> HostSpeakerEchoGuard? = { null },
+    private val maxLiveSessionTokens: Int = 48_000,
+    private val maxAgentSteps: Int = 8,
+    private val maxDailyProactiveVisionFrames: Int = 180,
+) {
+    private val slowLaneMutex = Mutex()
+    private val situationMutex = Mutex()
+    private val fastQaMutex = Mutex()
+    private val submittedVisionFrameIds = LinkedHashMap<String, Long>(256, 0.75f, true)
+    private var visionOutDayKey: String = ""
+    private var visionOutCountToday: Int = 0
+    private val runningSlot = AtomicReference<RunningTurnSlot?>(null)
+    private val recentNotificationWindow = ConcurrentHashMap<String, Long>()
+    private val recentSpeechWindow = ConcurrentHashMap<String, Long>()
+    private val _liveProgressFlow = MutableStateFlow<LiveButlerProgress?>(null)
+    val liveProgressFlow: StateFlow<LiveButlerProgress?> = _liveProgressFlow.asStateFlow()
+    private val a2aHttpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    fun isFastQaAvailable(): Boolean = fastQaRouter?.isAvailable() == true
+
+    fun fastQaHardwareProfile(): com.miloco.core.inference.NativeHardwareProfile? =
+        fastQaRouter?.hardwareProfile()
+
+    fun recentFastQaTraces(limit: Int = 32): List<DecisionTrace> =
+        fastQaRouter?.recentTraces(limit).orEmpty()
+
+    /**
+     * Serializes any external native KV cache operation (such as `/api/audio/transcribe` or atomic
+     * debug audio injection + evaluation) against the background FastQA scheduler!
+     */
+    suspend fun <T> withFastQaLock(block: suspend () -> T): T = fastQaMutex.withLock { block() }
+
+    @Volatile
+    var notificationDelegation: NotificationDelegationState = NotificationDelegationState()
+        private set
+
+    init {
+        // Wire live WebSocket alert emission so `companion_ws_push` delivers real WS events to clients & UI!
+        riskRouter.addOrReplaceChannel(
+            object : NotificationChannel {
+                override val channelName: String = "companion_ws_push"
+                override val worksOfflineLan: Boolean = true
+                override suspend fun deliverAlert(severity: String, title: String, body: String) {
+                    engine.emitEmergencyAlertWs(severity, title, body)
+                }
+            },
+        )
+    }
+
+    fun updateNotificationDelegation(state: NotificationDelegationState) {
+        notificationDelegation = state
+    }
+
+    /**
+     * Launches the full production Butler Agent supervisor inside `scope` (`HostRuntime`):
+     * 1) Fast-track 0ms `SAFETY_ALERT` hardware bypass & event-driven `WatchRegistry` resumption via `engine.wsEvents`;
+     * 2) Dual-paced `GateModel` + `runWakeTurn` scheduler;
+     * 3) 15-second timed-watch poller + once-per-night `DreamingJob` consolidation (`03:00..04:59`).
+     */
+    fun launchHarnessSupervisor(
+        scope: CoroutineScope,
+        gateModel: GateModel? = null,
+    ): Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        // 1. Live event listener: subscribe eagerly (UNDISPATCHED) BEFORE any suspension so boot-time
+        //    driver attach/restore SAFETY_ALERT events are NEVER missed on replay=0 `engine.wsEvents`!
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.wsEvents.collect { wsEv ->
+                if (wsEv is WsEvent.EventIngested) {
+                    val ev = wsEv.event
+                    if (ev.salience == Salience.SAFETY_ALERT) {
+                        launch { runCatching { handleFastTrackSafetyEvent(ev) } }
+                    }
+                    val matchedWatch = watchRegistry.matchIncomingEvent(ev)
+                    if (matchedWatch != null) {
+                        launch {
+                            runCatching {
+                                runWakeTurn(
+                                    reason = WakeReason.ImmediateWake(listOf(ev.ingestSeq)),
+                                    resumedWatch = matchedWatch,
+                                )
+                            }.onFailure { err ->
+                                // Restore preempted/failed watch back into live WatchRegistry so the reminder is never dropped!
+                                if (err is TurnPreemptedException || err !is CancellationException) {
+                                    runCatching { watchRegistry.registerWatch(matchedWatch) }
+                                }
+                            }
+                        }
+                    }
+                    if (!engine.isPerceptionPaused()) {
+                        launch {
+                            val semHits = runCatching {
+                                evaluateSemanticWatchesForEvent(ev)
+                            }.getOrDefault(emptyList())
+                            for (hit in semHits) {
+                                runCatching {
+                                    runWakeTurn(
+                                        reason = WakeReason.ImmediateWake(listOf(ev.ingestSeq)),
+                                        triggeredSemanticWatch = hit,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val dueOnBoot = runCatching { recoverStateOnStartup() }.getOrDefault(emptyList())
+        for (watchEp in dueOnBoot) {
+            launch {
+                runCatching { runWakeTurn(WakeReason.ManualTick, resumedWatch = watchEp) }
+                    .onFailure { err ->
+                        if (err is TurnPreemptedException || err !is CancellationException) {
+                            runCatching { watchRegistry.registerWatch(watchEp) }
+                        }
+                    }
+            }
+        }
+
+        // 2. Timed watches + scheduled reminders + nightly Dreaming poller
+        launch {
+            var lastDreamDayKey = ""
+            while (isActive) {
+                delay(15_000L)
+                val now = System.currentTimeMillis()
+                for (due in watchRegistry.pollDueTimedWatches(now)) {
+                    runCatching { runWakeTurn(WakeReason.PeriodicTick, resumedWatch = due, nowMs = now) }
+                        .onFailure { err ->
+                            if (err is TurnPreemptedException || err !is CancellationException) {
+                                runCatching { watchRegistry.registerWatch(due) }
+                            }
+                        }
+                }
+                for (dueReminder in pollAndAdvanceDueReminders(now)) {
+                    dispatchReminderWithPresenceGate(dueReminder, now)
+                }
+                flushDeferredRemindersIfOccupied(now)
+                val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(now), ZoneId.systemDefault())
+                val dayKey = "${zdt.year}-${zdt.dayOfYear}"
+                if (zdt.hour in 3..4 && dayKey != lastDreamDayKey) {
+                    val ov = engine.overview(now)
+                    val rep = runCatching {
+                        dreamingJob.runIfEligible(
+                            localHour = zdt.hour,
+                            houseMode = ov.houseMode,
+                            isCharging = ov.isCharging,
+                            batteryPercent = 85,
+                            tempCelsius = ov.batteryTempCelsius,
+                            nowMs = now,
+                        )
+                    }.getOrNull()
+                    if (rep?.ran == true) {
+                        lastDreamDayKey = dayKey
+                    }
+                }
+                // Opportunistic 30-min home weather cache refresh (internally short-circuits in <1ms while fresh!)
+                runCatching {
+                    val prof = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE)
+                    if (prof != null && prof.hasLocationConfigured()) {
+                        weatherService.getOrRefreshHomeWeather(
+                            store = engine.store,
+                            profile = prof,
+                            egressPolicy = engine.worldSummary().egressPolicy,
+                            forceRefresh = false,
+                            nowMs = now,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2.5 Unified adaptive external real-driver (MIoT / Home Assistant) & LAN Wi-Fi presence poller:
+        // - Fast property-only delta poll: 4s when Web UI clients connected or within 15s of a device command, 15s idle;
+        // - Full topology/discovery sync: every 5 minutes; exponential backoff on repeated errors.
+        launch {
+            var lastFullSyncMs = System.currentTimeMillis()
+            var consecutiveErrors = 0
+            while (isActive) {
+                val now = System.currentTimeMillis()
+                val stage = runCatching { engine.overview(now).thermalStage }.getOrDefault(ThermalStage.NORMAL)
+                val activeWindow = hasActiveClientsProvider() || (now - engine.lastDeviceCommandAtMs) in 0L..15_000L
+                val baseDelayMs = when {
+                    stage != ThermalStage.NORMAL -> 20_000L
+                    activeWindow -> 4_000L
+                    else -> 15_000L
+                }
+                val backoffMs = if (consecutiveErrors > 0) minOf(60_000L, baseDelayMs * (1L shl consecutiveErrors.coerceAtMost(3))) else baseDelayMs
+                delay(backoffMs)
+                val pollNow = System.currentTimeMillis()
+                val needFullSync = (pollNow - lastFullSyncMs) >= 300_000L
+                val ok = runCatching {
+                    engine.pollExternalSourcesOnce(pollNow, fastOnly = !needFullSync)
+                }.isSuccess
+                if (ok && engine.lastExternalPollError == null) {
+                    consecutiveErrors = 0
+                    if (needFullSync) lastFullSyncMs = pollNow
+                } else {
+                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
+                }
+            }
+        }
+
+        // 3. Dual-paced perception -> unified FastQA Decision Hub (when local Gemma 4 is loaded) or fallback wake loop.
+        // Avoid double-gating: when fastQaRouter is attached, bypass legacy gateModel pre-advancing gateSeq before FastQA!
+        val effectiveSchedulerGate = if (fastQaRouter != null) null else gateModel
+        val schedJob = engine.launchScheduler(scope = this, gateModel = effectiveSchedulerGate) { reason ->
+            if (fastQaRouter != null && fastQaRouter.isAvailable() && reason !is WakeReason.SafetyAlert) {
+                processFastQaCycle(nowMs = System.currentTimeMillis())
+            } else if (reason is WakeReason.PeriodicTick && fastQaRouter != null && gateModel != null) {
+                val decision = engine.runGatePass(gateModel)
+                if (decision.shouldWakeButler) {
+                    runWakeTurn(reason)
+                }
+            } else {
+                runWakeTurn(reason)
+            }
+        }
+        schedJob.join()
+    }
+
+    /**
+     * Startup crash recovery (`docs/architecture.md` §3.2.3):
+     * 1) Recovers in-flight `pending_emergencies` (immediately alarming if past `deadlineMs`);
+     * 2) Recovers persisted `WATCHING` episodes (returning any watches that became due during downtime).
+     */
+    suspend fun recoverStateOnStartup(nowMs: Long = System.currentTimeMillis()): List<EpisodeRecord> {
+        val worldText = engine.worldSummary().toString().take(1500)
+        val policy = engine.worldSummary().egressPolicy
+        riskRouter.recoverPendingEmergencies(worldText, policy, nowMs)
+        memoryManager.syncOverrideConstraintsFromStore(nowMs)
+        return watchRegistry.recoverFromStore(nowMs)
+    }
+
+    /**
+     * Fast-track 0ms bypass for physical `Salience.SAFETY_ALERT` events (`docs/architecture.md` §4.4.1).
+     */
+    suspend fun handleFastTrackSafetyEvent(event: PerceptEvent, nowMs: Long = System.currentTimeMillis()) {
+        if (event.salience == Salience.SAFETY_ALERT) {
+            riskRouter.triggerHardwareFastTrack(
+                roomId = event.roomId,
+                title = "物理硬安防传感器快轨告警 (${event.roomId ?: "全屋"})",
+                body = event.summary,
+                nowMs = nowMs,
+            )
+        }
+    }
+
+    /**
+     * Evaluates active `SemanticWatchRule`s against an incoming event, enriching real camera
+     * `VISION` frame-diff events with an objective VLM caption (when `visionDescriber` is configured
+     * and an enabled watch targets that camera/room) so visual watches work end-to-end on real frames!
+     */
+    suspend fun evaluateSemanticWatchesForEvent(
+        event: PerceptEvent,
+        nowMs: Long = event.eventTimeMs,
+    ): List<SemanticWatchTriggerHit> {
+        var extraCaption: String? = null
+        val media = event.mediaRef
+        val describer = visionDescriber
+        if (event.modality == Modality.VISION &&
+            media != null &&
+            media.captionHint.isNullOrBlank() &&
+            describer != null &&
+            semanticWatchEvaluator.hasMatchingEnabledRule(event)
+        ) {
+            val policy = engine.worldSummary().egressPolicy
+            if (policy.allowKeyframeEgress && !policy.zeroEgress) {
+                extraCaption = runCatching {
+                    describer.describeKeyframes(listOf(media), frameBytesLookup, policy).firstOrNull()
+                }.getOrNull()
+            }
+        }
+        return semanticWatchEvaluator.evaluateEvent(event, nowMs = nowMs, extraCaption = extraCaption)
+    }
+
+    suspend fun activeHomeScopeId(): String {
+        val dynamicScope = runCatching { homeScopeIdProvider?.invoke()?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull()
+        return dynamicScope ?: engine.worldSummary().topology.homeId.trim().ifEmpty { "home_default" }
+    }
+
+    private fun situationKvKey(scopeId: String): String =
+        "living_situation_state_v1_${scopeId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}"
+
+    suspend fun currentLivingSituation(nowMs: Long = System.currentTimeMillis()): LivingSituationState =
+        situationMutex.withLock {
+            val scopeId = activeHomeScopeId()
+            val stored = runCatching {
+                engine.store.getKv<LivingSituationState>(situationKvKey(scopeId))
+            }.getOrNull()
+            (stored ?: LivingSituationState(homeScopeId = scopeId)).pruneExpired(nowMs)
+        }
+
+    suspend fun updateLivingSituation(
+        expectedHomeScopeId: String,
+        nowMs: Long = System.currentTimeMillis(),
+        transform: (LivingSituationState) -> LivingSituationState,
+    ): LivingSituationState? = situationMutex.withLock {
+        val currentScope = activeHomeScopeId()
+        if (currentScope != expectedHomeScopeId) {
+            return@withLock null // Guard against stale in-flight write after switching Xiaomi homes!
+        }
+        val key = situationKvKey(currentScope)
+        val existing = (runCatching { engine.store.getKv<LivingSituationState>(key) }.getOrNull()
+            ?: LivingSituationState(homeScopeId = currentScope)).pruneExpired(nowMs)
+        val updated = transform(existing).copy(homeScopeId = currentScope, updatedAtMs = nowMs).pruneExpired(nowMs)
+        engine.store.setKv(key, updated)
+        updated
+    }
+
+    /**
+     * Detects which room currently has an awake resident (`null` if AWAY/SLEEP or whole house appears vacant).
+     */
+    suspend fun detectActiveOccupiedRoom(
+        world: com.miloco.core.domain.WorldSummaryView? = null,
+        situation: LivingSituationState? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? {
+        val w = world ?: engine.worldSummary()
+        if (w.houseMode == HouseMode.AWAY || w.houseMode == HouseMode.SLEEP) return null
+        val sit = (situation ?: currentLivingSituation(nowMs)).pruneExpired(nowMs)
+
+        // 1. Fresh LivingSituationState PRESENT room (within 2 hours)
+        val sitRoom = sit.roomSituations.values
+            .filter { it.occupancyState == "PRESENT" && (nowMs - it.updatedAtMs) in 0L..(2 * 3_600_000L) }
+            .maxByOrNull { it.updatedAtMs }
+        if (sitRoom != null) return sitRoom.roomId
+
+        // 2. Hardware blackboard occupancy (radar / manual switch / recent percept)
+        val bbRoom = w.rooms
+            .filter { it.occupancy?.status == OccupancyStatus.OCCUPIED }
+            .maxByOrNull { it.occupancy?.lastActivityMs ?: 0L }
+        if (bbRoom != null) return bbRoom.roomId
+
+        // 3. Recent verified human speech or manual switch override within last 30 minutes
+        // (NEVER treat raw empty-room VISION motion ticks as confirmed human occupancy!)
+        return engine.recentEvents(25)
+            .firstOrNull { ev ->
+                (nowMs - ev.eventTimeMs) in 0L..(30 * 60_000L) &&
+                    !ev.roomId.isNullOrBlank() &&
+                    ev.modality in setOf(Modality.AUDIO, Modality.HUMAN_OVERRIDE)
+            }?.roomId
+    }
+
+    /**
+     * Presence-gated reminder dispatcher:
+     * - If house is AWAY/SLEEP or nobody is currently present in any room -> persists `DEFERRED_ABSENT` (0 speaker TTS!).
+     * - If a resident is present -> delivers in the resident's actual active room; falls back deterministically ONLY on real failure.
+     */
+    suspend fun dispatchReminderWithPresenceGate(
+        reminder: ScheduledReminder,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        val world = engine.worldSummary()
+        val scopeId = activeHomeScopeId()
+        val sit = currentLivingSituation(nowMs)
+        val activeRoom = detectActiveOccupiedRoom(world, sit, nowMs)
+        if (activeRoom == null) {
+            updateLivingSituation(scopeId, nowMs) { cur ->
+                val kept = cur.deferredReminders.filterNot { it.reminderId == reminder.reminderId }
+                cur.copy(
+                    deferredReminders = (kept + DeferredReminderOccurrence(
+                        reminderId = reminder.reminderId,
+                        title = reminder.title,
+                        instruction = reminder.instruction,
+                        roomId = reminder.roomId,
+                        dueAtMs = nowMs,
+                        expiresAtMs = nowMs + 2 * 3_600_000L,
+                        reason = "DEFERRED_ABSENT",
+                    )).takeLast(10),
+                )
+            }
+            return "DEFERRED_ABSENT"
+        }
+
+        // Always route reminder to the resident's ACTUAL occupied room (`activeRoom`), not a stale/empty preset room!
+        val deliveredByButler = runCatching {
+            val ep = runWakeTurn(
+                reason = WakeReason.PeriodicTick,
+                triggeredReminder = reminder.copy(roomId = activeRoom),
+                nowMs = nowMs,
+            )
+            ep.actionsTaken.any {
+                it.startsWith("ask_speaker(") ||
+                    it.startsWith("voice_reply_speaker(") ||
+                    it.startsWith("notify(")
+            }
+        }.getOrDefault(false)
+
+        if (!deliveredByButler) {
+            val fallbackOk = runCatching { deliverGuaranteedReminderFallback(reminder, overrideRoomId = activeRoom) }.getOrDefault(false)
+            return if (fallbackOk) "DELIVERED_FALLBACK" else "DELIVERY_FAILED"
+        }
+        return "DELIVERED"
+    }
+
+    suspend fun flushDeferredRemindersIfOccupied(nowMs: Long = System.currentTimeMillis()): Int {
+        val scopeId = activeHomeScopeId()
+        val sit = currentLivingSituation(nowMs)
+        if (sit.deferredReminders.isEmpty()) return 0
+        val activeRoom = detectActiveOccupiedRoom(engine.worldSummary(), sit, nowMs) ?: return 0
+        val toDeliver = sit.deferredReminders.filter { it.expiresAtMs > nowMs }
+        if (toDeliver.isEmpty()) return 0
+        var delivered = 0
+        val deliveredIds = HashSet<String>()
+        for (def in toDeliver) {
+            val synthetic = ScheduledReminder(
+                reminderId = def.reminderId,
+                title = def.title,
+                instruction = "${def.instruction}（此前你不在屋里已暂缓，现在顺便提醒你）",
+                nextTriggerAtMs = def.dueAtMs,
+                roomId = activeRoom,
+                createdAtMs = def.dueAtMs,
+                updatedAtMs = nowMs,
+            )
+            val res = dispatchReminderWithPresenceGate(synthetic, nowMs)
+            if (res.startsWith("DELIVERED")) {
+                delivered += 1
+                deliveredIds.add(def.reminderId)
+            }
+        }
+        if (deliveredIds.isNotEmpty()) {
+            updateLivingSituation(scopeId, nowMs) { cur ->
+                cur.copy(deferredReminders = cur.deferredReminders.filterNot { it.reminderId in deliveredIds })
+            }
+        }
+        return delivered
+    }
+
+    /**
+     * Passive 90-second conversation/visual observer turn:
+     * Runs strictly with `SITUATION_OBSERVER_ONLY_TOOLS` (`update_situation_state` + `finish_turn` ONLY —
+     * ZERO device control, ZERO scene execution, ZERO profile mutation!) so casual room conversation
+     * updates the Butler's Living Situation Model safely without ever triggering switches or scenes.
+     */
+    suspend fun runPassiveSituationDigest(nowMs: Long = System.currentTimeMillis()): EpisodeRecord? {
+        if (engine.isPerceptionPaused()) return null
+        val ov = engine.overview(nowMs)
+        if (ov.pendingButlerEventCount <= 0L) return null
+        return runWithPriorityPreemption(TurnPriority.PERIODIC) {
+            val baseButlerSeq = engine.overview(nowMs).butlerSeq
+            val packet = engine.prepareButlerWakePacket(WakeReason.PeriodicTick, nowMs)
+            val turnStartSeq = maxOf(packet.toSeq, engine.overview(nowMs).latestIngestSeq)
+            val record = executeBoundedLoop(
+                priority = TurnPriority.PERIODIC,
+                callerRole = MemberRole.MEMBER,
+                baseButlerSeq = baseButlerSeq,
+                turnStartSeq = turnStartSeq,
+                packet = packet,
+                directUserRequest = null,
+                resumedWatch = null,
+                inputChannel = ButlerInputChannel.PASSIVE_OBSERVER,
+                nowMs = nowMs,
+            )
+            engine.commitButlerWakePacket(packet, nowMs)
+            record
+        }
+    }
+
+    /**
+     * Deterministic local fallback for due `ScheduledReminder`s when the LLM turn fails,
+     * is preempted, or answers in plain text without invoking a delivery tool.
+     */
+    suspend fun deliverGuaranteedReminderFallback(
+        reminder: ScheduledReminder,
+        overrideRoomId: String? = null,
+    ): Boolean {
+        val title = "定时提醒：${reminder.title}"
+        val body = reminder.instruction
+        val activeRoom = overrideRoomId ?: detectActiveOccupiedRoom()
+        var deliveredAny = false
+        if (activeRoom != null && !isRoomVoiceBlocked(activeRoom)) {
+            val speech = "$title，$body".take(60)
+            val customVoice = voiceReplySpeakerHandler
+            if (customVoice != null) {
+                if (runCatching { customVoice(activeRoom, speech) }.getOrNull()?.spoken == true) {
+                    deliveredAny = true
+                }
+            } else {
+                if (runCatching { speakerAskHandler(activeRoom, speech) }.getOrNull() != null) {
+                    deliveredAny = true
+                }
+            }
+        }
+        val targetChannelNames = setOf("companion_ws_push", "local_host_siren_red_flash")
+        for (ch in riskRouter.registeredChannels().filter { it.channelName in targetChannelNames }) {
+            if (runCatching { ch.deliverAlert("IMPORTANT", title, body) }.isSuccess) {
+                deliveredAny = true
+            }
+        }
+        return deliveredAny
+    }
+
+    suspend fun pollAndAdvanceDueReminders(nowMs: Long = System.currentTimeMillis()): List<ScheduledReminder> {
+        val enabled = engine.store.listScheduledReminders(onlyEnabled = true)
+        val due = ArrayList<ScheduledReminder>()
+        for (rule in enabled) {
+            if (rule.nextTriggerAtMs <= nowMs) {
+                // Persist nextTriggerAtMs / ONE_SHOT disable BEFORE executing the turn so crashes never loop!
+                val advanced = if (rule.scheduleKind == ReminderScheduleKind.ONE_SHOT) {
+                    rule.copy(
+                        enabled = false,
+                        lastTriggeredAtMs = nowMs,
+                        updatedAtMs = nowMs,
+                    )
+                } else {
+                    rule.copy(
+                        lastTriggeredAtMs = nowMs,
+                        nextTriggerAtMs = ReminderScheduleCalculator.computeNextTriggerMs(rule, nowMs),
+                        updatedAtMs = nowMs,
+                    )
+                }
+                engine.store.saveScheduledReminder(advanced)
+                due.add(advanced)
+            }
+        }
+        return due
+    }
+
+    /**
+     * Runs a wake-driven Butler Turn (consuming unconsumed events via `engine.runButlerWakePass` only AFTER
+     * preempting any strictly lower-priority in-flight turn).
+     */
+    suspend fun runWakeTurn(
+        reason: WakeReason,
+        resumedWatch: EpisodeRecord? = null,
+        triggeredReminder: ScheduledReminder? = null,
+        triggeredSemanticWatch: SemanticWatchTriggerHit? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): EpisodeRecord {
+        val priority = when (reason) {
+            is WakeReason.SafetyAlert -> TurnPriority.SAFETY
+            is WakeReason.ImmediateWake -> TurnPriority.URGENT
+            WakeReason.PeriodicTick, WakeReason.ManualTick -> TurnPriority.PERIODIC
+        }
+        return runWithPriorityPreemption(priority) {
+            val baseButlerSeq = engine.overview(nowMs).butlerSeq
+            val packet = engine.prepareButlerWakePacket(reason, nowMs)
+            val turnStartSeq = maxOf(packet.toSeq, engine.overview(nowMs).latestIngestSeq)
+            val hasUnconsumedAudio = packet.timeline.any { !it.isLookbackContext && it.modality == Modality.AUDIO }
+            val wakeChannel = if (hasUnconsumedAudio && priority != TurnPriority.SAFETY) {
+                ButlerInputChannel.AMBIENT_AUDIO
+            } else {
+                ButlerInputChannel.BACKGROUND_WAKE
+            }
+            val wakeRole = if (wakeChannel.isAmbientAudio) MemberRole.MEMBER else MemberRole.ADMIN
+            val record = executeBoundedLoop(
+                priority = priority,
+                callerRole = wakeRole,
+                baseButlerSeq = baseButlerSeq,
+                turnStartSeq = turnStartSeq,
+                packet = packet,
+                directUserRequest = null,
+                resumedWatch = resumedWatch,
+                triggeredReminder = triggeredReminder,
+                triggeredSemanticWatch = triggeredSemanticWatch,
+                inputChannel = wakeChannel,
+                nowMs = nowMs,
+            )
+            // Commit butlerSeq ONLY after inference completes so preempted/failed turns never drop events!
+            engine.commitButlerWakePacket(packet, nowMs)
+            record
+        }
+    }
+
+    /**
+     * Unified v6 `FastQA`（「快问快答」/ Decisions）cycle over the causal `(butlerSeq, latestSeq]` bundle:
+     * 1. Single Prefill + shared-KV multi-question probing (universal + vision add-ons + audio add-on + follow-up);
+     * 2. Silently updates `LivingSituationState` occupancy / sleeping / voice-interrupt flags when images ran;
+     * 3. Dispatches the deterministic route (`HARD_SAFETY_FAST_TRACK`, `SEMANTIC_DANGER_VERIFY`,
+     *    `SEMANTIC_DANGER_CHECK`, `SILENT_NO_OP`, `SILENT_MEMORIZE`, `LOCAL_SHARED_KV`,
+     *    `CLOUD_NATIVE_AUDIO`, or `CLOUD_LOCAL_HANDOFF`) while preserving all RBAC & verification invariants!
+     */
+    suspend fun processFastQaCycle(
+        roomIdHint: String? = null,
+        includeMemberReferences: Boolean = false,
+        forceReevaluate: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): DecisionTrace? = fastQaMutex.withLock {
+        processFastQaCycleUnlocked(
+            roomIdHint = roomIdHint,
+            includeMemberReferences = includeMemberReferences,
+            forceReevaluate = forceReevaluate,
+            nowMs = nowMs,
+        )
+    }
+
+    /** Caller MUST hold `fastQaMutex` via `withFastQaLock`. */
+    suspend fun processFastQaCycleUnlocked(
+        roomIdHint: String? = null,
+        includeMemberReferences: Boolean = false,
+        forceReevaluate: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): DecisionTrace? {
+        val router = fastQaRouter ?: return null
+        val perceptionGenBefore = engine.currentPerceptionGeneration()
+        val bundle = engine.prepareFastQaContextBundle(nowMs)
+        if (bundle.events.isEmpty() && !bundle.hasPhysicalHardAlarm && bundle.latestAudioPcm16Le == null) {
+            return null
+        }
+        if (engine.isPerceptionPaused() && !bundle.hasPhysicalHardAlarm) {
+            return null
+        }
+        if (!forceReevaluate &&
+            bundle.toSeq <= bundle.previousGateSeq &&
+            !bundle.hasPhysicalHardAlarm &&
+            bundle.latestAudioPcm16Le == null
+        ) {
+            return null
+        }
+
+        val world = engine.worldSummary()
+        val roomId = roomIdHint
+            ?: bundle.latestAudioRoomId
+            ?: bundle.events.lastOrNull { !it.roomId.isNullOrBlank() }?.roomId
+            ?: "living_room"
+        val roomCameras = world.topology.cameras.filter {
+            it.enabled && it.primaryRoom == roomId && !engine.isCameraShutterClosed(it.id)
+        }
+        val roomCameraIds = world.topology.cameras
+            .filter {
+                it.enabled && !engine.isCameraShutterClosed(it.id) &&
+                    (it.primaryRoom == roomId || roomId in it.visibleRooms)
+            }
+            .map { it.id }
+            .toSet()
+        val roomHasCamera = roomCameras.isNotEmpty()
+        // Restrict masked keyframes STRICTLY to enabled cameras covering `roomId` so rooms without a covering
+        // camera never borrow another room's frame and misattribute sleeping/occupancy LivingSituationState!
+        val roomFrameRefs = bundle.maskedKeyframeRefs
+            .filter { ref -> roomCameraIds.isNotEmpty() && ref.cameraId in roomCameraIds }
+        val latestFrameCapturedAtMs = roomFrameRefs.maxOfOrNull { it.capturedAtMs }
+        val maskedImages = roomFrameRefs
+            .mapNotNull { ref ->
+                runCatching { frameBytesLookup(ref) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            }.takeLast(2)
+
+        // Attach <=4 member reference photos ONLY on demand (e.g. door unlock / occupancy transition / requested)
+        val wantRefs = includeMemberReferences ||
+            bundle.events.any { ev ->
+                ev.modality == Modality.IOT_STATE &&
+                    ("unlock" in ev.summary.lowercase() || "开锁" in ev.summary || "门" in ev.summary)
+            }
+        val memberRefs = if (wantRefs && (maskedImages.isNotEmpty() || roomHasCamera)) {
+            val prof = runCatching { engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE) }.getOrNull()
+            prof?.members.orEmpty().take(FastQaDecisionRouter.MAX_MEMBER_REFERENCES).mapNotNull { m ->
+                val photo = runCatching { memberPhotoLookup(m.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                if (photo != null) Triple(m.id, m.name.ifBlank { m.id }, photo) else null
+            }
+        } else {
+            emptyList()
+        }
+
+        val inFollowUp = echoGuardProvider()?.isInFollowUpWindow(roomId, nowMs) == true
+        val sourceChannel = when {
+            bundle.latestAudioPcm16Le != null -> ButlerInputChannel.AMBIENT_AUDIO.name
+            maskedImages.isNotEmpty() -> "VISION_FRAME"
+            else -> ButlerInputChannel.BACKGROUND_WAKE.name
+        }
+
+        val camSource = cameraSource
+        val outcome = router.evaluateAndRoute(
+            input = FastQaInputBundle(
+                contextText = bundle.renderedContextText,
+                roomId = roomId,
+                sourceChannel = sourceChannel,
+                imageJpegs = maskedImages,
+                memberReferences = memberRefs,
+                audioPcm16k = bundle.latestAudioPcm16Le,
+                hasPhysicalHardAlarm = bundle.hasPhysicalHardAlarm,
+                roomHasAuthorizedCamera = roomHasCamera,
+                inFollowUpWindow = inFollowUp,
+                isDirectUser = false,
+            ),
+            egressPolicy = world.egressPolicy,
+            cloudSupportsAudio = llmBackend.supportsAudio,
+            onDemandFramePuller = if (roomHasCamera && camSource != null) {
+                { rId ->
+                    val cam = world.topology.cameras.firstOrNull {
+                        it.enabled && (rId == null || it.primaryRoom == rId) && !engine.isCameraShutterClosed(it.id)
+                    } ?: roomCameras.firstOrNull()
+                    cam?.let { runCatching { camSource.captureMaskedSnapshot(it.id) }.getOrNull() }
+                }
+            } else {
+                null
+            },
+            nowMs = nowMs,
+        )
+
+        val trace = outcome.trace
+        val vec = trace.vector
+
+        // HARD PRIVACY REVOCATION GUARD: If resident toggled perceptionPaused while FastQA was running,
+        // abort ALL non-hardware-alarm follow-ups (no cached continuation, no memory note, no cloud egress, no actuation!).
+        val perceptionRevokedMidFlight = engine.isPerceptionPaused() ||
+            engine.currentPerceptionGeneration() != perceptionGenBefore
+        if (perceptionRevokedMidFlight && trace.route != DecisionRoute.HARD_SAFETY_FAST_TRACK) {
+            bundle.latestAudioSegmentId?.let { engine.consumeInMemoryAudio(it, nowMs) }
+            engine.commitGateOnlyCursor(bundle.toSeq)
+            return trace.copy(note = "${trace.note} (感知已在评估期间暂停，已丢弃后续动作)")
+        }
+
+        // If FastQA inference failed on a background event, do NOT consume volatile PCM or commit gateSeq
+        // as a quiet observation — retain the evidence within its privacy TTL for bounded retry!
+        if (outcome.inferenceFailed && trace.route == DecisionRoute.SILENT_NO_OP) {
+            return trace
+        }
+
+        // Silently refresh RoomSituation whenever vision add-ons ran, preserving original frame capture time
+        if (vec.peopleCountLabel != null || vec.pSleeping != null || vec.pOkToVoiceInterrupt != null) {
+            val visualTs = if (outcome.pulledOnDemandFrame != null) nowMs else (latestFrameCapturedAtMs ?: nowMs)
+            updateRoomSituationFromFastQa(roomId, world.topology.roomName(roomId), vec, nowMs, visualTs)
+        }
+
+        // Consume volatile PCM segment after evaluation so it is never replayed in subsequent ticks.
+        // HARD PRIVACY INVARIANT: If perceptionPaused was toggled mid-FastQA, consumeInMemoryAudio returns null;
+        // NEVER fall back to stale bundle PCM bytes!
+        val consumedPcm = if (engine.isPerceptionPaused()) {
+            bundle.latestAudioSegmentId?.let { engine.consumeInMemoryAudio(it, nowMs) }
+            null
+        } else if (bundle.latestAudioSegmentId != null) {
+            engine.consumeInMemoryAudio(bundle.latestAudioSegmentId!!, nowMs)
+        } else {
+            bundle.latestAudioPcm16Le
+        }
+
+        when (trace.route) {
+            DecisionRoute.HARD_SAFETY_FAST_TRACK -> {
+                val alarmEv = bundle.events.lastOrNull { it.salience == Salience.SAFETY_ALERT }
+                riskRouter.triggerHardwareFastTrack(
+                    roomId = alarmEv?.roomId ?: roomId,
+                    title = "物理硬安防传感器快轨告警 (${alarmEv?.roomId ?: roomId})",
+                    body = alarmEv?.summary ?: bundle.renderedContextText.take(240),
+                    nowMs = nowMs,
+                )
+                engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.SafetyAlert(listOf(bundle.toSeq)), nowMs)
+                return trace
+            }
+
+            DecisionRoute.SEMANTIC_DANGER_VERIFY -> {
+                // Extract factual transcript/acoustic summary from cached KV so the independent verifier
+                // actually sees WHAT was heard (instead of only "7320ms audio segment")!
+                val eval = outcome.evaluation
+                val soundDetail = if (trace.hasAudio && eval != null && eval.ok) {
+                    router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 96)?.text?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                val enrichedContext = buildString {
+                    if (soundDetail != null) {
+                        append("【本地多模态原声内容摘录】").append(soundDetail).append("\n")
+                    }
+                    if (trace.visionPulledOnDemand) {
+                        append("【已按需联动同房摄像头复查】人数估计=").append(vec.peopleCountLabel ?: "未知")
+                        vec.pSleeping?.let { append("，睡眠概率=").append("%.2f".format(it)) }
+                        append("\n")
+                    }
+                    append(bundle.renderedContextText)
+                }
+                val category = inferEmergencyCategory(enrichedContext, bundle.latestAudioTriggerKind?.name)
+                val emg = riskRouter.submitInferredEmergency(
+                    roomId = roomId,
+                    category = category,
+                    title = "多模态 FastQA 疑似高危险情 (p_danger=${"%.2f".format(vec.pDanger)})",
+                    body = enrichedContext.take(480),
+                    worldContextText = enrichedContext.take(1_600),
+                    egressPolicy = world.egressPolicy,
+                    nowMs = nowMs,
+                )
+                val finalTrace = trace.copy(note = "${trace.note} -> RiskRouter=${emg.status}")
+                router.recordTrace(finalTrace)
+                saveFastQaEpisode(
+                    roomId = roomId,
+                    decision = if (emg.status == EmergencyStatus.DISMISSED_FALSE_ALARM) TurnDecision.NO_OP else TurnDecision.ESCALATED,
+                    auditSummary = "多模态安全复核结果：${emg.status}（${emg.verdictNote}）",
+                    actionsTaken = listOf("risk_router:${emg.status}"),
+                    modelUsed = "local:fastqa+risk_router",
+                    trace = finalTrace,
+                    nowMs = nowMs,
+                )
+                engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+                return finalTrace
+            }
+
+            DecisionRoute.SEMANTIC_DANGER_CHECK -> {
+                val canSpeak = vec.voiceInterruptAllowed && !isRoomVoiceBlocked(roomId, nowMs)
+                var actuallySpoken = false
+                if (canSpeak) {
+                    val gentlePrompt = "刚才好像听到异常动静，请问您没事吧？需要帮忙吗？"
+                    val customVoice = voiceReplySpeakerHandler
+                    actuallySpoken = if (customVoice != null) {
+                        runCatching { customVoice(roomId, gentlePrompt) }.getOrNull()?.spoken == true
+                    } else {
+                        runCatching { speakerAskHandler(roomId, gentlePrompt) }.getOrNull() != null
+                    }
+                }
+                val watchEp = saveFastQaEpisode(
+                    roomId = roomId,
+                    decision = TurnDecision.WATCHING,
+                    auditSummary = "多模态中危关怀复查 (p_danger=${"%.2f".format(vec.pDanger)}，已按需拉图=${trace.visionPulledOnDemand})",
+                    actionsTaken = if (actuallySpoken) listOf("gentle_room_check($roomId)") else listOf("silent_danger_watch($roomId)"),
+                    modelUsed = "local:fastqa",
+                    trace = trace,
+                    watchFilter = WatchTriggerFilter(roomId = roomId),
+                    checkAfterMs = nowMs + 120_000L,
+                    expiresAtMs = nowMs + 600_000L,
+                    nowMs = nowMs,
+                )
+                watchRegistry.registerWatch(watchEp)
+                engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+                return trace
+            }
+
+            DecisionRoute.SILENT_NO_OP -> {
+                // 0-Decode silent exit: advance ONLY gateSeq so events 1..5 stay anchored for event 6!
+                engine.commitGateOnlyCursor(bundle.toSeq)
+                return trace
+            }
+
+            DecisionRoute.SILENT_MEMORIZE -> {
+                // Read-only PASSIVE_OBSERVER memory precipitation (ZERO device actuation!)
+                val eval = outcome.evaluation
+                val obs = if (eval != null && eval.kvRollbackOk) {
+                    router.generateCachedSilentObservation(eval.cacheEpochId, maxTokens = 64)
+                } else {
+                    null
+                }
+                val noteText = obs?.text?.trim()?.takeIf { it.isNotEmpty() }
+                if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGenBefore) {
+                    engine.commitGateOnlyCursor(bundle.toSeq)
+                    return trace.copy(note = "${trace.note} (感知在生成摘要期间暂停，已丢弃记忆写入)")
+                }
+                if (noteText != null) {
+                    appendSilentConversationNote(roomId = roomId, summary = noteText, nowMs = nowMs)
+                }
+                val finalTrace = if (obs != null && obs.ok) {
+                    trace.copy(
+                        decodeMs = obs.decodeMs,
+                        usedMtp = obs.usedMtp,
+                        mtpDrafted = obs.mtpDrafted,
+                        mtpAccepted = obs.mtpAccepted,
+                    )
+                } else {
+                    trace
+                }
+                router.recordTrace(finalTrace)
+                engine.commitGateOnlyCursor(bundle.toSeq)
+                return finalTrace
+            }
+
+            DecisionRoute.LOCAL_SHARED_KV -> {
+                val eval = outcome.evaluation
+                if (eval == null || !eval.ok) {
+                    engine.commitGateOnlyCursor(bundle.toSeq)
+                    return trace
+                }
+                return executeLocalSharedKvTurn(
+                    router = router,
+                    bundle = bundle,
+                    roomId = roomId,
+                    world = world,
+                    baseTrace = trace,
+                    cacheEpochId = eval.cacheEpochId,
+                    consumedPcm = consumedPcm,
+                    perceptionGenBefore = perceptionGenBefore,
+                    nowMs = nowMs,
+                )
+            }
+
+            DecisionRoute.CLOUD_NATIVE_AUDIO -> {
+                val wavAttachment = consumedPcm?.takeIf { it.size >= 2 }?.let {
+                    FastQaDecisionRouter.buildCloudAudioAttachment(it)
+                }
+                if (wavAttachment == null) {
+                    // Perception paused or audio expired mid-flight: do NOT transmit unattached audio!
+                    engine.commitGateOnlyCursor(bundle.toSeq)
+                    return trace
+                }
+                val prompt = buildString {
+                    append("【来自").append(world.topology.roomName(roomId)).append("的环境原声请求，已由本地 FastQA 路由至云端原生音频】\n")
+                    append(bundle.renderedContextText.take(1_200))
+                }
+                val nativeRes = runCatching {
+                    askButler(
+                        userRequest = prompt,
+                        callerRole = MemberRole.MEMBER,
+                        nowMs = nowMs,
+                        inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                        sourceRoomId = roomId,
+                        audioAttachment = wavAttachment,
+                        decisionTraceOverride = trace,
+                    )
+                }
+                if (nativeRes.isFailure) {
+                    // Graceful failover if primary audio-capable cloud model went down / fell over to text-only!
+                    val eval = outcome.evaluation
+                    val handoff = if (eval != null && eval.ok) {
+                        router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 128)
+                    } else {
+                        null
+                    }
+                    val fallbackTrace = trace.copy(
+                        route = DecisionRoute.CLOUD_LOCAL_HANDOFF,
+                        cloudAudioMode = "local_gemma4_transcript_handoff_failover",
+                        note = "${trace.note} (原生音频云端失败，已降级为本地转录交接)",
+                    )
+                    router.recordTrace(fallbackTrace)
+                    val handoffText = handoff?.text?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: bundle.renderedContextText.take(1_200)
+                    askButler(
+                        userRequest = handoffText,
+                        callerRole = MemberRole.MEMBER,
+                        nowMs = nowMs,
+                        inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                        sourceRoomId = roomId,
+                        decisionTraceOverride = fallbackTrace,
+                    )
+                    return fallbackTrace
+                }
+                return trace
+            }
+
+            DecisionRoute.CLOUD_LOCAL_HANDOFF, DecisionRoute.CLOUD_ONLY_DIRECT -> {
+                val eval = outcome.evaluation
+                val handoff = if (trace.hasAudio && eval != null && eval.ok) {
+                    router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 128)
+                } else {
+                    null
+                }
+                val finalTrace = if (handoff != null && handoff.ok) {
+                    trace.copy(
+                        decodeMs = handoff.decodeMs,
+                        usedMtp = handoff.usedMtp,
+                        mtpDrafted = handoff.mtpDrafted,
+                        mtpAccepted = handoff.mtpAccepted,
+                    )
+                } else {
+                    trace
+                }
+                router.recordTrace(finalTrace)
+                val handoffText = handoff?.text?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: bundle.renderedContextText.take(1_200)
+                if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGenBefore) {
+                    engine.commitGateOnlyCursor(bundle.toSeq)
+                    return finalTrace.copy(note = "${finalTrace.note} (感知在转录期间暂停，已中止交接)")
+                }
+                val handoffChannel = if (trace.hasAudio) {
+                    ButlerInputChannel.AMBIENT_AUDIO
+                } else {
+                    ButlerInputChannel.BACKGROUND_WAKE
+                }
+                if (handoffChannel == ButlerInputChannel.AMBIENT_AUDIO) {
+                    askButler(
+                        userRequest = handoffText,
+                        callerRole = MemberRole.MEMBER,
+                        nowMs = nowMs,
+                        inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                        sourceRoomId = roomId,
+                        decisionTraceOverride = finalTrace,
+                    )
+                } else {
+                    // Non-audio background observations (vision/IoT) MUST NOT acquire direct-user command authority!
+                    runWakeTurn(
+                        reason = WakeReason.ImmediateWake(listOf(bundle.toSeq)),
+                        nowMs = nowMs,
+                    )
+                }
+                return finalTrace
+            }
+        }
+    }
+
+    private suspend fun executeLocalSharedKvTurn(
+        router: FastQaDecisionRouter,
+        bundle: MilocoEngine.FastQaContextBundle,
+        roomId: String,
+        world: com.miloco.core.domain.WorldSummaryView,
+        baseTrace: DecisionTrace,
+        cacheEpochId: Long,
+        consumedPcm: ByteArray?,
+        perceptionGenBefore: Long,
+        nowMs: Long,
+    ): DecisionTrace {
+        val roomLabel = world.topology.roomName(roomId)
+        val devicesBrief = world.rooms.flatMap { r ->
+            r.devices.take(8).map { d ->
+                "${d.id}(${d.name}, room=${r.roomId}, props=${d.properties.entries.take(3).joinToString(",") { "${it.key}=${it.value}" }})"
+            }
+        }.take(24).joinToString("; ")
+        val localTools = FULL_BUTLER_TOOLS.filter {
+            it.name in setOf("control_device", "ask_via_speaker", "finish_turn")
+        }
+        val toolDecls = SupervisorIsolatedInferenceClient.formatGemma4ToolDeclarations(
+            ChatCompletionRequest(messages = emptyList(), tools = localTools),
+        )
+        val contPrompt = buildString {
+            append("你是 Miloco 家庭管家。请直接回应或处理上方").append(roomLabel).append("的请求。")
+            if (baseTrace.vector.pSensitive >= FastQaDecisionRouter.THRESHOLD_SENSITIVE) {
+                append("注意：该请求涉及门锁/安防/敏感边界，环境语音严禁直接解锁或关闭安防，请礼貌提示主人在 App 中亲自确认。")
+            }
+            append("\n可用设备: ").append(devicesBrief)
+            append("\n如需控家或播报请直接输出 Gemma 4 工具调用，否则给出简短自然的中文回复（不超过 60 字）：\n")
+            append(toolDecls)
+        }
+
+        val comp = router.executor.completeFromCached(
+            expectedCacheEpochId = cacheEpochId,
+            continuationPrompt = contPrompt,
+            maxTokens = 200,
+            useMtp = true,
+        )
+        if (engine.isPerceptionPaused() || engine.currentPerceptionGeneration() != perceptionGenBefore) {
+            engine.commitGateOnlyCursor(bundle.toSeq)
+            return baseTrace.copy(note = "${baseTrace.note} (感知在本地生成期间暂停，已取消控家与播报)")
+        }
+        if (comp == null || !comp.ok) {
+            val failNote = "本地共享 KV 续写失败 (${comp?.error ?: "null"})"
+            val failTrace = baseTrace.copy(note = "${baseTrace.note} -> $failNote")
+            router.recordTrace(failTrace)
+            // Graceful fallback when cloud text egress is allowed so the resident's request isn't dropped!
+            if (world.egressPolicy.canSendText) {
+                val wavAttachment = if (world.egressPolicy.canSendAudioAsr && llmBackend.supportsAudio) {
+                    consumedPcm?.takeIf { it.size >= 2 }?.let { FastQaDecisionRouter.buildCloudAudioAttachment(it) }
+                } else {
+                    null
+                }
+                runCatching {
+                    askButler(
+                        userRequest = bundle.renderedContextText.take(1_200),
+                        callerRole = MemberRole.MEMBER,
+                        nowMs = nowMs,
+                        inputChannel = if (baseTrace.hasAudio) ButlerInputChannel.AMBIENT_AUDIO else ButlerInputChannel.BACKGROUND_WAKE,
+                        sourceRoomId = roomId,
+                        audioAttachment = wavAttachment,
+                        decisionTraceOverride = failTrace,
+                    )
+                }.onFailure {
+                    saveFastQaEpisode(
+                        roomId = roomId,
+                        decision = TurnDecision.NO_OP,
+                        auditSummary = "$failNote（云端兜底亦不可用）",
+                        actionsTaken = listOf("local_shared_kv_failed"),
+                        modelUsed = "local:${router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
+                        trace = failTrace,
+                        nowMs = nowMs,
+                    )
+                    engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+                }
+            } else {
+                saveFastQaEpisode(
+                    roomId = roomId,
+                    decision = TurnDecision.NO_OP,
+                    auditSummary = failNote,
+                    actionsTaken = listOf("local_shared_kv_failed"),
+                    modelUsed = "local:${router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
+                    trace = failTrace,
+                    nowMs = nowMs,
+                )
+                engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+            }
+            return failTrace
+        }
+
+        val finalTrace = baseTrace.copy(
+            decodeMs = comp.decodeMs,
+            usedMtp = comp.usedMtp,
+            mtpDrafted = comp.mtpDrafted,
+            mtpAccepted = comp.mtpAccepted,
+        )
+        router.recordTrace(finalTrace)
+
+        val rawText = comp.text
+        val (cleanedReply, toolCalls) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(rawText)
+        val actionsTaken = ArrayList<String>()
+        val isSensitive = baseTrace.vector.pSensitive >= FastQaDecisionRouter.THRESHOLD_SENSITIVE
+        val episodeId = "ep_local_${UUID.randomUUID().toString().take(8)}"
+        val voiceAllowed = finalTrace.vector.voiceInterruptAllowed && !isRoomVoiceBlocked(roomId, nowMs)
+        var explicitSpokenReply: String? = null
+        var explicitFinishSummary: String? = null
+        var spokeExplicitly = false
+
+        for (tc in toolCalls) {
+            val args = parseArgs(tc.argumentsJson)
+            when (tc.name) {
+                "control_device" -> {
+                    val devId = args["deviceId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val prop = args["property"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val rawValEl = args["value"]
+                    if (devId.isNotEmpty() && prop.isNotEmpty() && rawValEl != null && rawValEl !is JsonNull) {
+                        val rawVal = normalizeToolControlValue(rawValEl)
+                        val targetDev = world.rooms.flatMap { it.devices }.firstOrNull { it.id == devId }
+                        val riskClass = targetDev?.let { classifyActuationRisk(it.category, prop, rawVal) }
+                        if (riskClass == ActuationRisk.IRREVERSIBLE || isSensitive) {
+                            actionsTaken.add("RBAC_DENIED:$devId.$prop")
+                        } else {
+                            val actionNowMs = System.currentTimeMillis()
+                            runCatching {
+                                val outcome = engine.executeDeviceCommand(
+                                    command = DeviceCommand(
+                                        deviceId = devId,
+                                        property = prop,
+                                        value = rawVal,
+                                        actor = CommandActor.Butler(episodeId),
+                                        humanApproved = false,
+                                        reason = "本地 Gemma 4 Shared-KV 快速响应",
+                                    ),
+                                    baseButlerSeq = bundle.butlerFromSeq,
+                                    wakeToSeq = bundle.toSeq,
+                                    directUserOverride = baseTrace.hasAudio && (
+                                        baseTrace.vector.pNeedReact >= FastQaDecisionRouter.THRESHOLD_NEED_REACT ||
+                                            (baseTrace.vector.pContinuation ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_REACT
+                                    ),
+                                    nowMs = actionNowMs,
+                                )
+                                when (outcome) {
+                                    is CommandOutcome.Executed -> actionsTaken.add("$devId.$prop=$rawVal")
+                                    is CommandOutcome.QueuedForApproval -> actionsTaken.add("QUEUED_APPROVAL:$devId.$prop")
+                                }
+                            }.onFailure { err ->
+                                actionsTaken.add("BLOCKED:$devId.$prop(${err.message?.take(48) ?: err::class.simpleName})")
+                            }
+                        }
+                    }
+                }
+
+                "ask_via_speaker" -> {
+                    val targetRoom = args["roomId"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null } ?: roomId
+                    val prompt = args["shortPrompt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (prompt.isNotEmpty()) {
+                        explicitSpokenReply = prompt
+                        val roomVoiceOk = finalTrace.vector.voiceInterruptAllowed && !isRoomVoiceBlocked(targetRoom, nowMs)
+                        if (roomVoiceOk && !spokeExplicitly) {
+                            val customVoice = voiceReplySpeakerHandler
+                            val ok = if (customVoice != null) {
+                                runCatching { customVoice(targetRoom, prompt.take(90)) }.getOrNull()?.spoken == true
+                            } else {
+                                runCatching { speakerAskHandler(targetRoom, prompt.take(90)) }.getOrNull() != null
+                            }
+                            if (ok) {
+                                spokeExplicitly = true
+                                actionsTaken.add("ask_speaker($targetRoom)")
+                            }
+                        } else if (!roomVoiceOk) {
+                            actionsTaken.add("SPEECH_BLOCKED_SLEEP($targetRoom)")
+                        }
+                    }
+                }
+
+                "finish_turn" -> {
+                    args["auditSummary"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        explicitFinishSummary = it
+                    }
+                }
+            }
+        }
+
+        val isExecutedDeviceAction: (String) -> Boolean = { entry ->
+            "." in entry &&
+                !entry.startsWith("RBAC_DENIED:") &&
+                !entry.startsWith("BLOCKED:") &&
+                !entry.startsWith("QUEUED_APPROVAL:")
+        }
+        val replyToSpeak = explicitSpokenReply ?: cleanedReply.ifBlank {
+            explicitFinishSummary ?: when {
+                actionsTaken.any { it.startsWith("RBAC_DENIED:") } -> "出于安全考虑，涉及门锁或敏感操作请您在手机 App 中亲自确认。"
+                actionsTaken.any(isExecutedDeviceAction) -> "好的，已经帮您处理好了。"
+                else -> ""
+            }
+        }
+        val actedDevice = actionsTaken.any(isExecutedDeviceAction)
+        if (!spokeExplicitly && replyToSpeak.isNotBlank() && voiceAllowed && !actedDevice) {
+            runCatching { voiceReplySpeakerHandler?.invoke(roomId, replyToSpeak.take(90)) }
+        }
+
+        val decision = when {
+            actionsTaken.any {
+                !it.startsWith("RBAC_DENIED:") &&
+                    !it.startsWith("BLOCKED:") &&
+                    !it.startsWith("SPEECH_BLOCKED")
+            } -> TurnDecision.ACTED
+            else -> TurnDecision.NO_OP
+        }
+        saveFastQaEpisode(
+            roomId = roomId,
+            decision = decision,
+            auditSummary = replyToSpeak.ifBlank { "本地共享 KV 已完成处理" },
+            actionsTaken = actionsTaken,
+            modelUsed = "local:${router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
+            trace = finalTrace,
+            nowMs = nowMs,
+        )
+        engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+        return finalTrace
+    }
+
+    private suspend fun updateRoomSituationFromFastQa(
+        roomId: String,
+        roomName: String,
+        vec: DecisionVector,
+        nowMs: Long,
+        visualCapturedAtMs: Long = nowMs,
+    ) {
+        val scopeId = activeHomeScopeId()
+        updateLivingSituation(scopeId, nowMs) { cur ->
+            val prev = cur.roomSituations[roomId] ?: com.miloco.core.domain.RoomSituation(roomId = roomId, roomName = roomName)
+            val occ = when (vec.peopleCountLabel) {
+                "0" -> "ABSENT"
+                "1", "2", "3+" -> "PRESENT"
+                else -> prev.occupancyState
+            }
+            val updatedRoom = prev.copy(
+                roomName = roomName.ifBlank { prev.roomName },
+                occupancyState = occ,
+                peopleCountEstimate = vec.peopleCountLabel ?: prev.peopleCountEstimate,
+                isSleeping = vec.pSleeping?.let { it >= 0.65f } ?: prev.isSleeping,
+                okToVoiceInterrupt = vec.voiceInterruptAllowed,
+                lastVisualAtMs = visualCapturedAtMs,
+                updatedAtMs = nowMs,
+            )
+            cur.copy(
+                roomSituations = cur.roomSituations + (roomId to updatedRoom),
+            )
+        }
+    }
+
+    private suspend fun appendSilentConversationNote(roomId: String, summary: String, nowMs: Long) {
+        val clean = summary.trim().take(120)
+        if (clean.isEmpty()) return
+        val normalizedClean = clean.replace(Regex("[\\s，。！？,.!?;；、:：]"), "")
+        val scopeId = activeHomeScopeId()
+        updateLivingSituation(scopeId, nowMs) { cur ->
+            val newNote = ConversationNote(
+                timestampMs = nowMs,
+                roomId = roomId,
+                speakersHint = "环境静默记忆",
+                summary = clean,
+            )
+            val dupIdx = cur.conversationNotes.indexOfLast { existing ->
+                existing.roomId == roomId &&
+                    existing.speakersHint == "环境静默记忆" &&
+                    (nowMs - existing.timestampMs) in 0L..(15 * 60_000L) &&
+                    existing.summary.replace(Regex("[\\s，。！？,.!?;；、:：]"), "") == normalizedClean
+            }
+            val nextNotes = if (dupIdx >= 0) {
+                cur.conversationNotes.filterIndexed { i, _ -> i != dupIdx } + newNote
+            } else {
+                (cur.conversationNotes + newNote).takeLast(8)
+            }
+            cur.copy(conversationNotes = nextNotes)
+        }
+    }
+
+    private suspend fun isRoomVoiceBlocked(roomId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (engine.worldSummary().houseMode == HouseMode.SLEEP) return true
+        if (roomId.isNullOrBlank()) return false
+        val sit = runCatching { currentLivingSituation(nowMs) }.getOrNull() ?: return false
+        val rs = sit.roomSituations[roomId] ?: return false
+        val fresh = rs.updatedAtMs > 0L && (nowMs - rs.updatedAtMs) <= 30 * 60_000L
+        if (!fresh) return false
+        return rs.isSleeping == true || rs.okToVoiceInterrupt == false
+    }
+
+    private suspend fun saveFastQaEpisode(
+        roomId: String?,
+        decision: TurnDecision,
+        auditSummary: String,
+        actionsTaken: List<String>,
+        modelUsed: String,
+        trace: DecisionTrace,
+        watchFilter: WatchTriggerFilter? = null,
+        checkAfterMs: Long? = null,
+        expiresAtMs: Long? = null,
+        nowMs: Long,
+    ): EpisodeRecord {
+        val ep = EpisodeRecord(
+            episodeId = "ep_fqa_${UUID.randomUUID().toString().take(8)}",
+            roomId = roomId,
+            state = if (decision == TurnDecision.WATCHING) EpisodeState.WATCHING else EpisodeState.CLOSED,
+            decision = decision,
+            auditSummary = auditSummary,
+            watchFilter = watchFilter,
+            checkAfterMs = checkAfterMs,
+            expiresAtMs = expiresAtMs,
+            actionsTaken = actionsTaken,
+            modelUsed = modelUsed,
+            stepsUsed = 1,
+            createdAtMs = nowMs,
+            updatedAtMs = nowMs,
+            latencyMs = (trace.prefillMs + trace.fastQaMs + trace.decodeMs).coerceAtLeast(1L),
+            decisionTrace = trace,
+        )
+        engine.store.saveEpisode(ep)
+        return ep
+    }
+
+    private fun inferEmergencyCategory(contextText: String, triggerKind: String?): EmergencyCategory {
+        val lower = contextText.lowercase()
+        return when {
+            "火" in contextText || "烟" in contextText || "fire" in lower || "smoke" in lower -> EmergencyCategory.FIRE_OR_SMOKE
+            "燃气" in contextText || "煤气" in contextText || "漏水" in contextText -> EmergencyCategory.GAS_OR_WATER
+            "摔" in contextText || "跌" in contextText || "救命" in contextText || "救我" in contextText || triggerKind == "TRANSIENT_IMPULSE" -> EmergencyCategory.FALL_OR_STILLNESS
+            "陌生" in contextText || "撬锁" in contextText || "闯入" in contextText -> EmergencyCategory.INTRUSION
+            else -> EmergencyCategory.GENERAL_SAFETY
+        }
+    }
+
+    /**
+     * Direct user / MCP `ask_butler(request)` entry point (`TurnPriority.DIRECT_USER`),
+     * preempting background `PERIODIC` or `URGENT` turns in 0ms while enforcing caller `MemberRole` RBAC!
+     */
+    suspend fun askButler(
+        userRequest: String,
+        callerRole: MemberRole = MemberRole.ADMIN,
+        reasoningEffortOverride: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        inputChannel: ButlerInputChannel = ButlerInputChannel.TEXT_CHAT,
+        sourceRoomId: String? = null,
+        clientRequestId: String? = null,
+        audioAttachment: ChatAudioAttachment? = null,
+        decisionTraceOverride: DecisionTrace? = null,
+    ): EpisodeRecord = runWithPriorityPreemption(TurnPriority.DIRECT_USER) {
+        val ov = engine.overview(nowMs)
+        val baseButlerSeq = ov.butlerSeq
+        val packet = if (ov.pendingButlerEventCount > 0L) {
+            engine.prepareButlerWakePacket(WakeReason.ManualTick, nowMs)
+        } else {
+            null
+        }
+        val turnStartSeq = packet?.toSeq ?: ov.latestIngestSeq
+
+        val record = executeBoundedLoop(
+            priority = TurnPriority.DIRECT_USER,
+            callerRole = callerRole,
+            baseButlerSeq = baseButlerSeq,
+            turnStartSeq = turnStartSeq,
+            packet = packet,
+            directUserRequest = userRequest,
+            resumedWatch = null,
+            reasoningEffortOverride = reasoningEffortOverride,
+            inputChannel = inputChannel,
+            sourceRoomId = sourceRoomId,
+            clientRequestId = clientRequestId,
+            audioAttachment = audioAttachment,
+            decisionTraceOverride = decisionTraceOverride,
+            nowMs = nowMs,
+        )
+        if (packet != null) {
+            engine.commitButlerWakePacket(packet, nowMs)
+        }
+        record
+    }
+
+    private suspend fun <T> runWithPriorityPreemption(
+        priority: TurnPriority,
+        block: suspend () -> T,
+    ): T {
+        val current = runningSlot.get()
+        if (current != null && priority.level > current.priority.level) {
+            current.job.cancel(
+                TurnPreemptedException("Preempted by higher-priority turn ($priority > ${current.priority})"),
+            )
+        }
+        return slowLaneMutex.withLock {
+            // Isolate preemption to a child Job so cancelling a lower-priority turn NEVER kills the parent scheduler loop!
+            val turnJob = Job(currentCoroutineContext()[Job])
+            val slot = RunningTurnSlot(priority, turnJob)
+            runningSlot.set(slot)
+            try {
+                withContext(turnJob) { block() }
+            } finally {
+                runningSlot.compareAndSet(slot, null)
+                turnJob.complete()
+            }
+        }
+    }
+
+    private suspend fun executeBoundedLoop(
+        priority: TurnPriority,
+        callerRole: MemberRole,
+        baseButlerSeq: Long,
+        turnStartSeq: Long,
+        packet: FusedContextPacket?,
+        directUserRequest: String?,
+        resumedWatch: EpisodeRecord?,
+        triggeredReminder: ScheduledReminder? = null,
+        triggeredSemanticWatch: SemanticWatchTriggerHit? = null,
+        reasoningEffortOverride: String? = null,
+        inputChannel: ButlerInputChannel = ButlerInputChannel.BACKGROUND_WAKE,
+        sourceRoomId: String? = null,
+        clientRequestId: String? = null,
+        audioAttachment: ChatAudioAttachment? = null,
+        decisionTraceOverride: DecisionTrace? = null,
+        nowMs: Long,
+    ): EpisodeRecord {
+        memoryManager.syncOverrideConstraintsFromStore(nowMs)
+        val turnRealStartMs = System.currentTimeMillis()
+        val world = engine.worldSummary()
+        val turnHomeScopeId = activeHomeScopeId()
+        val ov = engine.overview(nowMs)
+        val memories = engine.store.listMemories(nowMs = nowMs)
+        val householdProfile = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE)
+        val livingSituation = currentLivingSituation(nowMs)
+        val cachedWeather = runCatching {
+            engine.store.getKv<com.miloco.core.domain.HouseholdWeatherSnapshot>(WeatherService.KV_HOUSEHOLD_WEATHER)
+        }.getOrNull()?.takeIf { WeatherService.matchesProfileLocation(it, householdProfile) }
+        val handoverBriefing = engine.store.getHandoverBriefing()
+        val priorTurns = engine.store.listSessionTurns()
+
+        // Snapshot masked evidence frame bytes + atomic cache purge generation BEFORE slow LLM inference,
+        // preventing both 24-frame ring-buffer rollover loss AND TOCTOU writes after a concurrent mask purge!
+        val preTurnEvidenceSnapshots = packet?.selectedKeyframes
+            .orEmpty()
+            .filter { it.privacyMasked }
+            .map { kf ->
+                val gen = keyframeDiskCache?.currentCameraGeneration(kf.cameraId)
+                val bytes = runCatching { frameBytesLookup(kf) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                PreTurnEvidenceSnapshot(ref = kf, maskGeneration = gen, bytes = bytes)
+            }
+
+        val describer = visionDescriber
+        val visionCaptions = if (!llmBackend.supportsVision && describer != null && packet != null && packet.selectedKeyframes.isNotEmpty()) {
+            runCatching {
+                describer.describeKeyframes(packet.selectedKeyframes, frameBytesLookup, world.egressPolicy)
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val effectiveDirectPrompt = when {
+            inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank() -> {
+                val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
+                "【来自${roomLabel}的现场语音指令（若未指明房间如「关灯/开灯/开空调」则默认指${roomLabel}；请自主决定静默执行或调用 ask_via_speaker 在${roomLabel}简短口语回复）】\n${directUserRequest.trim()}"
+            }
+            !directUserRequest.isNullOrBlank() -> expandSlashCommandIfNeeded(
+                rawPrompt = directUserRequest,
+                world = world,
+                householdProfile = householdProfile,
+                callerRole = callerRole,
+                inputChannel = inputChannel,
+            )
+            else -> directUserRequest
+        }
+        val assembled = PromptAssembler.assembleContinuousSession(
+            world = world,
+            memories = memories,
+            handoverBriefing = handoverBriefing,
+            priorSessionTurns = priorTurns,
+            resumedWatchEpisode = resumedWatch,
+            packet = packet,
+            directUserRequest = effectiveDirectPrompt,
+            persistedDirectUserRequest = directUserRequest,
+            visionCaptions = visionCaptions,
+            activeCooldowns = ov.activeCooldowns,
+            nowMs = nowMs,
+            householdProfile = householdProfile,
+            scenes = engine.cachedScenes(),
+            triggeredReminder = triggeredReminder,
+            triggeredSemanticWatch = triggeredSemanticWatch,
+            disturbanceSensitivity = ov.disturbanceSensitivity,
+            weatherSnapshot = cachedWeather,
+            livingSituation = livingSituation,
+            callerRole = callerRole,
+        )
+
+        val episodeId = resumedWatch?.episodeId ?: "ep_${UUID.randomUUID().toString().take(8)}"
+        val primaryRoom = sourceRoomId ?: packet?.primaryRooms?.firstOrNull() ?: resumedWatch?.roomId
+        val messages = ArrayList<ChatMessage>(assembled.messages)
+
+        val isPassiveObserver = inputChannel == ButlerInputChannel.PASSIVE_OBSERVER
+        if (llmBackend.supportsVision &&
+            world.egressPolicy.canSendKeyframes &&
+            preTurnEvidenceSnapshots.isNotEmpty() &&
+            directUserRequest.isNullOrBlank()
+        ) {
+            attachProactiveVisionAndPortraits(
+                messages = messages,
+                preTurnEvidenceSnapshots = preTurnEvidenceSnapshots,
+                householdProfile = householdProfile,
+                nowMs = nowMs,
+            )
+        }
+        if (isPassiveObserver && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
+            messages[messages.lastIndex] = messages.last().copy(
+                content = messages.last().content + "\n【被动情景归并模式】：本轮只负责将最新房间画面或日常对话要点沉淀到情景认知板（调用 update_situation_state 后 finish_turn(decision='NO_OP')），禁止控制设备或主动打扰。",
+            )
+        }
+        if (audioAttachment != null && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
+            messages[messages.lastIndex] = messages.last().copy(audio = audioAttachment)
+        }
+
+        var cameraInspectionsUsed = 0
+        var totalPromptTokens = 0
+        var totalCachedTokens = 0
+        var totalCompletionTokens = 0
+        var lastModelUsed = llmBackend.backendName
+        val turnLoopState = TurnLoopState(
+            actionsTaken = ArrayList<String>(resumedWatch?.actionsTaken.orEmpty()),
+        )
+        val actionsTaken = turnLoopState.actionsTaken
+        val inspectedEvidenceRefs = ArrayList<MediaRef>()
+        var stepsUsed = 0
+        val stepTraces = ArrayList<HarnessStepTrace>()
+        fun publishProgress(progress: LiveButlerProgress?) {
+            _liveProgressFlow.value = progress
+            engine.emitButlerProgressWs(progress, clientRequestId)
+        }
+        // Resolve effective reasoning effort:
+        // 1. SAFETY priority ALWAYS uses "high" (never downgraded);
+        // 2. Per-turn Engineering Mode override (none/low/medium/high/xhigh/max) takes precedence;
+        // 3. Otherwise honor configured preference:
+        //    - Cloud "auto": low on direct chat / high on background patrol;
+        //    - Local GGUF "auto": keep ALL local Gemma 4 turns on consistent "medium" (`enableThinking = true`)
+        //      so (1) `<|think|>` at token 2 never flips between chat & patrol (preserving `seq_id = 1` Prefix KV-Cache),
+        //      and (2) multi-turn text history never causes 4B models to mimic prose and skip `<|tool_call>`!
+        val isLocalBackend = llmBackend.backendName.startsWith("isolated-local") || llmBackend.backendName.startsWith("local:")
+        val validEfforts = setOf("none", "low", "medium", "high", "xhigh", "max")
+        val cleanOverride = reasoningEffortOverride?.trim()?.lowercase()?.takeIf { it in validEfforts }
+        val configuredPref = defaultReasoningEffortProvider().trim().lowercase()
+        val effectiveReasoningEffort = when {
+            priority == TurnPriority.SAFETY -> "high"
+            cleanOverride != null -> cleanOverride
+            configuredPref in validEfforts -> configuredPref
+            isLocalBackend -> "medium"
+            else -> if (!directUserRequest.isNullOrBlank()) "low" else "high"
+        }
+        // Ambient camera voice NEVER receives adult RBAC/profile privilege (unauthenticated room microphone!),
+        // but an explicit wake-word comfort command ("小爱帮我关灯") can bypass passive 30m manual-override cooldown
+        // on reversible devices while keeping Stage 3 Irreversible approvals 100% Fail-Closed!
+        val isAuthenticatedAdultChat = !directUserRequest.isNullOrBlank() &&
+            callerRole.canApproveIrreversible &&
+            !inputChannel.isAmbientAudio
+        val isDirectAdultCommand = isAuthenticatedAdultChat
+        val allowSpokenOrAdultCooldownBypass = isDirectAdultCommand ||
+            (inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank())
+
+        val totalStepsCap = maxAgentSteps.coerceAtLeast(3)
+        var currentStepStartMs = turnRealStartMs
+        try {
+        for (step in 1..totalStepsCap) {
+            stepsUsed = step
+            currentStepStartMs = System.currentTimeMillis()
+            val isFinalizerStep = (step == totalStepsCap)
+            val stepTools = when {
+                isPassiveObserver -> SITUATION_OBSERVER_ONLY_TOOLS
+                isFinalizerStep -> FINALIZER_ONLY_TOOLS
+                else -> FULL_BUTLER_TOOLS
+            }
+            // Strip prior-step base64 images before follow-up tool steps so multi-step loops never re-upload the same frames!
+            if (step > 1) {
+                for (i in 0 until (messages.size - 1)) {
+                    if (messages[i].images.isNotEmpty()) {
+                        messages[i] = messages[i].copy(images = emptyList())
+                    }
+                }
+            }
+            if (isFinalizerStep) {
+                messages.add(
+                    ChatMessage(
+                        role = ChatRole.USER,
+                        content = "已达本轮步骤上限，请立即调用 finish_turn（及可选 set_watch / propose_memory_candidate）收尾。",
+                    ),
+                )
+            }
+
+            publishProgress(
+                LiveButlerProgress(
+                    episodeId = episodeId,
+                    phaseLabel = if (step == 1) "正在理解意图并核对全屋实时状态…" else "正在整理工具执行结果并回复（第 $step 步）…",
+                    stepIndex = step,
+                    startedAtMs = turnRealStartMs,
+                    activeToolName = null,
+                    completedSteps = stepTraces.toList(),
+                    clientRequestId = clientRequestId,
+                ),
+            )
+            val llmStepStartMs = System.currentTimeMillis()
+            val liveEgressPolicy = engine.worldSummary().egressPolicy
+            val resp = llmBackend.complete(
+                ChatCompletionRequest(
+                    messages = messages.toList(),
+                    tools = stepTools,
+                    reasoningEffort = effectiveReasoningEffort,
+                    maxTokens = if (!directUserRequest.isNullOrBlank()) 2048 else 4096,
+                    profile = InferenceCallProfile.NORMAL_BUTLER,
+                    egressPolicy = liveEgressPolicy,
+                    systemPrefixHash = assembled.systemPrefixHash,
+                    isDirectUserTurn = !directUserRequest.isNullOrBlank(),
+                ),
+            )
+            val llmStepElapsedMs = (System.currentTimeMillis() - llmStepStartMs).coerceAtLeast(1L)
+            lastModelUsed = resp.modelUsed
+            totalPromptTokens += resp.usage.promptTokens
+            totalCachedTokens += resp.usage.cachedPromptTokens
+            totalCompletionTokens += resp.usage.completionTokens
+
+            // Record exact per-step, per-model token billing IMMEDIATELY so mixed-model fallbacks & preempted turns never lose usage!
+            if (resp.usage.totalTokens > 0 || resp.usage.promptTokens > 0 || resp.usage.completionTokens > 0) {
+                runCatching {
+                    val stepTs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
+                    val estUsd = TokenCostEstimator.estimateCostUsd(resp.modelUsed, resp.usage)
+                    engine.store.recordTokenUsage(
+                        TokenUsageRecord(
+                            recordId = "tok_${episodeId}_s${step}_${stepTs}",
+                            recordedAtMs = stepTs,
+                            dayKey = TokenCostEstimator.localDayKey(stepTs),
+                            modelId = resp.modelUsed,
+                            promptTokens = resp.usage.promptTokens,
+                            cachedPromptTokens = resp.usage.cachedPromptTokens,
+                            completionTokens = resp.usage.completionTokens,
+                            totalTokens = resp.usage.totalTokens,
+                            estimatedCostUsd = estUsd,
+                        ),
+                    )
+                }
+            }
+
+            messages.add(
+                ChatMessage(
+                    role = ChatRole.ASSISTANT,
+                    content = resp.content,
+                    toolCalls = resp.toolCalls,
+                ),
+            )
+
+            if (resp.toolCalls.isEmpty()) {
+                stepTraces.add(
+                    HarnessStepTrace(
+                        stepIndex = step,
+                        modelUsed = resp.modelUsed,
+                        reasoningEffort = effectiveReasoningEffort,
+                        llmLatencyMs = llmStepElapsedMs,
+                        finishReason = resp.finishReason,
+                        promptTokens = resp.usage.promptTokens,
+                        cachedPromptTokens = resp.usage.cachedPromptTokens,
+                        completionTokens = resp.usage.completionTokens,
+                        reasoningContent = resp.reasoningContent?.take(2_400),
+                        assistantContent = resp.content.take(2_000),
+                        toolCalls = emptyList(),
+                    ),
+                )
+                val fallbackSummary = resp.content.trim().ifEmpty { "全屋态势平稳，管家保持静默守候" }
+                val inferredDecision = inferDefaultDecision(
+                    pendingWatch = turnLoopState.pendingWatch,
+                    awaitingApproval = turnLoopState.awaitingApprovalQueued,
+                    escalated = turnLoopState.escalatedEmergency,
+                    acted = actionsTaken.size > (resumedWatch?.actionsTaken?.size ?: 0),
+                )
+                turnLoopState.explicitFinish = inferredDecision to fallbackSummary
+                break
+            }
+
+            // Partition tool calls into Category A (parallel read-only) vs Category B/C/D (serial guarded)
+            // Execution-side hard enforcement: PASSIVE_OBSERVER NEVER dispatches read-only or actuation tools outside allowlist!
+            val readOnlyCalls = resp.toolCalls.filter { it.name in READ_ONLY_TOOL_NAMES && !isFinalizerStep && !isPassiveObserver }
+            val serialCalls = resp.toolCalls.filter { it !in readOnlyCalls }
+            val resultsByCallId = LinkedHashMap<String, Pair<String, String>>()
+            val durationByCallId = LinkedHashMap<String, Long>()
+            val evidenceByCallId = LinkedHashMap<String, Triple<String, String, Int>>()
+            val stepFollowUpImages = ArrayList<Pair<String, ChatImageAttachment>>()
+
+            if (readOnlyCalls.isNotEmpty()) {
+                publishProgress(
+                    LiveButlerProgress(
+                        episodeId = episodeId,
+                        phaseLabel = friendlyToolProgressLabel(readOnlyCalls.first().name),
+                        stepIndex = step,
+                        startedAtMs = turnRealStartMs,
+                        activeToolName = readOnlyCalls.first().name,
+                        completedSteps = stepTraces.toList(),
+                        clientRequestId = clientRequestId,
+                    ),
+                )
+                // Enforce per-turn camera inspection cap (max 2) deterministically before parallel dispatch
+                val allowedCameraCallIds = HashSet<String>()
+                for (rc in readOnlyCalls) {
+                    if (rc.name == "inspect_camera" && cameraInspectionsUsed < 2) {
+                        cameraInspectionsUsed += 1
+                        allowedCameraCallIds.add(rc.id)
+                    }
+                }
+                val parallelResults = coroutineScope {
+                    readOnlyCalls.map { tc ->
+                        async {
+                            val tStart = System.currentTimeMillis()
+                            val out = executeReadOnlyTool(
+                                tc = tc,
+                                cameraAllowed = tc.id in allowedCameraCallIds,
+                                egressPolicy = engine.worldSummary().egressPolicy,
+                                callerRole = callerRole,
+                                inputChannel = inputChannel,
+                                nowMs = nowMs,
+                            )
+                            val tElapsed = (System.currentTimeMillis() - tStart).coerceAtLeast(1L)
+                            Triple(tc.id, tc.name to out, tElapsed)
+                        }
+                    }.awaitAll()
+                }
+                for ((id, pair, elapsed) in parallelResults) {
+                    val (toolName, toolOut) = pair
+                    resultsByCallId[id] = toolName to toolOut.text
+                    durationByCallId[id] = elapsed
+                    stepFollowUpImages.addAll(toolOut.followUpImages)
+                    if (toolOut.evidenceCameraId != null && toolOut.evidenceFrameId != null) {
+                        evidenceByCallId[id] = Triple(
+                            toolOut.evidenceCameraId,
+                            toolOut.evidenceFrameId,
+                            toolOut.evidenceBytesSize ?: 0,
+                        )
+                    }
+                    toolOut.evidenceRef?.let { ref ->
+                        if (inspectedEvidenceRefs.none { it.cameraId == ref.cameraId && it.frameId == ref.frameId }) {
+                            inspectedEvidenceRefs.add(ref)
+                        }
+                    }
+                }
+            }
+
+            for (tc in serialCalls) {
+                publishProgress(
+                    LiveButlerProgress(
+                        episodeId = episodeId,
+                        phaseLabel = friendlyToolProgressLabel(tc.name),
+                        stepIndex = step,
+                        startedAtMs = turnRealStartMs,
+                        activeToolName = tc.name,
+                        completedSteps = stepTraces.toList(),
+                        clientRequestId = clientRequestId,
+                    ),
+                )
+                val serialToolStartMs = System.currentTimeMillis()
+                val out = executeSerialToolCall(
+                    tc = tc,
+                    isFinalizerStep = isFinalizerStep,
+                    priority = priority,
+                    callerRole = callerRole,
+                    inputChannel = inputChannel,
+                    isAuthenticatedAdultChat = isAuthenticatedAdultChat,
+                    allowSpokenOrAdultCooldownBypass = allowSpokenOrAdultCooldownBypass,
+                    episodeId = episodeId,
+                    primaryRoom = primaryRoom,
+                    baseButlerSeq = baseButlerSeq,
+                    turnStartSeq = turnStartSeq,
+                    turnRealStartMs = turnRealStartMs,
+                    turnHomeScopeId = turnHomeScopeId,
+                    world = world,
+                    packet = packet,
+                    directUserRequest = directUserRequest,
+                    resumedWatch = resumedWatch,
+                    triggeredReminder = triggeredReminder,
+                    triggeredSemanticWatch = triggeredSemanticWatch,
+                    assistantProse = resp.content.trim(),
+                    state = turnLoopState,
+                    nowMs = nowMs,
+                )
+                resultsByCallId[tc.id] = tc.name to out
+                durationByCallId[tc.id] = (System.currentTimeMillis() - serialToolStartMs).coerceAtLeast(1L)
+            }
+
+            // Append all tool outputs in original tool_calls order for next step & record full HarnessStepTrace
+            val stepToolTraces = ArrayList<ToolCallTrace>(resp.toolCalls.size)
+            for (tc in resp.toolCalls) {
+                val (name, resultText) = resultsByCallId[tc.id] ?: (tc.name to "SKIPPED")
+                val dur = durationByCallId[tc.id] ?: 0L
+                val ok = isToolResultSucceeded(resultText)
+                val evInfo = evidenceByCallId[tc.id]
+                stepToolTraces.add(
+                    ToolCallTrace(
+                        toolName = name,
+                        argumentsJson = tc.argumentsJson.take(1_200),
+                        resultText = resultText.take(1_200),
+                        durationMs = dur,
+                        succeeded = ok,
+                        evidenceCameraId = evInfo?.first,
+                        evidenceFrameId = evInfo?.second,
+                        evidenceBytesSize = evInfo?.third?.takeIf { it > 0 },
+                    ),
+                )
+                messages.add(
+                    ChatMessage(
+                        role = ChatRole.TOOL,
+                        content = resultText,
+                        toolCallId = tc.id,
+                        toolName = name,
+                    ),
+                )
+            }
+            stepTraces.add(
+                HarnessStepTrace(
+                    stepIndex = step,
+                    modelUsed = resp.modelUsed,
+                    reasoningEffort = effectiveReasoningEffort,
+                    llmLatencyMs = llmStepElapsedMs,
+                    finishReason = resp.finishReason,
+                    promptTokens = resp.usage.promptTokens,
+                    cachedPromptTokens = resp.usage.cachedPromptTokens,
+                    completionTokens = resp.usage.completionTokens,
+                    reasoningContent = resp.reasoningContent?.take(2_400),
+                    assistantContent = resp.content.take(2_000),
+                    toolCalls = stepToolTraces,
+                ),
+            )
+            // Deliver live / ROI-cropped privacy-masked JPEG attachments directly to multimodal LLMs right after tool outputs
+            if (stepFollowUpImages.isNotEmpty() && turnLoopState.explicitFinish == null) {
+                messages.add(
+                    ChatMessage(
+                        role = ChatRole.USER,
+                        content = stepFollowUpImages.joinToString("；") { it.first },
+                        images = stepFollowUpImages.map { it.second },
+                    ),
+                )
+            }
+
+            if (turnLoopState.explicitFinish != null) break
+        }
+        } catch (t: Throwable) {
+            if (t !is CancellationException && (stepTraces.isNotEmpty() || !directUserRequest.isNullOrBlank())) {
+                val errMsg = t.message?.take(400) ?: t::class.simpleName ?: "推理调用异常"
+                stepTraces.add(
+                    HarnessStepTrace(
+                        stepIndex = stepsUsed.coerceAtLeast(stepTraces.size + 1),
+                        modelUsed = lastModelUsed,
+                        reasoningEffort = effectiveReasoningEffort,
+                        llmLatencyMs = (System.currentTimeMillis() - currentStepStartMs).coerceAtLeast(1L),
+                        finishReason = "error",
+                        assistantContent = "ERROR: $errMsg",
+                    ),
+                )
+                val failedRecord = EpisodeRecord(
+                    episodeId = episodeId,
+                    roomId = primaryRoom,
+                    state = EpisodeState.CLOSED,
+                    decision = inferDefaultDecision(
+                        pendingWatch = turnLoopState.pendingWatch,
+                        awaitingApproval = turnLoopState.awaitingApprovalQueued,
+                        escalated = turnLoopState.escalatedEmergency,
+                        acted = actionsTaken.isNotEmpty(),
+                    ),
+                    goal = resumedWatch?.goal,
+                    auditSummary = "推理中断 ($errMsg)",
+                    actionsTaken = actionsTaken.toList(),
+                    modelUsed = lastModelUsed,
+                    systemPrefixHash = assembled.systemPrefixHash,
+                    usage = TokenUsage(
+                        promptTokens = totalPromptTokens,
+                        cachedPromptTokens = totalCachedTokens,
+                        completionTokens = totalCompletionTokens,
+                        totalTokens = totalPromptTokens + totalCompletionTokens,
+                    ),
+                    stepsUsed = stepsUsed,
+                    createdAtMs = resumedWatch?.createdAtMs ?: nowMs,
+                    updatedAtMs = nowMs,
+                    userPrompt = directUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: resumedWatch?.userPrompt,
+                    latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
+                    reasoningEffortUsed = effectiveReasoningEffort,
+                    turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
+                    stepTraces = stepTraces.toList(),
+                )
+                runCatching { engine.store.saveEpisode(failedRecord) }
+            }
+            throw t
+        } finally {
+            publishProgress(null)
+        }
+
+        val (finalDecision, finalSummary) = turnLoopState.explicitFinish ?: (
+            inferDefaultDecision(
+                pendingWatch = turnLoopState.pendingWatch,
+                awaitingApproval = turnLoopState.awaitingApprovalQueued,
+                escalated = turnLoopState.escalatedEmergency,
+                acted = actionsTaken.isNotEmpty(),
+            ) to "已达有界步数上限，自动安全结案"
+            )
+
+        // Autonomous speech outcome for VOICE_CAMERA:
+        // - If Butler executed a visible device/scene action WITHOUT calling ask_via_speaker -> stay SILENT!
+        // - Only speak a quiet fallback reply if NOT yet spoken AND no device/scene action succeeded (pure info query / blocked / failed).
+        maybeDeliverVoiceQueryFallback(
+            inputChannel = inputChannel,
+            sourceRoomId = sourceRoomId,
+            primaryRoom = primaryRoom,
+            finalSummary = finalSummary,
+            state = turnLoopState,
+        )
+
+        val finalState = when {
+            turnLoopState.pendingWatch != null || finalDecision == TurnDecision.WATCHING -> EpisodeState.WATCHING
+            turnLoopState.awaitingApprovalQueued || finalDecision == TurnDecision.AWAITING_APPROVAL -> EpisodeState.AWAITING_APPROVAL
+            else -> EpisodeState.CLOSED
+        }
+
+        val retainedEvidenceRefs = ArrayList<MediaRef>(resumedWatch?.evidenceFrameRefs.orEmpty())
+        for (ref in inspectedEvidenceRefs) {
+            if (retainedEvidenceRefs.none { it.cameraId == ref.cameraId && it.frameId == ref.frameId }) {
+                retainedEvidenceRefs.add(ref)
+            }
+        }
+        val isHighValueTurn = finalDecision != TurnDecision.NO_OP || priority == TurnPriority.SAFETY
+        if (isHighValueTurn && preTurnEvidenceSnapshots.isNotEmpty()) {
+            val cache = keyframeDiskCache
+            for (snap in preTurnEvidenceSnapshots) {
+                val bytes = snap.bytes ?: runCatching { frameBytesLookup(snap.ref) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                if (bytes == null) continue
+                val kept: Boolean = if (cache != null) {
+                    runCatching {
+                        cache.retainMaskedKeyframe(
+                            mediaRef = snap.ref,
+                            maskedJpegBytes = bytes,
+                            expectedGeneration = snap.maskGeneration,
+                        ) != null
+                    }.getOrDefault(false)
+                } else {
+                    true
+                }
+                if (kept && retainedEvidenceRefs.none { it.cameraId == snap.ref.cameraId && it.frameId == snap.ref.frameId }) {
+                    retainedEvidenceRefs.add(snap.ref)
+                }
+            }
+        }
+
+        val record = EpisodeRecord(
+            episodeId = episodeId,
+            roomId = primaryRoom,
+            state = finalState,
+            decision = if (finalState == EpisodeState.WATCHING) TurnDecision.WATCHING else finalDecision,
+            goal = turnLoopState.pendingWatch?.goal ?: resumedWatch?.goal,
+            auditSummary = finalSummary,
+            watchFilter = turnLoopState.pendingWatch?.filter,
+            checkAfterMs = turnLoopState.pendingWatch?.checkAfterSecs?.let { nowMs + it * 1_000L },
+            expiresAtMs = turnLoopState.pendingWatch?.expiresInSecs?.let { nowMs + it * 1_000L },
+            actionsTaken = actionsTaken.toList(),
+            modelUsed = lastModelUsed,
+            systemPrefixHash = assembled.systemPrefixHash,
+            usage = TokenUsage(
+                promptTokens = totalPromptTokens,
+                cachedPromptTokens = totalCachedTokens,
+                completionTokens = totalCompletionTokens,
+                totalTokens = totalPromptTokens + totalCompletionTokens,
+            ),
+            stepsUsed = stepsUsed,
+            createdAtMs = resumedWatch?.createdAtMs ?: nowMs,
+            updatedAtMs = nowMs,
+            userPrompt = directUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: resumedWatch?.userPrompt,
+            latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
+            evidenceFrameRefs = retainedEvidenceRefs.takeLast(4),
+            reasoningEffortUsed = effectiveReasoningEffort,
+            turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
+            stepTraces = stepTraces.toList(),
+            decisionTrace = decisionTraceOverride,
+        )
+
+        if (finalState == EpisodeState.WATCHING) {
+            watchRegistry.registerWatch(record)
+        } else {
+            engine.store.saveEpisode(record)
+        }
+
+        // Append turn into Layer-3 continuous Append-Only session stream (images slimmed to pure text!)
+        // Use natural prose (never bracketed `[ACTED] | 动作:` pseudo-logs) so LLMs never mimic tool calls in plain text!
+        val assistantSlimText = buildString {
+            append(record.auditSummary)
+            if (record.actionsTaken.isNotEmpty()) {
+                append("（前序已通过工具完成：${record.actionsTaken.joinToString("、")}）")
+            }
+            if (record.state == EpisodeState.WATCHING && record.goal != null) {
+                append("（已挂起追踪：${record.goal}）")
+            }
+        }
+        val estTurnTokens = PromptAssembler.estimateTokens(assembled.persistedTurnUserDelta) +
+            PromptAssembler.estimateTokens(assistantSlimText)
+        engine.store.appendSessionTurn(
+            episodeId = episodeId,
+            createdAtMs = nowMs,
+            estimatedTokens = estTurnTokens,
+            userDeltaText = assembled.persistedTurnUserDelta,
+            assistantSummaryText = assistantSlimText,
+        )
+        val updatedWorld = engine.worldSummary()
+        val updatedOv = engine.overview(nowMs)
+        SessionCompactor.compactIfOverBudget(
+            store = engine.store,
+            world = updatedWorld,
+            activeWatches = watchRegistry.listActiveWatches(),
+            activeCooldowns = updatedOv.activeCooldowns,
+            maxLiveSessionTokens = maxLiveSessionTokens,
+            nowMs = nowMs,
+        )
+        return record
+    }
+
+    private suspend fun executeReadOnlyTool(
+        tc: ChatToolCall,
+        cameraAllowed: Boolean,
+        egressPolicy: com.miloco.core.domain.EgressPolicy,
+        callerRole: MemberRole = MemberRole.ADMIN,
+        inputChannel: ButlerInputChannel = ButlerInputChannel.BACKGROUND_WAKE,
+        nowMs: Long,
+    ): ReadOnlyToolOutput {
+        val args = parseArgs(tc.argumentsJson)
+        return when (tc.name) {
+            "inspect_camera" -> {
+                if (!cameraAllowed) {
+                    ReadOnlyToolOutput("CAMERA_INSPECT_LIMIT_REACHED: 单轮最多允许 2 次 inspect_camera 补采")
+                } else {
+                    val rawCamId = args["cameraId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val allCams = engine.worldSummary().topology.cameras
+                    val camCfg = allCams.firstOrNull { it.id == rawCamId }
+                        ?: allCams.firstOrNull { it.id == "cam_miot_$rawCamId" || rawCamId in it.linkedDeviceIds }
+                        ?: allCams.firstOrNull { rawCamId.isNotEmpty() && it.name.equals(rawCamId, ignoreCase = true) }
+                    val camId = camCfg?.id ?: rawCamId
+                    val roiRect = (args["roiRect"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.doubleOrNull?.toFloat() }
+                        ?.takeIf { it.size >= 4 }
+                    if (camCfg == null) {
+                        val knownIds = allCams.filter { it.enabled }.joinToString("、") { "${it.name}[${it.id}]" }
+                        ReadOnlyToolOutput("CAMERA_UNAVAILABLE: 相机 '$rawCamId' 不存在（当前已接入机位：${knownIds.ifEmpty { "无" }}）")
+                    } else if (!camCfg.enabled) {
+                        ReadOnlyToolOutput("CAMERA_DISABLED($camId): 相机「${camCfg.name}」尚未勾选接入实时画面，请告知住户可在「我的 → 摄像头接入」中勾选启用该机位，切勿猜测画面")
+                    } else if (engine.isCameraShutterClosed(camId)) {
+                        ReadOnlyToolOutput("CAMERA_SHUTTER_SLEEP($camId): 相机「${camCfg.name}」当前处于物理遮蔽/镜头休眠关闭状态，请勿猜测画面")
+                    } else {
+                        val snap = runCatching {
+                            if (roiRect != null) {
+                                cameraSource?.captureMaskedRoiSnapshot(camId, roiRect)
+                            } else {
+                                cameraSource?.captureMaskedSnapshot(camId)
+                            }
+                        }.getOrNull()?.takeIf { it.isNotEmpty() }
+                        val roiTag = if (roiRect != null) ", roiZoom=${roiRect.take(4)}" else ""
+                        if (snap != null) {
+                            val uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(6)
+                            val inspectRef = MediaRef(
+                                cameraId = camId,
+                                frameId = "inspect_${camId}_${nowMs}_$uniqueSuffix",
+                                capturedAtMs = nowMs,
+                                salienceScore = 1f,
+                                privacyMasked = true,
+                                captionHint = if (roiRect != null) "ROI zoom ${roiRect.take(4)}" else "live snapshot",
+                            )
+                            // Always retain the EXACT JPEG bytes sent to the LLM in MaskedKeyframeDiskCache
+                            // so Engineering Mode renders the authentic image even for NO_OP direct chat turns!
+                            keyframeDiskCache?.let { cache ->
+                                runCatching {
+                                    cache.retainMaskedKeyframe(
+                                        mediaRef = inspectRef,
+                                        maskedJpegBytes = snap,
+                                        expectedGeneration = cache.currentCameraGeneration(camId),
+                                    )
+                                }
+                            }
+                            val describer = visionDescriber
+                            when {
+                                llmBackend.supportsVision && egressPolicy.canSendKeyframes -> {
+                                    val attachment = ChatImageAttachment(
+                                        cameraId = camId,
+                                        frameId = inspectRef.frameId,
+                                        mimeType = "image/jpeg",
+                                        base64Data = Base64.getEncoder().encodeToString(snap),
+                                        privacyMasked = true,
+                                    )
+                                    val label = "以下为 inspect_camera($camId$roiTag) 抓拍并完成前置隐私涂黑的最新画面，请直接据图判断细节："
+                                    ReadOnlyToolOutput(
+                                        text = "CAMERA_SNAPSHOT($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): 已抓拍前置隐私涂黑帧并附带至视觉上下文供直接检视",
+                                        followUpImages = listOf(label to attachment),
+                                        evidenceCameraId = camId,
+                                        evidenceFrameId = inspectRef.frameId,
+                                        evidenceBytesSize = snap.size,
+                                        evidenceRef = inspectRef,
+                                    )
+                                }
+                                describer != null && egressPolicy.canSendKeyframes -> {
+                                    val captions = runCatching {
+                                        describer.describeKeyframes(listOf(inspectRef), { snap }, egressPolicy)
+                                    }.getOrDefault(emptyList())
+                                    if (captions.isNotEmpty()) {
+                                        ReadOnlyToolOutput(
+                                            text = "CAMERA_SNAPSHOT($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): ${captions.joinToString("; ")}",
+                                            evidenceCameraId = camId,
+                                            evidenceFrameId = inspectRef.frameId,
+                                            evidenceBytesSize = snap.size,
+                                            evidenceRef = inspectRef,
+                                        )
+                                    } else {
+                                        ReadOnlyToolOutput(
+                                            text = "CAMERA_SNAPSHOT($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): 已抓拍最新前置隐私涂黑帧，但视觉描述器未返回画面内容，请勿猜测细节",
+                                            evidenceCameraId = camId,
+                                            evidenceFrameId = inspectRef.frameId,
+                                            evidenceBytesSize = snap.size,
+                                            evidenceRef = inspectRef,
+                                        )
+                                    }
+                                }
+                                fastQaRouter != null && fastQaRouter.hardwareProfile()?.mtmdVisionReady == true -> {
+                                    val router = fastQaRouter
+                                    val localCaption = runCatching {
+                                        router.describeLocalImage(
+                                            maskedJpegBytes = snap,
+                                            cameraLabel = camCfg.name,
+                                        )
+                                    }.getOrNull()
+                                    if (!localCaption.isNullOrBlank()) {
+                                        ReadOnlyToolOutput(
+                                            text = "CAMERA_SNAPSHOT_LOCAL($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): 本地视觉识别结果：$localCaption",
+                                            evidenceCameraId = camId,
+                                            evidenceFrameId = inspectRef.frameId,
+                                            evidenceBytesSize = snap.size,
+                                            evidenceRef = inspectRef,
+                                        )
+                                    } else {
+                                        ReadOnlyToolOutput(
+                                            text = "CAMERA_SNAPSHOT_LOCAL($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): 已本地抓拍最新涂黑帧，但端侧视觉解析未返回有效描述，请勿猜测画面细节",
+                                            evidenceCameraId = camId,
+                                            evidenceFrameId = inspectRef.frameId,
+                                            evidenceBytesSize = snap.size,
+                                            evidenceRef = inspectRef,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    ReadOnlyToolOutput(
+                                        text = "CAMERA_SNAPSHOT_EGRESS_BLOCKED($camId, privacyMasks=${camCfg.privacyMasks.size}$roiTag, maskedBytes=${snap.size}): 已本地抓拍关键帧，但当前隐私出网策略禁止画面外发 (allowKeyframeEgress=false)。请如实告知住户未向云端发送画面，如需开启可在「我的 → 摄像头与隐私」中设置，切勿猜测画面内容",
+                                    )
+                                }
+                            }
+                        } else {
+                            val recentVision = if (roiRect == null) {
+                                engine.recentEvents(20).firstOrNull { it.modality == Modality.VISION && it.source == camId }
+                            } else {
+                                null
+                            }
+                            if (recentVision == null) {
+                                val miotP2pHint = if (camId.startsWith("cam_miot_") || camCfg.linkedDeviceIds.isNotEmpty()) {
+                                    "（可在「我的 → 摄像头与隐私」检查该摄像头是否已开启并接入画面）"
+                                } else {
+                                    "（可在「我的 → 摄像头与隐私」检查该摄像头连接）"
+                                }
+                                ReadOnlyToolOutput(
+                                    "CAMERA_NO_LIVE_FRAME($camId$roiTag): 这次未能取得「${camCfg.name}」的画面${if (roiRect != null) "，无法局部放大" else ""}$miotP2pHint，请如实向住户说明这次没有取得画面，切勿猜测原因或编造画面",
+                                )
+                            } else {
+                                ReadOnlyToolOutput(
+                                    "CAMERA_RECENT_EVENT($camId, privacyMasks=${camCfg.privacyMasks.size}): ${recentVision.summary}",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            "query_world_state" -> ReadOnlyToolOutput(run {
+                val roomId = args["roomId"]?.jsonPrimitive?.contentOrNull
+                val recentMins = (args["recentMinutes"]?.jsonPrimitive?.intOrNull ?: 5).coerceIn(1, 60)
+                val ws = engine.worldSummary()
+                val targetRooms = if (roomId.isNullOrBlank()) ws.rooms else ws.rooms.filter { it.roomId == roomId }
+                val cutoff = nowMs - recentMins * 60_000L
+                val evs = engine.recentEvents(40).filter {
+                    it.eventTimeMs >= cutoff && (roomId.isNullOrBlank() || it.roomId == roomId)
+                }
+                buildString {
+                    for (r in targetRooms) {
+                        appendLine("房间 ${r.roomId}(${r.roomName}) 在场=${r.occupancy?.status ?: "VACANT"}:")
+                        for (d in r.devices) {
+                            appendLine("  - ${d.id}(${d.name}): ${d.properties}")
+                        }
+                    }
+                    appendLine("近 ${recentMins}m 事件 (${evs.size} 条):")
+                    evs.take(10).forEach { appendLine("  * [${it.modality}] ${it.summary}") }
+                }.trim()
+            })
+
+            "recall_memory" -> ReadOnlyToolOutput(run {
+                val q = args["ftsQuery"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val room = args["roomId"]?.jsonPrimitive?.contentOrNull
+                if (q.isEmpty()) {
+                    "EMPTY_QUERY"
+                } else {
+                    val allowAdultPrivate = callerRole.canApproveIrreversible && !inputChannel.isAmbientAudio
+                    val hits = runCatching { engine.store.searchMemoriesFts(q, limit = 8) }.getOrDefault(emptyList())
+                        .filter { room.isNullOrBlank() || it.roomId == null || it.roomId == room }
+                        .filter { entry ->
+                            // Child / Guest / unauthenticated ambient audio callers cannot retrieve adult
+                            // handover diaries or working conversation archives through FTS recall!
+                            allowAdultPrivate || !entry.tier.equals(com.miloco.core.domain.MemoryTier.WORKING.name, ignoreCase = true)
+                        }
+                    if (hits.isEmpty()) {
+                        "NO_MEMORY_MATCH"
+                    } else {
+                        hits.joinToString("\n") { "- [${it.tier} ${it.memoryId}] ${it.content}" }
+                    }
+                }
+            })
+
+            "get_weather" -> ReadOnlyToolOutput(run {
+                val cityArg = args["city"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val forceRefresh = args["forceRefresh"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
+                if (egressPolicy.zeroEgress) {
+                    val cached = runCatching {
+                        engine.store.getKv<com.miloco.core.domain.HouseholdWeatherSnapshot>(WeatherService.KV_HOUSEHOLD_WEATHER)
+                    }.getOrNull()
+                    if (cached != null) {
+                        "WEATHER_CACHED_ZERO_EGRESS:\n${cached.formatCompactForPrompt("离线缓存")}"
+                    } else {
+                        "WEATHER_UNAVAILABLE: 当前处于纯本地零出网模式且暂无本地天气缓存"
+                    }
+                } else if (cityArg.isNotEmpty()) {
+                    val geo = weatherService.resolveLocation(cityArg)
+                        ?: return@run "WEATHER_LOCATION_NOT_FOUND: 无法解析城市/地区 '$cityArg'"
+                    val snap = runCatching {
+                        weatherService.fetchWeather(
+                            latitude = geo.latitude,
+                            longitude = geo.longitude,
+                            locationLabel = geo.displayLabel(),
+                            timezone = geo.timezone,
+                            nowMs = nowMs,
+                        )
+                    }.getOrNull()
+                    if (snap != null) {
+                        "WEATHER_OK:\n${snap.formatCompactForPrompt("刚刚")}"
+                    } else {
+                        "WEATHER_UNAVAILABLE: 暂时无法拉取 '${geo.displayLabel()}' 的实时天气"
+                    }
+                } else {
+                    val profile = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE)
+                    if (profile == null || !profile.hasLocationConfigured()) {
+                        "WEATHER_LOCATION_UNSET: 尚未设置家庭所在城市。请询问住户所在城市（如北京海淀/上海/深圳），并调用 update_household_profile(locationCity=...) 保存后再查天气"
+                    } else {
+                        val snap = weatherService.getOrRefreshHomeWeather(
+                            store = engine.store,
+                            profile = profile,
+                            egressPolicy = egressPolicy,
+                            forceRefresh = forceRefresh,
+                            nowMs = nowMs,
+                        )
+                        if (snap != null) {
+                            "WEATHER_OK:\n${snap.formatCompactForPrompt("最新")}"
+                        } else {
+                            "WEATHER_UNAVAILABLE: 暂时无法拉取 ${profile.formattedLocationLabel()} 的天气数据"
+                        }
+                    }
+                }
+            })
+
+            else -> ReadOnlyToolOutput("UNSUPPORTED_READ_TOOL")
+        }
+    }
+
+    private fun isToolResultSucceeded(resultText: String): Boolean {
+        val failPrefixes = listOf(
+            "ERROR:",
+            "BLOCKED:",
+            "BLOCKED_QUIET_HOURS",
+            "RBAC_DENIED:",
+            "INVALID_ARGUMENTS:",
+            "UNKNOWN_TOOL:",
+            "UNSUPPORTED_READ_TOOL",
+            "FINALIZER_STEP_RESTRICTED",
+            "SPEAKER_UNAVAILABLE:",
+            "CAMERA_UNAVAILABLE:",
+            "CAMERA_DISABLED(",
+            "CAMERA_SHUTTER_SLEEP(",
+            "CAMERA_NO_LIVE_FRAME(",
+            "CAMERA_INSPECT_LIMIT_REACHED:",
+            "CAMERA_SNAPSHOT_EGRESS_BLOCKED(",
+            "WEATHER_UNAVAILABLE:",
+            "WEATHER_LOCATION_NOT_FOUND:",
+            "SKIPPED",
+        )
+        return failPrefixes.none { resultText.startsWith(it) }
+    }
+
+    private fun friendlyToolProgressLabel(toolName: String): String = when (toolName) {
+        "control_device" -> "正在向智能设备下发控制指令…"
+        "trigger_scene" -> "正在执行全屋手动场景…"
+        "query_world_state" -> "正在核对房间与设备实时状态…"
+        "inspect_camera" -> "正在查看摄像头隐私涂黑画面…"
+        "get_weather" -> "正在查询当地实时与未来天气预报…"
+        "recall_memory" -> "正在检索家庭历史记忆…"
+        "pin_directive" -> "正在记住这条家规…"
+        "update_situation_state" -> "正在更新全屋情景认知…"
+        "update_household_profile" -> "正在更新家庭档案…"
+        "manage_schedule" -> "正在保存周期定时提醒…"
+        "manage_semantic_watch" -> "正在配置持续语义看护…"
+        "set_watch" -> "正在挂载跨分钟追踪…"
+        "ask_via_speaker" -> "正在通过房间音箱播报…"
+        "notify_owner" -> "正在发送管家提醒…"
+        "finish_turn" -> "正在收尾并整理回复…"
+        else -> "正在执行 $toolName…"
+    }
+
+    private suspend fun maybeDeliverVoiceQueryFallback(
+        inputChannel: ButlerInputChannel,
+        sourceRoomId: String?,
+        primaryRoom: String?,
+        finalSummary: String,
+        state: TurnLoopState,
+    ) {
+        if (!inputChannel.isAmbientAudio) return
+        if (state.routineSpokenInTurn) return
+        val spokenRoomCheck = sourceRoomId ?: primaryRoom ?: "living_room"
+        if (isRoomVoiceBlocked(spokenRoomCheck)) return
+        if (finalSummary.isBlank()) return
+        // If a reversible device or scene action succeeded and the Butler intentionally skipped ask_via_speaker,
+        // respect SILENT execution (e.g. turning off a visible same-room light right in front of the user)!
+        val performedSilentAction = state.actionsTaken.any { act ->
+            act.startsWith("scene:") ||
+                (act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:"))
+        }
+        if (performedSilentAction) return
+
+        val spokenText = finalSummary
+            .replace(Regex("[*#`>\\n]+"), " ")
+            .trim()
+            .take(90)
+        if (spokenText.isEmpty()) return
+
+        val spokenRoom = sourceRoomId ?: primaryRoom ?: "living_room"
+        val customHandler = voiceReplySpeakerHandler
+        if (customHandler != null) {
+            val res = runCatching { customHandler(spokenRoom, spokenText) }.getOrNull()
+            if (res?.spoken == true) {
+                state.routineSpokenInTurn = true
+                state.actionsTaken.add("voice_reply_speaker(${res.actualRoomId ?: spokenRoom})")
+            }
+        } else {
+            val spokenReply = runCatching { speakerAskHandler(spokenRoom, spokenText) }.getOrNull()
+            if (spokenReply != null) {
+                state.routineSpokenInTurn = true
+                state.actionsTaken.add("voice_reply_speaker($spokenRoom)")
+            }
+        }
+    }
+
+    private class TurnLoopState(
+        val actionsTaken: ArrayList<String>,
+        var pendingWatch: PendingWatchSpec? = null,
+        var awaitingApprovalQueued: Boolean = false,
+        var escalatedEmergency: Boolean = false,
+        var explicitFinish: Pair<TurnDecision, String>? = null,
+        var routineSpokenInTurn: Boolean = false,
+    )
+
+    private suspend fun executeSerialToolCall(
+        tc: ChatToolCall,
+        isFinalizerStep: Boolean,
+        priority: TurnPriority,
+        callerRole: MemberRole,
+        inputChannel: ButlerInputChannel,
+        isAuthenticatedAdultChat: Boolean,
+        allowSpokenOrAdultCooldownBypass: Boolean,
+        episodeId: String,
+        primaryRoom: String?,
+        baseButlerSeq: Long,
+        turnStartSeq: Long,
+        turnRealStartMs: Long,
+        turnHomeScopeId: String,
+        world: com.miloco.core.domain.WorldSummaryView,
+        packet: FusedContextPacket?,
+        directUserRequest: String?,
+        resumedWatch: EpisodeRecord?,
+        triggeredReminder: ScheduledReminder?,
+        triggeredSemanticWatch: SemanticWatchTriggerHit?,
+        assistantProse: String,
+        state: TurnLoopState,
+        nowMs: Long,
+    ): String {
+        val args = parseArgs(tc.argumentsJson)
+        val actionsTaken = state.actionsTaken
+        if (inputChannel == ButlerInputChannel.PASSIVE_OBSERVER &&
+            tc.name !in PASSIVE_OBSERVER_ALLOWED_TOOL_NAMES
+        ) {
+            return "PASSIVE_OBSERVER_TOOL_DENIED: 被动情景归并模式严禁调用 ${tc.name}，仅允许 update_situation_state 或 finish_turn"
+        }
+        return when (tc.name) {
+            "control_device" -> {
+                if (isFinalizerStep) {
+                    "FINALIZER_STEP_RESTRICTED: 第 5 步收尾阶段禁止下发设备动作"
+                } else {
+                    val devId = args["deviceId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val prop = args["property"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val rawValueEl = args["value"]
+                    if (devId.isEmpty() || prop.isEmpty() || rawValueEl == null || rawValueEl is JsonNull) {
+                        "INVALID_ARGUMENTS: control_device 必须明确提供非空的 deviceId、property 和 value，已拒绝执行以防误开关设备"
+                    } else {
+                        val rawVal = normalizeToolControlValue(rawValueEl)
+                        val targetDev = world.rooms.flatMap { it.devices }.firstOrNull { it.id == devId }
+                        val riskClass = targetDev?.let { classifyActuationRisk(it.category, prop, rawVal) }
+                        if (inputChannel.isAmbientAudio && riskClass == ActuationRisk.IRREVERSIBLE) {
+                            return "RBAC_DENIED: 环境语音禁止控制门锁/安防等不可逆高危设备，也不得代为发起解锁审批"
+                        }
+                        val reasonText = args["reason"]?.jsonPrimitive?.contentOrNull ?: "管家情景主动调节"
+
+                        val safetyGrant = mintSafetyGrantIfEligible(priority, packet, devId, prop, rawVal)
+                        val actionNowMs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
+                        try {
+                            val outcome = engine.executeDeviceCommand(
+                                command = DeviceCommand(
+                                    deviceId = devId,
+                                    property = prop,
+                                    value = rawVal,
+                                    actor = CommandActor.Butler(episodeId),
+                                    humanApproved = false,
+                                    reason = reasonText,
+                                ),
+                                wakeToSeq = turnStartSeq,
+                                baseButlerSeq = baseButlerSeq,
+                                kernelSafetyGrant = safetyGrant,
+                                directUserOverride = allowSpokenOrAdultCooldownBypass,
+                                nowMs = actionNowMs,
+                            )
+                            when (outcome) {
+                                is CommandOutcome.Executed -> {
+                                    val desc = "$devId.$prop=$rawVal"
+                                    actionsTaken.add(desc)
+                                    "EXECUTED: $desc (previous=${outcome.receipt.previousValue})"
+                                }
+                                is CommandOutcome.QueuedForApproval -> {
+                                    state.awaitingApprovalQueued = true
+                                    actionsTaken.add("QUEUED_APPROVAL:$devId.$prop=$rawVal")
+                                    "QUEUED_FOR_ADULT_APPROVAL: token=${outcome.approval.token} (120s TTL，已推至住户端等待成年 PIN/生物核身；请立即调用 finish_turn(decision='AWAITING_APPROVAL', ...) 释放当前线程)"
+                                }
+                            }
+                        } catch (e: MilocoException) {
+                            "BLOCKED: ${e.message}"
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            "ERROR: ${e.message ?: e::class.simpleName}"
+                        }
+                    }
+                }
+            }
+
+            "trigger_scene" -> {
+                if (isFinalizerStep) {
+                    "FINALIZER_STEP_RESTRICTED: 第 5 步收尾阶段禁止触发场景"
+                } else if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
+                    "RBAC_DENIED: 当前调用来源或角色无权通过环境语音触发全屋手动场景"
+                } else {
+                    val sceneId = args["sceneId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val reasonText = args["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (sceneId.isEmpty()) {
+                        "INVALID_ARGUMENTS: trigger_scene 必须提供非空的 sceneId"
+                    } else {
+                        val existingLedger = engine.store.getActionLedger(baseButlerSeq, "trigger_scene", sceneId)
+                        if (existingLedger != null) {
+                            "DEDUPLICATED_SCENE: 本窗口已触发场景 $sceneId，不重复执行"
+                        } else {
+                            val actionNowMs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
+                            try {
+                                val triggered = engine.executeScene(
+                                    sceneId = sceneId,
+                                    actor = CommandActor.Butler(episodeId),
+                                    reason = reasonText,
+                                    nowMs = actionNowMs,
+                                )
+                                engine.store.upsertActionLedger(
+                                    ActionLedgerEntry(
+                                        baseButlerSeq = baseButlerSeq,
+                                        actionKind = "trigger_scene",
+                                        targetKey = sceneId,
+                                        targetValue = JsonPrimitive(triggered.name),
+                                        status = ActionLedgerStatus.SUCCEEDED,
+                                        updatedAtMs = actionNowMs,
+                                    ),
+                                )
+                                actionsTaken.add("scene:${triggered.name}")
+                                "SCENE_EXECUTED: ${triggered.name} (${triggered.sceneId})"
+                            } catch (e: MilocoException) {
+                                "BLOCKED: ${e.message}"
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                "ERROR: ${e.message ?: e::class.simpleName}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            "ask_via_speaker" -> {
+                if (isFinalizerStep) {
+                    "FINALIZER_STEP_RESTRICTED"
+                } else if (state.routineSpokenInTurn && priority != TurnPriority.SAFETY) {
+                    "SPEECH_BUDGET_REACHED: 本轮已通过音箱播报过一次，遵循单轮最多发声一次原则，请勿重复播报"
+                } else {
+                    val roomId = args["roomId"]?.jsonPrimitive?.contentOrNull ?: (primaryRoom ?: "living_room")
+                    val prompt = args["shortPrompt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val currentMode = engine.worldSummary().houseMode
+                    if (prompt.isEmpty()) {
+                        "INVALID_ARGUMENTS: shortPrompt 不能为空"
+                    } else if ((currentMode == HouseMode.SLEEP || isRoomVoiceBlocked(roomId, nowMs)) && priority != TurnPriority.SAFETY) {
+                        "BLOCKED_QUIET_HOURS: 当前房间处于睡眠/不可语音打扰状态或全屋 SLEEP 模式，非紧急场景禁止音箱发声"
+                    } else {
+                        val actionNowMs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
+                        val occurrenceSalt = when {
+                            triggeredReminder != null -> "rem_${triggeredReminder.reminderId}_${triggeredReminder.lastTriggeredAtMs ?: nowMs}|"
+                            triggeredSemanticWatch != null -> "sw_${triggeredSemanticWatch.updatedRule.watchId}_${triggeredSemanticWatch.updatedRule.triggeredCount}|"
+                            else -> ""
+                        }
+                        val speechHash = MilocoStore.sha256Hex("$occurrenceSalt$roomId|${prompt.lowercase()}").take(16)
+                        val dedupHash = MilocoStore.sha256Hex("$roomId|${prompt.lowercase()}").take(16)
+                        val ledger = engine.store.getActionLedger(baseButlerSeq, "ask_via_speaker", speechHash)
+                        if (ledger != null || isWithinShortDedupWindow(recentSpeechWindow, dedupHash, actionNowMs)) {
+                            "DEDUPLICATED_ALREADY_SPOKEN: 60 秒短窗或本轮内已向 $roomId 播报相同内容，不重复发声"
+                        } else {
+                            val customVoice = voiceReplySpeakerHandler
+                            if (customVoice != null && priority != TurnPriority.SAFETY) {
+                                val res = runCatching { customVoice(roomId, prompt) }.getOrNull()
+                                if (res == null || !res.spoken) {
+                                    "SPEAKER_UNAVAILABLE: 目标房间($roomId)暂无在线音箱（严格防跨房乱播，已跳过发声）"
+                                } else {
+                                    val actualRoom = res.actualRoomId ?: roomId
+                                    engine.store.upsertActionLedger(
+                                        ActionLedgerEntry(
+                                            baseButlerSeq = baseButlerSeq,
+                                            actionKind = "ask_via_speaker",
+                                            targetKey = speechHash,
+                                            targetValue = JsonPrimitive(prompt),
+                                            status = ActionLedgerStatus.SUCCEEDED,
+                                            updatedAtMs = actionNowMs,
+                                        ),
+                                    )
+                                    recordShortDedupWindow(recentSpeechWindow, dedupHash, actionNowMs)
+                                    state.routineSpokenInTurn = true
+                                    actionsTaken.add("ask_speaker($actualRoom)")
+                                    "SPOKEN_OK($actualRoom): 已在目标房间轻声播报"
+                                }
+                            } else {
+                                val reply = runCatching { speakerAskHandler(roomId, prompt) }.getOrNull()
+                                if (reply == null) {
+                                    "SPEAKER_UNAVAILABLE: 当前房间与家中暂无在线可播报的小爱音箱"
+                                } else {
+                                    engine.store.upsertActionLedger(
+                                        ActionLedgerEntry(
+                                            baseButlerSeq = baseButlerSeq,
+                                            actionKind = "ask_via_speaker",
+                                            targetKey = speechHash,
+                                            targetValue = JsonPrimitive(prompt),
+                                            status = ActionLedgerStatus.SUCCEEDED,
+                                            updatedAtMs = actionNowMs,
+                                        ),
+                                    )
+                                    recordShortDedupWindow(recentSpeechWindow, dedupHash, actionNowMs)
+                                    state.routineSpokenInTurn = true
+                                    actionsTaken.add("ask_speaker($roomId)")
+                                    if (reply.isBlank()) "SPOKEN_NO_IMMEDIATE_REPLY" else "RESIDENT_REPLIED: $reply"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            "notify_owner" -> {
+                if (isFinalizerStep) {
+                    "FINALIZER_STEP_RESTRICTED"
+                } else {
+                    val sev = args["severity"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "INFO"
+                    val title = args["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null } ?: "家庭管家提醒"
+                    val body = args["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (sev == "INFERRED_EMERGENCY") {
+                        state.escalatedEmergency = true
+                        val cat = classifyEmergencyCategory("$title $body")
+                        val worldCtx = packet?.renderedPromptPreview ?: engine.worldSummary().toString()
+                        val emg = riskRouter.submitInferredEmergency(
+                            roomId = primaryRoom,
+                            category = cat,
+                            title = title,
+                            body = body,
+                            worldContextText = worldCtx,
+                            egressPolicy = engine.worldSummary().egressPolicy,
+                            nowMs = nowMs,
+                        )
+                        actionsTaken.add("emergency(${emg.status})")
+                        "RISK_ROUTER_VERDICT: status=${emg.status}, channels=${emg.deliveryChannels}, note=${emg.verdictNote}"
+                    } else {
+                        val occurrenceSalt = when {
+                            triggeredReminder != null -> "rem_${triggeredReminder.reminderId}_${triggeredReminder.lastTriggeredAtMs ?: nowMs}|"
+                            triggeredSemanticWatch != null -> "sw_${triggeredSemanticWatch.updatedRule.watchId}_${triggeredSemanticWatch.updatedRule.triggeredCount}|"
+                            else -> ""
+                        }
+                        val targetKey = MilocoStore.sha256Hex("$occurrenceSalt$sev|$title").take(12)
+                        val contentHash = MilocoStore.sha256Hex("$sev|$title|${body.lowercase()}").take(16)
+                        val existing = engine.store.getActionLedger(baseButlerSeq, "notify_owner", targetKey)
+                        if (existing != null || isWithinShortDedupWindow(recentNotificationWindow, contentHash, nowMs)) {
+                            "DEDUPLICATED_NOTIFICATION"
+                        } else {
+                            engine.store.upsertActionLedger(
+                                ActionLedgerEntry(
+                                    baseButlerSeq = baseButlerSeq,
+                                    actionKind = "notify_owner",
+                                    targetKey = targetKey,
+                                    targetValue = JsonPrimitive(title),
+                                    status = ActionLedgerStatus.SUCCEEDED,
+                                    updatedAtMs = nowMs,
+                                ),
+                            )
+                            recordShortDedupWindow(recentNotificationWindow, contentHash, nowMs)
+                            val deliveredChannels = ArrayList<String>()
+                            val delState = notificationDelegation
+                            var deliveredViaDelegate = false
+                            if (delState.mode == NotificationMode.DELEGATED && !delState.delegateEndpoint.isNullOrBlank()) {
+                                val epUrl = delState.delegateEndpoint!!
+                                deliveredViaDelegate = deliverToA2ADelegate(epUrl, sev, title, body)
+                                if (deliveredViaDelegate) deliveredChannels.add("a2a_delegate")
+                            }
+                            if (!deliveredViaDelegate) {
+                                val houseModeNow = engine.worldSummary().houseMode
+                                val speakRoom = primaryRoom ?: detectActiveOccupiedRoom(nowMs = nowMs) ?: "living_room"
+                                if (sev == "IMPORTANT" &&
+                                    !state.routineSpokenInTurn &&
+                                    inputChannel != ButlerInputChannel.TEXT_CHAT &&
+                                    houseModeNow != HouseMode.AWAY &&
+                                    houseModeNow != HouseMode.SLEEP &&
+                                    !isRoomVoiceBlocked(speakRoom, nowMs)
+                                ) {
+                                    val announceText = if (body.isNotBlank()) "$title，$body".take(60) else title.take(60)
+                                    val customVoice = voiceReplySpeakerHandler
+                                    val spokenOk = if (customVoice != null) {
+                                        runCatching { customVoice(speakRoom, announceText) }.getOrNull()?.spoken == true
+                                    } else {
+                                        runCatching { speakerAskHandler(speakRoom, announceText) }.getOrNull() != null
+                                    }
+                                    if (spokenOk) {
+                                        state.routineSpokenInTurn = true
+                                        deliveredChannels.add("room_speaker_tts")
+                                    }
+                                }
+                                val targetChannelNames = if (sev == "IMPORTANT") {
+                                    setOf("companion_ws_push", "local_host_siren_red_flash")
+                                } else {
+                                    setOf("companion_ws_push")
+                                }
+                                for (ch in riskRouter.registeredChannels().filter { it.channelName in targetChannelNames }) {
+                                    if (runCatching { ch.deliverAlert(sev, title, body) }.isSuccess) {
+                                        deliveredChannels.add(ch.channelName)
+                                    }
+                                }
+                            }
+                            actionsTaken.add("notify($sev:$title)")
+                            "NOTIFIED(mode=${if (deliveredViaDelegate) "DELEGATED" else "STANDALONE"},channels=$deliveredChannels)"
+                        }
+                    }
+                }
+            }
+
+            "pin_directive" -> {
+                if (inputChannel.isAmbientAudio) {
+                    "RBAC_DENIED: 环境语音禁止写入常驻核心家规，请在 App 或 Web 对话中由成年住户明确交代"
+                } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
+                    "RBAC_DENIED: 当前调用者角色 $callerRole 无权写入常驻核心记忆规则"
+                } else {
+                    val note = args["note"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val room = args["roomId"]?.jsonPrimitive?.contentOrNull
+                    val expiresRaw = args["expiresAt"]?.jsonPrimitive?.contentOrNull
+                    if (note.isBlank()) {
+                        "ERROR: note 不能为空"
+                    } else {
+                        val expMs = parseOptionalExpiryIsoOrEpoch(expiresRaw, nowMs)
+                        val saved = memoryManager.recordUserToldNote(note = note, roomId = room, expiresAtMs = expMs, nowMs = nowMs)
+                        actionsTaken.add("pin_directive(${saved.memoryId})")
+                        "DIRECTIVE_PINNED_TO_L1: id=${saved.memoryId}, content=${saved.content}"
+                    }
+                }
+            }
+
+            "update_situation_state" -> {
+                if (!callerRole.canApproveIrreversible) {
+                    "RBAC_DENIED: 当前角色无权更新情景认知板"
+                } else {
+                    handleUpdateSituationStateTool(args, turnHomeScopeId, world, nowMs, actionsTaken)
+                }
+            }
+
+            "update_household_profile" -> {
+                if (!isAuthenticatedAdultChat) {
+                    "RBAC_DENIED: 后台事件或环境语音禁止修改家庭档案，请由已登录成年住户在对话界面直接指示"
+                } else {
+                    handleUpdateHouseholdProfileTool(args, actionsTaken)
+                }
+            }
+
+            "manage_schedule" -> {
+                val schedAction = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (schedAction != "list" && !isAuthenticatedAdultChat) {
+                    "RBAC_DENIED: 后台事件或环境语音禁止创建/修改/删除定时提醒，请由已登录成年住户在对话中直接设置"
+                } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
+                    "RBAC_DENIED: 当前调用者角色 $callerRole 无权管理定时提醒"
+                } else {
+                    handleManageScheduleTool(args, nowMs, actionsTaken)
+                }
+            }
+
+            "manage_semantic_watch" -> {
+                val swAction = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (swAction != "list" && !isAuthenticatedAdultChat) {
+                    "RBAC_DENIED: 后台事件或环境语音禁止创建/修改/删除语义看护，请由已登录成年住户在对话中直接设置"
+                } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
+                    "RBAC_DENIED: 当前调用者角色 $callerRole 无权管理语义看护"
+                } else {
+                    handleManageSemanticWatchTool(args, nowMs, actionsTaken)
+                }
+            }
+
+            "propose_memory_candidate" -> {
+                val fact = args["fact"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val room = args["roomId"]?.jsonPrimitive?.contentOrNull
+                val dev = args["deviceId"]?.jsonPrimitive?.contentOrNull
+                if (fact.isBlank()) {
+                    "ERROR: fact 不能为空"
+                } else {
+                    val cand = memoryManager.proposeCandidate(
+                        fact = fact,
+                        roomId = room,
+                        deviceId = dev,
+                        episodeId = episodeId,
+                        nowMs = nowMs,
+                    )
+                    "CANDIDATE_RECORDED: id=${cand.memoryId}, distinctDays=${cand.distinctDays.size} (需跨 3 天印证后由夜间 Dreaming 晋升)"
+                }
+            }
+
+            "set_watch" -> {
+                val goal = args["watchGoal"]?.jsonPrimitive?.contentOrNull ?: "跨分钟状态复查"
+                val checkSecs = args["checkAfterSecs"]?.jsonPrimitive?.longOrNull
+                val expiresSecs = (args["expiresInSecs"]?.jsonPrimitive?.longOrNull ?: 1800L).coerceIn(10L, 86_400L)
+                val filterRoom = args["roomId"]?.jsonPrimitive?.contentOrNull
+                val filterDev = args["deviceId"]?.jsonPrimitive?.contentOrNull
+                val filterMod = args["modality"]?.jsonPrimitive?.contentOrNull
+                    ?.let { m -> runCatching { Modality.valueOf(m.uppercase()) }.getOrNull() }
+                val filterKw = args["keyword"]?.jsonPrimitive?.contentOrNull
+                val filter = if (filterRoom != null || filterDev != null || filterMod != null || !filterKw.isNullOrBlank()) {
+                    WatchTriggerFilter(roomId = filterRoom, deviceId = filterDev, modality = filterMod, keyword = filterKw)
+                } else {
+                    null
+                }
+                state.pendingWatch = PendingWatchSpec(
+                    goal = goal,
+                    filter = filter,
+                    checkAfterSecs = checkSecs,
+                    expiresInSecs = expiresSecs,
+                )
+                "WATCH_STAGED: goal='$goal', checkAfterSecs=$checkSecs, expiresInSecs=$expiresSecs"
+            }
+
+            "finish_turn" -> {
+                val rawDec = args["decision"]?.jsonPrimitive?.contentOrNull
+                    ?: args["action"]?.jsonPrimitive?.contentOrNull
+                    ?: "NO_OP"
+                val parsedDec = runCatching { TurnDecision.valueOf(rawDec.uppercase()) }.getOrElse {
+                    inferDefaultDecision(
+                        pendingWatch = state.pendingWatch,
+                        awaitingApproval = state.awaitingApprovalQueued,
+                        escalated = state.escalatedEmergency,
+                        acted = actionsTaken.isNotEmpty(),
+                    )
+                }
+                val argSummary = args["auditSummary"]?.jsonPrimitive?.contentOrNull
+                    ?: args["note"]?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                val summary = when {
+                    argSummary.isNotBlank() && assistantProse.isNotBlank() &&
+                        !directUserRequest.isNullOrBlank() &&
+                        assistantProse.length > argSummary.length + 12 &&
+                        !assistantProse.startsWith("<") -> assistantProse
+                    argSummary.isNotBlank() -> argSummary
+                    assistantProse.isNotBlank() -> assistantProse
+                    else -> "管家已完成本轮态势评估 ($parsedDec)"
+                }
+                state.explicitFinish = parsedDec to summary
+                "TURN_FINISHED: $parsedDec"
+            }
+
+            else -> "UNKNOWN_TOOL: ${tc.name}"
+        }
+    }
+
+    private data class PreTurnEvidenceSnapshot(
+        val ref: MediaRef,
+        val maskGeneration: Long?,
+        val bytes: ByteArray?,
+    )
+
+    private data class ReadOnlyToolOutput(
+        val text: String,
+        val followUpImages: List<Pair<String, ChatImageAttachment>> = emptyList(),
+        val evidenceCameraId: String? = null,
+        val evidenceFrameId: String? = null,
+        val evidenceBytesSize: Int? = null,
+        val evidenceRef: MediaRef? = null,
+    )
+
+    private suspend fun attachProactiveVisionAndPortraits(
+        messages: MutableList<ChatMessage>,
+        preTurnEvidenceSnapshots: List<PreTurnEvidenceSnapshot>,
+        householdProfile: HouseholdProfile?,
+        nowMs: Long,
+    ) {
+        val todayKey = TokenCostEstimator.localDayKey(nowMs)
+        synchronized(submittedVisionFrameIds) {
+            if (visionOutDayKey != todayKey) {
+                visionOutDayKey = todayKey
+                visionOutCountToday = 0
+            }
+        }
+        val eligibleSnaps = preTurnEvidenceSnapshots.filter { snap ->
+            val curGen = keyframeDiskCache?.currentCameraGeneration(snap.ref.cameraId)
+            val genOk = snap.maskGeneration == null || curGen == null || snap.maskGeneration == curGen
+            val notSentYet = synchronized(submittedVisionFrameIds) {
+                !submittedVisionFrameIds.containsKey(snap.ref.frameId) &&
+                    visionOutCountToday < maxDailyProactiveVisionFrames
+            }
+            genOk && notSentYet && snap.bytes != null && snap.bytes.isNotEmpty()
+        }.take(2)
+
+        val step1ProactiveAttachments = ArrayList<ChatImageAttachment>()
+        for (snap in eligibleSnaps) {
+            val bytes = snap.bytes ?: continue
+            val accepted = synchronized(submittedVisionFrameIds) {
+                if (visionOutCountToday < maxDailyProactiveVisionFrames && !submittedVisionFrameIds.containsKey(snap.ref.frameId)) {
+                    submittedVisionFrameIds[snap.ref.frameId] = nowMs
+                    if (submittedVisionFrameIds.size > 240) {
+                        val oldest = submittedVisionFrameIds.keys.firstOrNull()
+                        if (oldest != null) submittedVisionFrameIds.remove(oldest)
+                    }
+                    visionOutCountToday += 1
+                    true
+                } else {
+                    false
+                }
+            }
+            if (accepted) {
+                step1ProactiveAttachments.add(
+                    ChatImageAttachment(
+                        cameraId = snap.ref.cameraId,
+                        frameId = snap.ref.frameId,
+                        mimeType = "image/jpeg",
+                        base64Data = Base64.getEncoder().encodeToString(bytes),
+                        privacyMasked = true,
+                    ),
+                )
+            }
+        }
+        if (step1ProactiveAttachments.isEmpty()) return
+
+        val refPortraits = ArrayList<Pair<String, ChatImageAttachment>>()
+        val membersWithPhotos = householdProfile?.members.orEmpty()
+            .filter { !it.referencePhotoId.isNullOrBlank() }
+            .take(4)
+        for (m in membersWithPhotos) {
+            val pBytes = runCatching { memberPhotoLookup(m.id) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
+            val label = listOf(m.name, m.nickname.takeIf { it.isNotBlank() }?.let { "($it)" }, m.relationTag.takeIf { it.isNotBlank() })
+                .filterNotNull()
+                .joinToString(" ")
+            refPortraits.add(
+                label to ChatImageAttachment(
+                    cameraId = "member_ref",
+                    frameId = "ref_${m.id}",
+                    mimeType = "image/jpeg",
+                    base64Data = Base64.getEncoder().encodeToString(pBytes),
+                    privacyMasked = true,
+                ),
+            )
+        }
+        val lastIdx = messages.lastIndex
+        if (lastIdx >= 0 && messages[lastIdx].role == ChatRole.USER) {
+            val portraitNote = if (refPortraits.isNotEmpty()) {
+                "\n（附图前 ${step1ProactiveAttachments.size} 张为本轮脱敏现场摄像头画面，后 ${refPortraits.size} 张依次为家庭成员/常客参考照：[${refPortraits.joinToString("、") { it.first }}]，仅用于对照认人；不确定时请标为「未识别访客」，严禁套用前人身份）"
+            } else {
+                "\n（附图为本轮脱敏现场摄像头画面，请据图更新情景认知并判断是否需要动作或静默 NO_OP）"
+            }
+            messages[lastIdx] = messages[lastIdx].copy(
+                content = messages[lastIdx].content + portraitNote,
+                images = step1ProactiveAttachments + refPortraits.map { it.second },
+            )
+        }
+    }
+
+    private suspend fun handleUpdateSituationStateTool(
+        args: JsonObject,
+        expectedHomeScopeId: String,
+        world: com.miloco.core.domain.WorldSummaryView,
+        nowMs: Long,
+        actionsTaken: MutableList<String>,
+    ): String {
+        val roomIdRaw = args["roomId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedRoomId = roomIdRaw?.let { q ->
+            world.topology.rooms.firstOrNull { it.id.equals(q, ignoreCase = true) || it.name.equals(q, ignoreCase = true) }?.id ?: q
+        }
+        val presentPeople = args["presentPeople"]?.jsonPrimitive?.contentOrNull
+            ?.split(Regex("[,，、;；]"))
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+        val activitySummary = args["activitySummary"]?.jsonPrimitive?.contentOrNull?.trim()
+        val occupancyState = args["occupancyState"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
+            ?.takeIf { it in setOf("PRESENT", "RECENTLY_LEFT", "ABSENT", "UNKNOWN") }
+        val conversationSummary = args["conversationSummary"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val speakersHint = args["speakersHint"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val ongoingTask = args["ongoingTask"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val clearOngoingTask = args["clearOngoingTask"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val outreachTopicKey = args["outreachTopicKey"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val outreachSummary = args["outreachSummary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        val saved = updateLivingSituation(expectedHomeScopeId, nowMs) { cur ->
+            val nextRooms = LinkedHashMap(cur.roomSituations)
+            if (resolvedRoomId != null) {
+                val prev = nextRooms[resolvedRoomId] ?: RoomSituation(
+                    roomId = resolvedRoomId,
+                    roomName = world.topology.roomName(resolvedRoomId),
+                )
+                nextRooms[resolvedRoomId] = prev.copy(
+                    roomName = world.topology.roomName(resolvedRoomId),
+                    presentPeople = presentPeople ?: prev.presentPeople,
+                    activitySummary = activitySummary ?: prev.activitySummary,
+                    occupancyState = occupancyState ?: prev.occupancyState,
+                    updatedAtMs = nowMs,
+                )
+            }
+            val nextNotes = if (conversationSummary != null) {
+                (cur.conversationNotes + ConversationNote(
+                    timestampMs = nowMs,
+                    roomId = resolvedRoomId,
+                    speakersHint = speakersHint,
+                    summary = conversationSummary.take(180),
+                )).takeLast(8)
+            } else {
+                cur.conversationNotes
+            }
+            val nextTasks = cur.ongoingTasks.toMutableList()
+            if (clearOngoingTask != null) {
+                nextTasks.removeAll { it.contains(clearOngoingTask, ignoreCase = true) }
+            }
+            if (ongoingTask != null && nextTasks.none { it == ongoingTask }) {
+                nextTasks.add(ongoingTask.take(100))
+            }
+            val nextOutreach = if (outreachTopicKey != null) {
+                (cur.recentOutreach.filterNot { it.topicKey == outreachTopicKey } + ProactiveOutreachRecord(
+                    topicKey = outreachTopicKey,
+                    roomId = resolvedRoomId,
+                    summary = outreachSummary.ifBlank { outreachTopicKey }.take(120),
+                    sentAtMs = nowMs,
+                )).takeLast(16)
+            } else {
+                cur.recentOutreach
+            }
+            cur.copy(
+                roomSituations = nextRooms,
+                conversationNotes = nextNotes,
+                ongoingTasks = nextTasks.takeLast(8),
+                recentOutreach = nextOutreach,
+            )
+        }
+        if (saved == null) {
+            return "SITUATION_SKIPPED_HOME_CHANGED: 住宅已切换，跳过旧情景写入"
+        }
+        actionsTaken.add("update_situation(${resolvedRoomId ?: "home"})")
+        return "SITUATION_UPDATED(home=${saved.homeScopeId}, rooms=${saved.roomSituations.size}, notes=${saved.conversationNotes.size})"
+    }
+
+    private suspend fun expandSlashCommandIfNeeded(
+        rawPrompt: String,
+        world: com.miloco.core.domain.WorldSummaryView,
+        householdProfile: HouseholdProfile?,
+        callerRole: MemberRole,
+        inputChannel: ButlerInputChannel,
+    ): String {
+        val trimmed = rawPrompt.trim()
+        if (!trimmed.startsWith("/")) return rawPrompt
+        val parts = trimmed.split(Regex("\\s+"), limit = 2)
+        val cmd = parts[0].lowercase()
+        val extraNote = parts.getOrNull(1)?.trim().orEmpty()
+        if (cmd !in INIT_SLASH_COMMANDS) return rawPrompt
+        if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
+            return "住户尝试执行 $cmd 家庭建档，但当前角色/通道无权修改家庭档案；请礼貌告知需由成年住户在 App 或 Web 对话中执行 /init。"
+        }
+        val profile = householdProfile ?: HouseholdProfile()
+        val roomsList = world.topology.rooms.map { it.name }.filter { it.isNotBlank() }.take(12)
+        val cams = world.topology.cameras
+        val enabledCams = cams.filter { it.enabled }.map { it.name }
+        val disabledCams = cams.filter { !it.enabled }.map { it.name }
+        val remindersCount = runCatching { engine.store.listScheduledReminders(onlyEnabled = true).size }.getOrDefault(0)
+
+        val missingItems = buildList {
+            if (profile.members.isEmpty()) add("家里常住成员与常来玩的朋友（姓名/昵称/关系/外貌特征）")
+            if (profile.dailyRoutines.isBlank()) add("日常作息（饭点、吃药、睡眠免打扰时间）")
+            if (profile.deviceProtectionRules.isBlank()) add("绝对不能断电的设备/插座与多键开关备注")
+            if (profile.homeLayoutSummary.isBlank() && profile.roomConnections.isEmpty()) add("户型概况与主要房间连通关系")
+        }
+        val isIncremental = profile.members.isNotEmpty() ||
+            profile.dailyRoutines.isNotBlank() ||
+            profile.deviceProtectionRules.isNotBlank() ||
+            profile.homeLayoutSummary.isNotBlank() ||
+            profile.roomConnections.isNotEmpty()
+        return buildString {
+            appendLine("【住户触发了 $cmd 家庭管家入职/初始化建档引导】")
+            if (extraNote.isNotEmpty()) appendLine("住户补充说明：$extraNote")
+            if (roomsList.isNotEmpty()) appendLine("已发现房间：${roomsList.joinToString("、")}")
+            if (cams.isNotEmpty()) {
+                appendLine("摄像头现状：已接入=[${enabledCams.joinToString("、").ifEmpty { "无" }}]；未接入=[${disabledCams.joinToString("、").ifEmpty { "无" }}]")
+            }
+            appendLine("现有启用定时提醒：$remindersCount 条")
+            if (isIncremental) {
+                appendLine("当前已有档案（请勿重复询问已知项，仅针对缺失或住户想更新的部分做增量引导）：")
+                if (profile.members.isNotEmpty()) {
+                    appendLine("- 已登记人物：${profile.members.joinToString("、") { m -> listOf(m.name, m.nickname.takeIf { it.isNotBlank() }?.let { "($it)" }, m.relationTag.takeIf { it.isNotBlank() }).filterNotNull().joinToString(" ") }}")
+                }
+                if (profile.dailyRoutines.isNotBlank()) appendLine("- 已登记作息：${profile.dailyRoutines}")
+                if (profile.deviceProtectionRules.isNotBlank()) appendLine("- 已登记禁断电：${profile.deviceProtectionRules}")
+                if (profile.homeLayoutSummary.isNotBlank()) appendLine("- 已登记户型：${profile.homeLayoutSummary}")
+            }
+            if (missingItems.isNotEmpty()) {
+                appendLine("尚待了解项：${missingItems.joinToString("；")}")
+            }
+            appendLine("请像一位刚到任的体贴真人老管家，用轻松自然的第一人称口吻开启本次 3 分钟建档访谈：")
+            appendLine("1. 每次只问 1-2 个简短具体的问题，绝不一次甩出一长串问卷表格；")
+            appendLine("2. 若是首次建档，先打个温暖简短的招呼，直接问第一个问题（家里住着哪几位成员、有没有常来玩的朋友，分别怎么称呼和有什么外貌特征；并顺口提一句也可以在「我的 → 家庭档案与常客认识」直接传 1 张参考照帮助看图认人）；")
+            appendLine("3. 后续每当住户答完一小段，立刻真实调用 update_household_profile / manage_schedule / pin_directive 落盘，再顺自然地问下一项，全部聊完做一句温馨总结。")
+        }.trim()
+    }
+
+    private suspend fun handleUpdateHouseholdProfileTool(
+        args: JsonObject,
+        actionsTaken: MutableList<String>,
+    ): String {
+        val current = engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
+        val changes = ArrayList<String>()
+
+        var members = current.members
+        val memberName = args["addMemberName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (memberName.isNotEmpty()) {
+            val nickname = args["addMemberNickname"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val relationTag = args["addMemberRelationTag"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val appearanceNotes = args["addMemberAppearanceNotes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val bio = args["addMemberBio"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val rawRole = args["addMemberRole"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+            val role = runCatching { MemberRole.valueOf(rawRole) }.getOrDefault(MemberRole.MEMBER)
+            val existingIdx = members.indexOfFirst { it.name.equals(memberName, ignoreCase = true) }
+            members = if (existingIdx >= 0) {
+                members.mapIndexed { idx, old ->
+                    if (idx == existingIdx) {
+                        old.copy(
+                            nickname = nickname.ifBlank { old.nickname },
+                            relationTag = relationTag.ifBlank { old.relationTag },
+                            appearanceNotes = appearanceNotes.ifBlank { old.appearanceNotes },
+                            role = if (rawRole.isNotBlank()) role else old.role,
+                            bio = when {
+                                bio.isBlank() -> old.bio
+                                old.bio.isBlank() -> bio
+                                bio in old.bio -> old.bio
+                                else -> "${old.bio}；$bio"
+                            },
+                        )
+                    } else {
+                        old
+                    }
+                }
+            } else {
+                members + HouseholdMemberProfile(
+                    id = "m_${UUID.randomUUID().toString().take(6)}",
+                    name = memberName,
+                    nickname = nickname,
+                    role = role,
+                    relationTag = relationTag,
+                    appearanceNotes = appearanceNotes,
+                    bio = bio,
+                )
+            }
+            changes.add("成员:$memberName")
+        }
+
+        var connections = current.roomConnections
+        val fromRoom = args["addRoomFrom"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val toRoom = args["addRoomTo"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (fromRoom.isNotEmpty() && toRoom.isNotEmpty()) {
+            val note = args["addRoomConnectionNote"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val exists = connections.any {
+                (it.fromRoom == fromRoom && it.toRoom == toRoom) || (it.fromRoom == toRoom && it.toRoom == fromRoom)
+            }
+            if (!exists) {
+                connections = connections + RoomConnection(fromRoom, toRoom, note)
+                changes.add("连通:$fromRoom↔$toRoom")
+            }
+        }
+
+        val roomNotes = LinkedHashMap(current.roomNotes)
+        val roomNoteName = args["roomNoteName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val roomNoteText = args["roomNoteText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (roomNoteName.isNotEmpty() && roomNoteText.isNotEmpty()) {
+            roomNotes[roomNoteName] = roomNoteText
+            changes.add("房间备注:$roomNoteName")
+        }
+
+        fun mergeNote(oldVal: String, key: String, label: String): String {
+            val v = args[key]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (v.isEmpty()) return oldVal
+            changes.add(label)
+            return when {
+                oldVal.isBlank() -> v
+                v in oldVal -> oldVal
+                else -> "$oldVal\n$v"
+            }
+        }
+
+        val rawLocCity = args["locationCity"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawLocDistrict = args["locationDistrict"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        var nextLocCity = current.locationCity
+        var nextLocDistrict = current.locationDistrict
+        var nextLocLat = current.locationLatitude
+        var nextLocLon = current.locationLongitude
+        var nextLocTz = current.locationTimezone
+        if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) {
+            val query = listOf(rawLocCity.ifEmpty { current.locationCity }, rawLocDistrict)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            val allowRemoteGeo = !engine.worldSummary().egressPolicy.zeroEgress
+            val resolved = runCatching { weatherService.resolveLocation(query, allowRemoteLookup = allowRemoteGeo) }.getOrNull()
+            nextLocCity = rawLocCity.ifEmpty { resolved?.city ?: current.locationCity }
+            nextLocDistrict = rawLocDistrict.ifEmpty { resolved?.district ?: "" }
+            nextLocLat = resolved?.latitude
+            nextLocLon = resolved?.longitude
+            nextLocTz = resolved?.timezone ?: current.locationTimezone
+            changes.add("家庭位置:${listOf(nextLocCity, nextLocDistrict).filter { it.isNotBlank() }.joinToString("·")}")
+        }
+
+        val nextProfile = current.copy(
+            members = members,
+            homeLayoutSummary = mergeNote(current.homeLayoutSummary, "homeLayoutSummary", "户型概况"),
+            roomConnections = connections,
+            roomNotes = roomNotes,
+            dailyRoutines = mergeNote(current.dailyRoutines, "dailyRoutines", "作息习惯"),
+            deviceProtectionRules = mergeNote(current.deviceProtectionRules, "deviceProtectionRules", "禁断电清单"),
+            petsAndCareNotes = mergeNote(current.petsAndCareNotes, "petsAndCareNotes", "特殊看护"),
+            emergencyContacts = mergeNote(current.emergencyContacts, "emergencyContacts", "紧急联系人"),
+            customNotes = mergeNote(current.customNotes, "customNotes", "其他补充"),
+            locationCity = nextLocCity,
+            locationDistrict = nextLocDistrict,
+            locationLatitude = nextLocLat,
+            locationLongitude = nextLocLon,
+            locationTimezone = nextLocTz,
+            locationSource = if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) "manual" else current.locationSource,
+        )
+
+        if (changes.isEmpty()) {
+            return "NO_CHANGES: 请提供至少一个家庭档案字段（如 addMemberName / locationCity / homeLayoutSummary / addRoomFrom+addRoomTo / dailyRoutines / deviceProtectionRules）"
+        }
+        engine.store.setKv(KV_HOUSEHOLD_PROFILE, nextProfile)
+        if (rawLocCity.isNotEmpty() || rawLocDistrict.isNotEmpty()) {
+            // Invalidate previous city's weather immediately so stale weather from an old location never surfaces!
+            runCatching { engine.store.deleteKv(WeatherService.KV_HOUSEHOLD_WEATHER) }
+            runCatching {
+                weatherService.getOrRefreshHomeWeather(
+                    store = engine.store,
+                    profile = nextProfile,
+                    egressPolicy = engine.worldSummary().egressPolicy,
+                    forceRefresh = true,
+                )
+            }
+        }
+        actionsTaken.add("update_profile(${changes.joinToString(",")})")
+        return "HOUSEHOLD_PROFILE_UPDATED: 已合并保存 ${changes.joinToString("、")}"
+    }
+
+    private suspend fun handleManageScheduleTool(
+        args: JsonObject,
+        nowMs: Long,
+        actionsTaken: MutableList<String>,
+    ): String {
+        val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        return when (action) {
+            "list" -> {
+                val all = engine.store.listScheduledReminders()
+                if (all.isEmpty()) {
+                    "NO_SCHEDULES: 当前尚未创建任何周期定时提醒"
+                } else {
+                    all.joinToString("\n") { r ->
+                        val st = if (r.enabled) "启用" else "已暂停"
+                        "- [${r.reminderId}] ${r.title} (${ReminderScheduleCalculator.formatScheduleLabelZh(r)}, $st): ${r.instruction}"
+                    }
+                }
+            }
+            "create" -> {
+                val title = args["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val instruction = args["instruction"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (title.isEmpty() || instruction.isEmpty()) {
+                    return "INVALID_ARGUMENTS: 创建提醒需要非空的 title 和 instruction"
+                }
+                val kindRaw = args["scheduleKind"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase() ?: "DAILY_TIME"
+                val kind = runCatching { ReminderScheduleKind.valueOf(kindRaw) }.getOrDefault(ReminderScheduleKind.DAILY_TIME)
+                val hour = (args["hour"]?.jsonPrimitive?.intOrNull ?: 22).coerceIn(0, 23)
+                val minute = (args["minute"]?.jsonPrimitive?.intOrNull ?: 0).coerceIn(0, 59)
+                val intervalMinutes = (args["intervalMinutes"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(1, 10_080)
+                val delayMinutes = (args["delayMinutes"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 10_080)
+                val weekdays = args["weekdays"]?.jsonPrimitive?.contentOrNull
+                    ?.split(',', '，', ' ')
+                    ?.mapNotNull { it.trim().toIntOrNull() }
+                    ?.filter { it in 1..7 }
+                    ?.distinct()
+                    ?.sorted()
+                    .orEmpty()
+                val roomId = args["roomId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+                val draft = ScheduledReminder(
+                    reminderId = "rem_${UUID.randomUUID().toString().take(8)}",
+                    title = title,
+                    instruction = instruction,
+                    scheduleKind = kind,
+                    hour = hour,
+                    minute = minute,
+                    weekdays = weekdays,
+                    intervalMinutes = intervalMinutes,
+                    nextTriggerAtMs = if (kind == ReminderScheduleKind.ONE_SHOT) nowMs + delayMinutes * 60_000L else nowMs,
+                    roomId = roomId,
+                    enabled = true,
+                    createdAtMs = nowMs,
+                    updatedAtMs = nowMs,
+                )
+                val computed = if (kind == ReminderScheduleKind.ONE_SHOT) {
+                    draft
+                } else {
+                    draft.copy(nextTriggerAtMs = ReminderScheduleCalculator.computeNextTriggerMs(draft, nowMs))
+                }
+                engine.store.saveScheduledReminder(computed)
+                actionsTaken.add("schedule_create(${computed.title})")
+                "SCHEDULE_CREATED: id=${computed.reminderId}, title=${computed.title}, cycle=${ReminderScheduleCalculator.formatScheduleLabelZh(computed)}"
+            }
+            "pause", "resume" -> {
+                val id = args["reminderId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val existing = engine.store.listScheduledReminders().firstOrNull { it.reminderId == id }
+                    ?: return "NOT_FOUND: 找不到提醒 $id"
+                val enable = action == "resume"
+                val updated = existing.copy(
+                    enabled = enable,
+                    nextTriggerAtMs = if (enable && existing.scheduleKind != ReminderScheduleKind.ONE_SHOT) {
+                        ReminderScheduleCalculator.computeNextTriggerMs(existing, nowMs)
+                    } else {
+                        existing.nextTriggerAtMs
+                    },
+                    updatedAtMs = nowMs,
+                )
+                engine.store.saveScheduledReminder(updated)
+                actionsTaken.add("schedule_${action}(${updated.title})")
+                "SCHEDULE_${action.uppercase()}: id=${updated.reminderId}, enabled=${updated.enabled}"
+            }
+            "delete" -> {
+                val id = args["reminderId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val deleted = engine.store.deleteScheduledReminder(id)
+                if (deleted) {
+                    actionsTaken.add("schedule_delete($id)")
+                    "SCHEDULE_DELETED: $id"
+                } else {
+                    "NOT_FOUND: 找不到提醒 $id"
+                }
+            }
+            else -> "INVALID_ARGUMENTS: action 必须为 list / create / pause / resume / delete"
+        }
+    }
+
+    private suspend fun handleManageSemanticWatchTool(
+        args: JsonObject,
+        nowMs: Long,
+        actionsTaken: MutableList<String>,
+    ): String {
+        val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        return when (action) {
+            "list" -> {
+                val all = engine.store.listSemanticWatches()
+                if (all.isEmpty()) {
+                    "NO_SEMANTIC_WATCHES: 当前尚未创建任何视觉/语义看护"
+                } else {
+                    all.joinToString("\n") { w ->
+                        val st = if (w.enabled) "看护中" else "已暂停"
+                        "- [${w.watchId}] ${w.title} ($st, 持续 ${w.durationSecs}s/${(w.durationRatio * 100).toInt()}%, 已触发 ${w.triggeredCount} 次): ${w.conditionText}"
+                    }
+                }
+            }
+            "create" -> {
+                val title = args["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val condition = args["conditionText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (title.isEmpty() || condition.isEmpty()) {
+                    return "INVALID_ARGUMENTS: 创建语义看护需要非空的 title 和 conditionText"
+                }
+                val keywords = args["keywords"]?.jsonPrimitive?.contentOrNull
+                    ?.split(',', '，', '、', ' ')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.distinct()
+                    .orEmpty()
+                val durationSecs = (args["durationSecs"]?.jsonPrimitive?.intOrNull ?: 30).coerceIn(0, 600)
+                val durationRatio = (args["durationRatio"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 0.6f).coerceIn(0.2f, 1.0f)
+                val exitDebounceSecs = (args["exitDebounceSecs"]?.jsonPrimitive?.intOrNull ?: 45).coerceIn(5, 3600)
+                val tempAutoExpire = args["temporaryAutoExpire"]?.jsonPrimitive?.booleanOrNullCompat() ?: false
+                val expiresMins = args["expiresInMinutes"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+                val roomId = args["roomId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val cameraId = args["cameraId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+                val rule = SemanticWatchRule(
+                    watchId = "sw_${UUID.randomUUID().toString().take(8)}",
+                    title = title,
+                    conditionText = condition,
+                    roomId = roomId,
+                    cameraId = cameraId,
+                    keywords = keywords,
+                    durationSecs = durationSecs,
+                    durationRatio = durationRatio,
+                    exitDebounceSecs = exitDebounceSecs,
+                    temporaryAutoExpire = tempAutoExpire,
+                    expiresAtMs = expiresMins?.let { nowMs + it * 60_000L },
+                    enabled = true,
+                    createdAtMs = nowMs,
+                    updatedAtMs = nowMs,
+                )
+                engine.store.saveSemanticWatch(rule)
+                actionsTaken.add("semantic_watch_create(${rule.title})")
+                "SEMANTIC_WATCH_CREATED: id=${rule.watchId}, title=${rule.title}, window=${rule.durationSecs}s@${(rule.durationRatio * 100).toInt()}%"
+            }
+            "pause", "resume" -> {
+                val id = args["watchId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val existing = engine.store.listSemanticWatches().firstOrNull { it.watchId == id }
+                    ?: return "NOT_FOUND: 找不到语义看护 $id"
+                val updated = existing.copy(enabled = action == "resume", updatedAtMs = nowMs)
+                engine.store.saveSemanticWatch(updated)
+                semanticWatchEvaluator.clearStateFor(id)
+                actionsTaken.add("semantic_watch_${action}(${updated.title})")
+                "SEMANTIC_WATCH_${action.uppercase()}: id=${updated.watchId}, enabled=${updated.enabled}"
+            }
+            "delete" -> {
+                val id = args["watchId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                semanticWatchEvaluator.clearStateFor(id)
+                val deleted = engine.store.deleteSemanticWatch(id)
+                if (deleted) {
+                    actionsTaken.add("semantic_watch_delete($id)")
+                    "SEMANTIC_WATCH_DELETED: $id"
+                } else {
+                    "NOT_FOUND: 找不到语义看护 $id"
+                }
+            }
+            else -> "INVALID_ARGUMENTS: action 必须为 list / create / pause / resume / delete"
+        }
+    }
+
+    private suspend fun deliverToA2ADelegate(endpoint: String, severity: String, title: String, body: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                put("type", "miloco_proactive_notification")
+                put("severity", severity)
+                put("title", title)
+                put("body", body)
+            }.toString()
+            val req = Request.Builder()
+                .url(endpoint)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            runCatching {
+                a2aHttpClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+        }
+
+    private suspend fun mintSafetyGrantIfEligible(
+        priority: TurnPriority,
+        packet: FusedContextPacket?,
+        deviceId: String,
+        property: String,
+        value: JsonElement,
+    ): KernelSafetyGrant? {
+        if (priority != TurnPriority.SAFETY) return null
+        val triggerSeq = (packet?.reason as? WakeReason.SafetyAlert)?.triggerSeqs?.firstOrNull() ?: return null
+        val dev = engine.worldSummary().rooms.flatMap { it.devices }.firstOrNull { it.id == deviceId } ?: return null
+        val prop = property.lowercase()
+        val boolVal = (value as? JsonPrimitive)?.booleanOrNullCompat()
+
+        // Whitelisted protective safety actions ONLY (shutting off plugs/stoves, turning on lights/ventilation — NEVER unlocking doors!)
+        val isProtective = when (dev.category) {
+            DeviceCategory.LOCK -> false
+            DeviceCategory.POWER_PLUG -> prop == "on" && boolVal == false
+            DeviceCategory.LIGHT -> prop == "on" && boolVal == true
+            else -> false
+        }
+        return if (isProtective) {
+            KernelSafetyGrant(verifiedSafetyAlertSeq = triggerSeq, protectiveReason = "已核实硬安防告警避险联动")
+        } else {
+            null
+        }
+    }
+
+    private fun inferDefaultDecision(
+        pendingWatch: PendingWatchSpec?,
+        awaitingApproval: Boolean,
+        escalated: Boolean,
+        acted: Boolean,
+    ): TurnDecision = when {
+        pendingWatch != null -> TurnDecision.WATCHING
+        awaitingApproval -> TurnDecision.AWAITING_APPROVAL
+        escalated -> TurnDecision.ESCALATED
+        acted -> TurnDecision.ACTED
+        else -> TurnDecision.NO_OP
+    }
+
+    private fun classifyEmergencyCategory(text: String): EmergencyCategory {
+        val lower = text.lowercase()
+        return when {
+            listOf("烟", "火", "焦", "烧", "fire", "smoke").any { it in lower } -> EmergencyCategory.FIRE_OR_SMOKE
+            listOf("燃气", "漏水", "煤气", "gas", "water").any { it in lower } -> EmergencyCategory.GAS_OR_WATER
+            listOf("陌生人", "闯入", "撬锁", "intrusion").any { it in lower } -> EmergencyCategory.INTRUSION
+            listOf("跌倒", "久静", "不动", "老人", "fall", "still").any { it in lower } -> EmergencyCategory.FALL_OR_STILLNESS
+            else -> EmergencyCategory.GENERAL_SAFETY
+        }
+    }
+
+    companion object {
+        private val jsonParser = Json { ignoreUnknownKeys = true }
+        private val READ_ONLY_TOOL_NAMES = setOf("inspect_camera", "query_world_state", "recall_memory", "get_weather")
+
+        fun parseOptionalExpiryIsoOrEpoch(expiresAt: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+            if (expiresAt.isNullOrBlank()) return null
+            val trimmed = expiresAt.trim()
+            trimmed.toLongOrNull()?.let { raw ->
+                return if (raw < 10_000_000_000L) raw * 1_000L else raw
+            }
+            runCatching { return Instant.parse(trimmed).toEpochMilli() }
+            runCatching { return OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }
+            if (trimmed.endsWith("h")) {
+                trimmed.removeSuffix("h").toLongOrNull()?.let { return nowMs + it * 3600_000L }
+            }
+            if (trimmed.endsWith("m")) {
+                trimmed.removeSuffix("m").toLongOrNull()?.let { return nowMs + it * 60_000L }
+            }
+            return null
+        }
+
+        private fun parseArgs(rawJson: String): JsonObject =
+            runCatching { jsonParser.parseToJsonElement(rawJson).jsonObject }.getOrElse { buildJsonObject {} }
+
+        private fun stringProp(desc: String, enumValues: List<String>? = null): JsonObject = buildJsonObject {
+            put("type", "string")
+            put("description", desc)
+            if (enumValues != null) {
+                put("enum", JsonArray(enumValues.map { JsonPrimitive(it) }))
+            }
+        }
+
+        private fun intProp(desc: String): JsonObject = buildJsonObject {
+            put("type", "integer")
+            put("description", desc)
+        }
+
+        val TOOL_FINISH_TURN = ChatToolSpec(
+            name = "finish_turn",
+            description = "显式终结本轮管家判断。日常舒适把握不足或全屋平稳时必须传 decision='NO_OP' 静默收尾。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put(
+                            "decision",
+                            stringProp(
+                                "本轮终结结论",
+                                listOf("NO_OP", "ACTED", "WATCHING", "AWAITING_APPROVAL", "ESCALATED"),
+                            ),
+                        )
+                        put("auditSummary", stringProp("留存给家庭成员查看的单句中文决策审计摘要"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("decision")); add(JsonPrimitive("auditSummary")) })
+            },
+        )
+
+        val TOOL_SET_WATCH = ChatToolSpec(
+            name = "set_watch",
+            description = "零阻塞持久化挂起跨分钟连续事务（如接电话降电视音量后等通话结束恢复、烧水 3 分钟后复查），不占用线程。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("watchGoal", stringProp("挂起追踪的目标与恢复动作说明"))
+                        put("roomId", stringProp("可选：关注的房间 ID"))
+                        put("deviceId", stringProp("可选：关注的设备 ID"))
+                        put("keyword", stringProp("可选：触发唤醒的事件关键词"))
+                        put("checkAfterSecs", intProp("可选：多少秒后定时复查"))
+                        put("expiresInSecs", intProp("挂起最大有效秒数（如 1800）"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("watchGoal")) })
+            },
+        )
+
+        val TOOL_PIN_DIRECTIVE = ChatToolSpec(
+            name = "pin_directive",
+            description = "将住户亲口立的规矩或带有效期的阶段性家事（如‘周末爸妈住客卧’）直接写入 L1 常驻核心记忆。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("note", stringProp("住户明确交代的规矩或阶段性安排"))
+                        put("roomId", stringProp("可选房间 ID"))
+                        put("expiresAt", stringProp("可选有效期，如 48h / 72h / ISO-8601"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("note")) })
+            },
+        )
+
+        val TOOL_PROPOSE_MEMORY = ChatToolSpec(
+            name = "propose_memory_candidate",
+            description = "将 Agent 自己在运行中观察推测的生活偏好记入 L2 候选观察笔记（CANDIDATE），待夜间 Dreaming 跨天印证后晋升 L1。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("fact", stringProp("客观描述的偏好候选事实（严禁给未识别访客编造姓名）"))
+                        put("roomId", stringProp("可选关联房间 ID"))
+                        put("deviceId", stringProp("可选关联设备 ID"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("fact")) })
+            },
+        )
+
+        val TOOL_UPDATE_HOUSEHOLD_PROFILE = ChatToolSpec(
+            name = "update_household_profile",
+            description = "将住户在聊天或 3 分钟建档访谈中确认的家庭成员、户型概况、房间连通关系、房间/开关备注、作息习惯、禁断电清单、宠物/老人看护或紧急联系人合并写入长期家庭档案。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("addMemberName", stringProp("可选：添加或更新家庭成员姓名"))
+                        put("addMemberNickname", stringProp("可选：成员称呼/昵称"))
+                        put("addMemberRelationTag", stringProp("可选：与家庭的关系标签，如 主人 / 家人 / 常客朋友"))
+                        put("addMemberAppearanceNotes", stringProp("可选：外貌特征备注（如戴黑框眼镜、常穿深色卫衣），辅助看图认人"))
+                        put("addMemberRole", stringProp("可选：成员角色", listOf("ADMIN", "MEMBER", "CHILD", "GUEST")))
+                        put("addMemberBio", stringProp("可选：成员作息/冷暖偏好/说明"))
+                        put("homeLayoutSummary", stringProp("可选：户型概况"))
+                        put("addRoomFrom", stringProp("可选：新增房间连通起点"))
+                        put("addRoomTo", stringProp("可选：新增房间连通终点"))
+                        put("addRoomConnectionNote", stringProp("可选：连通方式说明（如推拉门/走廊）"))
+                        put("roomNoteName", stringProp("可选：要备注的房间名"))
+                        put("roomNoteText", stringProp("可选：该房间备注或开关映射"))
+                        put("dailyRoutines", stringProp("可选：作息与免打扰时间段"))
+                        put("deviceProtectionRules", stringProp("可选：绝不能断电的设备/插座清单"))
+                        put("petsAndCareNotes", stringProp("可选：宠物、小孩或独居老人看护说明"))
+                        put("emergencyContacts", stringProp("可选：紧急联系人"))
+                        put("locationCity", stringProp("可选：家庭所在城市（如 北京 / 上海 / 深圳 / 杭州），用于实时与未来多天天气预报"))
+                        put("locationDistrict", stringProp("可选：家庭所在城区/商圈（如 海淀区 / 朝阳区 / 南山区）"))
+                        put("customNotes", stringProp("可选：其他补充说明"))
+                    },
+                )
+            },
+        )
+
+        val TOOL_UPDATE_SITUATION_STATE = ChatToolSpec(
+            name = "update_situation_state",
+            description = "默默更新管家脑子里的实时情景认知板（谁在哪个房间、在做什么、刚聊了什么话题、进行中的家务或已发主动关怀冷却记录）；不触碰任何设备也不打扰住户。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("roomId", stringProp("可选：涉及的房间 ID 或中文房间名，如 书房 / living_room"))
+                        put("presentPeople", stringProp("可选：逗号分隔的当前在场人物，如 '主人, 朋友' 或 '未识别访客'（不确定绝不瞎猜）"))
+                        put("activitySummary", stringProp("可选：一句话描述当前房间正在做什么，如 '在电脑前办公并与朋友讨论周末计划'"))
+                        put("occupancyState", stringProp("可选：该房间在场状态", listOf("PRESENT", "RECENTLY_LEFT", "ABSENT", "UNKNOWN")))
+                        put("conversationSummary", stringProp("可选：精炼沉淀近期听到的对话要点或后续打算（供后续上下文理解，不打断聊天）"))
+                        put("speakersHint", stringProp("可选：说话人线索，如 '主人与朋友'"))
+                        put("ongoingTask", stringProp("可选：新增正在跟进的家务/待办，如 '厨房微蒸烤 120°C 热饭中'"))
+                        put("clearOngoingTask", stringProp("可选：已完成可移除的任务关键词"))
+                        put("outreachTopicKey", stringProp("可选：若本轮发出了主动关怀，登记主题冷却键如 'meal:dinner' / 'meds:vitamin' / 'humidity:study'"))
+                        put("outreachSummary", stringProp("可选：本次主动关怀简述"))
+                    },
+                )
+            },
+        )
+
+        val TOOL_MANAGE_SCHEDULE = ChatToolSpec(
+            name = "manage_schedule",
+            description = "创建、查询、暂停、恢复或删除周期定时提醒（如每天 22:00 提醒吃维生素、工作日 08:00 播报天气、每隔 60 分钟提醒喝水）。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("action", stringProp("操作类型", listOf("list", "create", "pause", "resume", "delete")))
+                        put("reminderId", stringProp("pause/resume/delete 时的提醒 ID"))
+                        put("title", stringProp("create 时的简短标题"))
+                        put("instruction", stringProp("create 时的具体提醒或检查内容"))
+                        put("scheduleKind", stringProp("周期类型", listOf("DAILY_TIME", "INTERVAL_MINUTES", "ONE_SHOT")))
+                        put("hour", intProp("DAILY_TIME 小时 0-23"))
+                        put("minute", intProp("DAILY_TIME 分钟 0-59"))
+                        put("weekdays", stringProp("可选：逗号分隔 ISO 星期 1-7，如 '1,2,3,4,5' 表示工作日，留空表示每天"))
+                        put("intervalMinutes", intProp("INTERVAL_MINUTES 间隔分钟数"))
+                        put("delayMinutes", intProp("ONE_SHOT 延迟分钟数"))
+                        put("roomId", stringProp("可选：目标房间 ID"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("action")) })
+            },
+        )
+
+        val TOOL_MANAGE_SEMANTIC_WATCH = ChatToolSpec(
+            name = "manage_semantic_watch",
+            description = "创建、查询、暂停、恢复或删除视觉/语义持续看护规则（仅用于米家硬规则无法表达的自然语言视觉/语义条件，内置滑窗比例防误报与退出防抖）。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put(
+                    "properties",
+                    buildJsonObject {
+                        put("action", stringProp("操作类型", listOf("list", "create", "pause", "resume", "delete")))
+                        put("watchId", stringProp("pause/resume/delete 时的看护 ID"))
+                        put("title", stringProp("create 时的看护名称"))
+                        put("conditionText", stringProp("create 时的自然语言看护条件"))
+                        put("keywords", stringProp("可选：逗号分隔的观测关键词，便于滑窗精准匹配"))
+                        put("roomId", stringProp("可选：限定房间 ID"))
+                        put("cameraId", stringProp("可选：限定机位 ID"))
+                        put("durationSecs", intProp("滑窗持续秒数，默认 30"))
+                        put(
+                            "durationRatio",
+                            buildJsonObject {
+                                put("type", "number")
+                                put("description", "滑窗内持续命中比例阈值 (0.2-1.0)，默认 0.6")
+                            },
+                        )
+                        put("exitDebounceSecs", intProp("触发后退出防抖冷却秒数，默认 45"))
+                        put(
+                            "temporaryAutoExpire",
+                            buildJsonObject {
+                                put("type", "boolean")
+                                put("description", "是否一次性触发后自动停用")
+                            },
+                        )
+                        put("expiresInMinutes", intProp("可选：限时看护自动过期分钟数"))
+                    },
+                )
+                put("required", buildJsonArray { add(JsonPrimitive("action")) })
+            },
+        )
+
+        val FINALIZER_ONLY_TOOLS = listOf(TOOL_FINISH_TURN, TOOL_SET_WATCH, TOOL_PROPOSE_MEMORY, TOOL_PIN_DIRECTIVE)
+
+        val FULL_BUTLER_TOOLS = listOf(
+            ChatToolSpec(
+                name = "inspect_camera",
+                description = "只读主动补看指定房间已前置隐私涂黑的最新画面（单轮最多 2 次；可选传归一化 roiRect=[x,y,w,h] 局部放大，始终保持隐私黑框）。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("cameraId", stringProp("相机 ID，如 cam_living"))
+                            put(
+                                "roiRect",
+                                buildJsonObject {
+                                    put("type", "array")
+                                    put("description", "可选：归一化局部放大区域 [x, y, width, height] (0.0~1.0)")
+                                    put("items", buildJsonObject { put("type", "number") })
+                                },
+                            )
+                        },
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("cameraId")) })
+                },
+            ),
+            ChatToolSpec(
+                name = "query_world_state",
+                description = "只读查询指定房间或全屋最新设备属性与最近几分钟事件明细。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("roomId", stringProp("可选房间 ID"))
+                            put("recentMinutes", intProp("查询最近多少分钟，默认 5"))
+                        },
+                    )
+                },
+            ),
+            ChatToolSpec(
+                name = "get_weather",
+                description = "查询家庭所在城市或指定城市的实时天气、空气质量(PM2.5/AQI)、未来 48 小时逐时及未来 14 天逐日天气预报（当前家庭天气已常驻上下文，仅在查询其他城市或强制刷新时调用）。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("city", stringProp("可选：指定查询其他城市名称；留空则查询家庭所在位置"))
+                            put("forceRefresh", stringProp("可选：传 'true' 跳过 30 分钟缓存强制刷新最新天气"))
+                        },
+                    )
+                },
+            ),
+            ChatToolSpec(
+                name = "recall_memory",
+                description = "通过 SQLite FTS5 全文检索家庭历史记忆与习惯记录。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("ftsQuery", stringProp("中文或英文检索关键词"))
+                            put("roomId", stringProp("可选房间过滤"))
+                        },
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("ftsQuery")) })
+                },
+            ),
+            ChatToolSpec(
+                name = "control_device",
+                description = "控制家电属性（必过冷却锁、思考期新鲜度、Fail-Closed 高危拦截与自回声登记四道硬关卡）。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("deviceId", stringProp("设备 ID，如 light_living"))
+                            put("property", stringProp("属性名，如 on / brightness / target_temp / volume / locked"))
+                            put(
+                                "value",
+                                buildJsonObject {
+                                    put("description", "目标属性值（boolean / number / string）")
+                                },
+                            )
+                            put("reason", stringProp("执行该设备调节的简短原因"))
+                        },
+                    )
+                    put(
+                        "required",
+                        buildJsonArray {
+                            add(JsonPrimitive("deviceId"))
+                            add(JsonPrimitive("property"))
+                            add(JsonPrimitive("value"))
+                            add(JsonPrimitive("reason"))
+                        },
+                    )
+                },
+            ),
+            ChatToolSpec(
+                name = "trigger_scene",
+                description = "执行用户在米家或 Home Assistant 预先配置好的手动一键场景（如回家模式、影院模式、全屋关灯，内置 15 秒防重冷却）。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("sceneId", stringProp("手动场景 ID，来自 <manual_scenes>"))
+                            put("reason", stringProp("触发该场景的简短原因"))
+                        },
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("sceneId")) })
+                },
+            ),
+            ChatToolSpec(
+                name = "ask_via_speaker",
+                description = "通过指定房间在线音箱简短口语回复或贴心提醒（同房肉眼立即可见的动作如开关本房灯请静默执行，不要调此工具；跨房间操作/纯问答/操作失败/有人的定时或贴心提醒才调 1 次；单轮最多发声一次，严格仅目标房在线音箱发声，睡眠模式硬拦截）。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("roomId", stringProp("房间 ID 或中文房间名，如 书房 / living_room"))
+                            put("shortPrompt", stringProp("简短自然的播报或询问语（不超过 45 字）"))
+                        },
+                    )
+                    put("required", buildJsonArray { add(JsonPrimitive("roomId")); add(JsonPrimitive("shortPrompt")) })
+                },
+            ),
+            ChatToolSpec(
+                name = "notify_owner",
+                description = "向住户发送重要提醒；若发现高度疑似火情/燃气/闯入/老人跌倒久静险情，传 severity='INFERRED_EMERGENCY' 进入独立 RiskRouter 强复核。",
+                parametersSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("severity", stringProp("提醒级别", listOf("INFO", "IMPORTANT", "INFERRED_EMERGENCY")))
+                            put("title", stringProp("简短标题"))
+                            put("body", stringProp("详细客观情况说明"))
+                        },
+                    )
+                    put(
+                        "required",
+                        buildJsonArray {
+                            add(JsonPrimitive("severity"))
+                            add(JsonPrimitive("title"))
+                            add(JsonPrimitive("body"))
+                        },
+                    )
+                },
+            ),
+            TOOL_PIN_DIRECTIVE,
+            TOOL_UPDATE_SITUATION_STATE,
+            TOOL_UPDATE_HOUSEHOLD_PROFILE,
+            TOOL_MANAGE_SCHEDULE,
+            TOOL_MANAGE_SEMANTIC_WATCH,
+            TOOL_PROPOSE_MEMORY,
+            TOOL_SET_WATCH,
+            TOOL_FINISH_TURN,
+        )
+
+        private val SITUATION_OBSERVER_ONLY_TOOLS: List<ChatToolSpec> = listOf(
+            TOOL_UPDATE_SITUATION_STATE,
+            TOOL_FINISH_TURN,
+        )
+        private val PASSIVE_OBSERVER_ALLOWED_TOOL_NAMES: Set<String> =
+            SITUATION_OBSERVER_ONLY_TOOLS.map { it.name }.toSet()
+
+        private fun normalizeToolControlValue(el: JsonElement): JsonElement {
+            val prim = el as? JsonPrimitive ?: return el
+            if (!prim.isString) return el
+            val s = prim.content.trim()
+            return when {
+                s.equals("true", ignoreCase = true) -> JsonPrimitive(true)
+                s.equals("false", ignoreCase = true) -> JsonPrimitive(false)
+                s.toLongOrNull() != null -> JsonPrimitive(s.toLong())
+                s.toDoubleOrNull() != null -> JsonPrimitive(s.toDouble())
+                else -> el
+            }
+        }
+
+        const val KV_HOUSEHOLD_PROFILE: String = "household_profile_v1"
+        private val INIT_SLASH_COMMANDS: Set<String> = setOf("/init", "/initialize", "/初始化", "/建档")
+        private const val SHORT_DEDUP_WINDOW_MS: Long = 60_000L
+
+        private fun isWithinShortDedupWindow(
+            window: ConcurrentHashMap<String, Long>,
+            key: String,
+            nowMs: Long,
+        ): Boolean {
+            val prev = window[key] ?: return false
+            return (nowMs - prev) in 0L until SHORT_DEDUP_WINDOW_MS
+        }
+
+        private fun recordShortDedupWindow(
+            window: ConcurrentHashMap<String, Long>,
+            key: String,
+            nowMs: Long,
+        ) {
+            if (window.size > 200) {
+                window.entries.removeIf { (nowMs - it.value) >= SHORT_DEDUP_WINDOW_MS }
+            }
+            window[key] = nowMs
+        }
+    }
+}

@@ -1,0 +1,46 @@
+# Gradle & Android Native
+.gradle/
+**/build/
+build/
+.kotlin/
+local.properties
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+**/.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
+
+# Signing keys, TLS keystores & whole-home snapshots (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+*.miloco-snap
+*.miloco-snap.enc
+
+# Secrets, runtime DBs & on-device model weights
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.gguf
+/data/
+/episodes/
+/models/
+app/src/main/jniLibs/
+app/src/main/cpp/sherpa-onnx-c-api.h
+
+# OS & IDE
+.DS_Store
+*.swp
+.idea/
+*.iml
+.vscode/

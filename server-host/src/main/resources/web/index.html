@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#F5F6F8" id="metaThemeColor" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>Miloco 家庭管家</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Rail (Desktop >= 1024px) / Bottom Bar (Mobile < 1024px) -->
+    <nav id="mainNav" class="main-nav" aria-label="主导航">
+      <button class="nav-item" data-tab="devices" type="button">
+        <span class="nav-icon" data-icon="home"></span>
+        <span class="nav-label">米家</span>
+      </button>
+      <button class="nav-item active" data-tab="butler" type="button">
+        <span class="nav-icon" data-icon="butler"></span>
+        <span class="nav-label">管家</span>
+      </button>
+      <button class="nav-item" data-tab="smart" type="button">
+        <span class="nav-icon" data-icon="smart"></span>
+        <span class="nav-label">智能</span>
+      </button>
+      <button class="nav-item" data-tab="mine" type="button">
+        <span class="nav-icon" data-icon="mine"></span>
+        <span class="nav-label">我的</span>
+      </button>
+    </nav>
+
+    <!-- Main Views Container -->
+    <main class="views-wrap">
+      <!-- TAB 1: 米家 (1:1 Mi Home Devices) -->
+      <section id="view-devices" class="tab-view" hidden>
+        <header class="top-bar">
+          <button id="homeSwitcherBtn" class="home-title-btn" type="button">
+            <span id="homeTitleText">我的家</span>
+            <svg class="chev" viewBox="0 0 16 16"><path d="M4.5 6.2L8 9.7l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="top-actions">
+            <button id="houseModeChipBtn" class="icon-pill-btn" type="button" title="家居模式">在家</button>
+            <button id="themeToggleBtn" class="icon-btn" type="button" aria-label="切换深浅色" title="切换深浅色"></button>
+            <button id="refreshDevicesBtn" class="icon-btn" type="button" aria-label="刷新设备" title="刷新设备"></button>
+          </div>
+        </header>
+
+        <!-- Single-Line Compact Environment Strip -->
+        <button id="envSummaryBar" class="env-strip" type="button">
+          <span class="env-indoor" id="envIndoorText">室内同步中…</span>
+          <span class="env-sep"></span>
+          <span class="env-outdoor" id="envOutdoorText">室外天气加载中…</span>
+          <svg class="env-arrow" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+
+        <!-- Plain-text Horizontal Room Tabs (1:1 Mi Home style) -->
+        <div id="roomTabsBar" class="room-tabs" role="tablist" aria-label="房间切换"></div>
+
+        <!-- 2-Column Borderless Device Grid -->
+        <div class="view-scroll devices-scroll">
+          <div id="deviceGrid" class="device-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: 管家 (Modern Flagship Chatbot + Cleanly Separated Engineering Mode) -->
+      <section id="view-butler" class="tab-view active">
+        <div class="butler-layout" id="butlerLayout">
+          <div class="butler-chat-col">
+            <header class="top-bar butler-top-bar">
+              <div class="butler-title-wrap">
+                <span class="top-title">家庭管家</span>
+                <span id="hostHealthDot" class="status-dot ok" title="连接正常"></span>
+              </div>
+              <div class="top-actions">
+                <button id="engToggleBtn" class="eng-toggle-btn" type="button" aria-pressed="false">
+                  <svg viewBox="0 0 20 20" width="16" height="16"><path d="M7.5 6.5L3.5 10l4 3.5M12.5 6.5l4 3.5-4 3.5M11 4.5l-2 11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  <span>工程模式</span>
+                </button>
+              </div>
+            </header>
+
+            <!-- Pending Approvals Banner (Fail-Closed Lock/Disarm) -->
+            <div id="approvalBannerSlot" class="approval-slot" hidden></div>
+
+            <!-- First-Time Living Butler Onboarding Card (Shown only while HouseholdProfile is empty & not dismissed) -->
+            <div id="onboardingBannerSlot" class="onboarding-slot" hidden></div>
+
+            <!-- Pure Scrollable Chat Stream (85%+ viewport) -->
+            <div id="chatScroll" class="chat-scroll">
+              <div id="chatEmptyState" class="chat-empty">
+                <div class="chat-empty-mark">
+                  <img src="/icon.svg" alt="" width="44" height="44" />
+                </div>
+                <h1 id="chatGreetingTitle">你好，有什么可以帮你？</h1>
+                <p id="chatGreetingSub">随时问我家里画面、温湿度、天气或控制设备</p>
+                <div class="starter-pills">
+                  <button class="starter-pill" data-prompt="/init" type="button">/init · 开始 3 分钟管家入职建档</button>
+                  <button class="starter-pill" data-prompt="看看书房现在是什么情况" type="button">看看书房现在是什么情况</button>
+                  <button class="starter-pill" data-prompt="今天接下来几小时和未来一周天气怎么样？" type="button">今晚逐时和未来一周天气</button>
+                </div>
+              </div>
+              <div id="chatMessages" class="chat-messages"></div>
+            </div>
+
+            <!-- Floating Pill Composer + Slash Command Autocomplete Palette -->
+            <div class="composer-wrap">
+              <div id="slashMenu" class="slash-menu" role="listbox" aria-label="快捷斜杠命令" hidden></div>
+              <div class="composer-pill">
+                <button id="micBtn" class="composer-mic-btn" type="button" hidden aria-label="语音输入" title="按住或点击录音"></button>
+                <textarea id="chatInput" class="composer-input" rows="1" placeholder="问管家、打理家，或输入 /init 开始建档引导…" maxlength="1000"></textarea>
+                <button id="sendBtn" class="composer-send-btn" type="button" aria-label="发送" disabled>
+                  <svg viewBox="0 0 20 20" width="18" height="18"><path d="M10 15.5V4.5M10 4.5L5.5 9M10 4.5L14.5 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Cleanly Separated Engineering Mode Panel (Hidden by Default) -->
+          <aside id="engPanel" class="eng-panel" hidden>
+            <header class="eng-header">
+              <div class="eng-tabs" role="tablist">
+                <button class="eng-tab active" data-eng-tab="mind" type="button">心智状态</button>
+                <button class="eng-tab" data-eng-tab="eyes" type="button">视觉机位</button>
+                <button class="eng-tab" data-eng-tab="traces" type="button">推理与实图</button>
+                <button class="eng-tab" data-eng-tab="ears" type="button">听觉流</button>
+                <button class="eng-tab" data-eng-tab="nerves" type="button">设备增量</button>
+              </div>
+              <button id="engCloseBtn" class="icon-btn eng-close-mobile" type="button" aria-label="关闭工程模式">✕</button>
+            </header>
+            <div id="engBody" class="eng-body"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 3: 智能 (Scenes, Schedules, Watches) -->
+      <section id="view-smart" class="tab-view" hidden>
+        <header class="top-bar">
+          <span class="top-title">智能</span>
+          <div class="top-actions">
+            <button id="refreshSmartBtn" class="icon-btn" type="button" aria-label="刷新智能"></button>
+          </div>
+        </header>
+        <div class="view-scroll smart-scroll" id="smartContainer"></div>
+      </section>
+
+      <!-- TAB 4: 我的 (1:1 Mi Home Grouped Settings + Simple Camera Checkboxes) -->
+      <section id="view-mine" class="tab-view" hidden>
+        <header class="top-bar">
+          <span class="top-title">我的</span>
+          <div class="top-actions">
+            <button id="mineThemeBtn" class="icon-btn" type="button" aria-label="切换深浅色"></button>
+          </div>
+        </header>
+        <div class="view-scroll mine-scroll" id="mineContainer"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal / Bottom Sheet Host -->
+  <div id="sheetBackdrop" class="sheet-backdrop" hidden>
+    <div id="sheetDialog" class="sheet-dialog" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheetTitle"></h2>
+        <button id="sheetCloseBtn" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="sheetContent" class="sheet-content"></div>
+    </div>
+  </div>
+
+  <!-- Full-Resolution Image Lightbox (for Engineering Mode Actual Sent JPEG!) -->
+  <div id="lightbox" class="lightbox" hidden>
+    <button id="lightboxClose" class="lightbox-close" type="button" aria-label="关闭大图">✕</button>
+    <img id="lightboxImg" src="" alt="送入大模型的真实摄像头画面" />
+    <div id="lightboxCaption" class="lightbox-caption"></div>
+  </div>
+
+  <!-- Optional Passcode Login Overlay (Only shown if host configured MILOCO_WEB_PASSCODE on non-loopback) -->
+  <div id="authGate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <img src="/icon.svg" alt="" width="48" height="48" />
+      <h2>Miloco 家庭管家</h2>
+      <p>请输入主机访问口令以继续</p>
+      <form id="authLoginForm" class="auth-form" onsubmit="return false">
+        <input id="authPasscodeInput" type="password" placeholder="访问口令" autocomplete="current-password" />
+        <button id="authLoginBtn" class="primary-btn" type="submit">登录</button>
+      </form>
+      <div id="authError" class="auth-error"></div>
+    </div>
+  </div>
+
+  <!-- Global Emergency Alert Banner (Smoke / Gas / Leak / Verified Hazard) -->
+  <div id="emergencyBanner" class="emergency-banner" role="alert" aria-live="assertive" hidden></div>
+
+  <!-- Quiet Toast -->
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "Miloco 家庭管家",
+  "short_name": "Miloco",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F6F8",
+  "theme_color": "#28C2B0",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

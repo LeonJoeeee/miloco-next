@@ -1,0 +1,519 @@
+package com.miloco.core.fusion
+
+import com.miloco.core.domain.ThermalStage
+import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.sqrt
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class AcousticTriggerKind {
+    SPEECH_ACTIVITY,
+    TRANSIENT_IMPULSE,
+    DEBUG_INJECTED,
+}
+
+data class AcousticSegment(
+    val pcm16LeBytes: ByteArray,
+    val sampleRateHz: Int = 16_000,
+    val durationMs: Long,
+    val peakRms: Double,
+    val meanRms: Double,
+    val noiseFloorRms: Double,
+    val triggerKind: AcousticTriggerKind,
+    val capturedAtMs: Long,
+)
+
+@Serializable
+data class AcousticMeterSnapshot(
+    val dbfs: Double = -60.0,
+    val rms: Double = 0.0,
+    val noiseFloorRms: Double = 200.0,
+    val active: Boolean = false,
+    val mutedByEchoGuard: Boolean = false,
+    val segmentsEmitted: Long = 0L,
+)
+
+/**
+ * Pure-Kotlin zero-model Adaptive Acoustic Energy Gate shared identically across Android (`AudioRecord`)
+ * and Linux (`pw-record`/`arecord` + Web UI `/ws/audio-in`):
+ * - Processes 20ms mono 16kHz s16le frames (320 samples = 640 bytes);
+ * - Continuously adapts ambient noise floor via slow EMA (`alpha = 0.04`) on quiet frames;
+ * - Keeps a 500ms pre-roll ring buffer so initial consonants ("管家") and impact onsets are never clipped;
+ * - Passes BOTH sustained speech (`>= 350ms`) AND high-energy short hazard transients (`>= 80ms`, e.g. falls,
+ *   crashes, glass shatter, sharp alarm beeps) straight into `Gemma 4 E4B` for multimodal `FastQA`;
+ * - Closes segments after `700ms` silence hangover OR `12s` ceiling (carrying `0.5s` overlap into the next
+ *   segment so continuous multi-sentence speech is never severed mid-word);
+ * - Integrates with [HostSpeakerEchoGuard] and thermal/privacy cutoff policies.
+ */
+class AdaptiveAcousticGate(
+    private val minRmsFloor: Double = 210.0,
+    private val speechRatioOverFloor: Double = 2.0,
+    private val transientMinRms: Double = 4_200.0,
+    private val transientRatioOverFloor: Double = 5.5,
+    private val onsetFrames: Int = 5, // 100ms sustained onset
+    private val preRollFrames: Int = 25, // 500ms pre-roll
+    private val silenceHangoverFrames: Int = 35, // 700ms hangover
+    private val minSustainedActiveFrames: Int = 18, // 360ms (~350ms min duration)
+    private val minTransientActiveFrames: Int = 2, // 40ms sharp impact / glass shatter / alarm burst
+    private val maxSegmentFrames: Int = 600, // 12s ceiling
+    private val overlapFramesOnCeiling: Int = 25, // 500ms overlap on ceiling split
+    private val throttledCooldownMs: Long = 4_000L,
+    val echoGuard: HostSpeakerEchoGuard = HostSpeakerEchoGuard(),
+) {
+    private val frameBytes = 640 // 20ms @ 16kHz s16le mono
+    private val residual = ByteArrayOutputStream()
+    private val preRoll = ArrayDeque<ByteArray>(preRollFrames + 2)
+    private val pendingOnset = ArrayList<ByteArray>()
+    private val segmentFrames = ArrayList<ByteArray>()
+
+    private var noiseFloorRms: Double = minRmsFloor
+    private var inSegment: Boolean = false
+    private var silenceRun: Int = 0
+    private var activeFrameCount: Int = 0
+    private var peakRmsInSegment: Double = 0.0
+    private var sumRmsInSegment: Double = 0.0
+    private var sumSqRmsInSegment: Double = 0.0
+    private var sawTransientImpulse: Boolean = false
+    private var consecutiveCeilingSplits: Int = 0
+    private var lastEmittedAtMs: Long = 0L
+    private var segmentsEmittedCount: Long = 0L
+    private var lastFrameRms: Double = 0.0
+    private var lastMutedByEcho: Boolean = false
+
+    @Synchronized
+    fun reset() {
+        residual.reset()
+        preRoll.clear()
+        pendingOnset.clear()
+        segmentFrames.clear()
+        inSegment = false
+        silenceRun = 0
+        activeFrameCount = 0
+        peakRmsInSegment = 0.0
+        sumRmsInSegment = 0.0
+        sumSqRmsInSegment = 0.0
+        sawTransientImpulse = false
+        consecutiveCeilingSplits = 0
+    }
+
+    @Synchronized
+    fun meterSnapshot(): AcousticMeterSnapshot = AcousticMeterSnapshot(
+        dbfs = rmsToDbfs(lastFrameRms),
+        rms = lastFrameRms,
+        noiseFloorRms = noiseFloorRms,
+        active = inSegment,
+        mutedByEchoGuard = lastMutedByEcho,
+        segmentsEmitted = segmentsEmittedCount,
+    )
+
+    @Synchronized
+    fun feedPcm16k(
+        pcmBytes: ByteArray,
+        nowMs: Long = System.currentTimeMillis(),
+        perceptionPaused: Boolean = false,
+        thermalStage: ThermalStage = ThermalStage.NORMAL,
+    ): List<AcousticSegment> {
+        if (pcmBytes.isEmpty()) return emptyList()
+        if (perceptionPaused || thermalStage == ThermalStage.CRITICAL) {
+            if (inSegment || pendingOnset.isNotEmpty()) reset()
+            return emptyList()
+        }
+        if (echoGuard.isMutedNow(nowMs)) {
+            lastMutedByEcho = true
+            if (inSegment || pendingOnset.isNotEmpty() || preRoll.isNotEmpty()) {
+                reset()
+            }
+            return emptyList()
+        }
+        lastMutedByEcho = false
+
+        residual.write(pcmBytes)
+        val all = residual.toByteArray()
+        val fullFrames = all.size / frameBytes
+        if (fullFrames == 0) return emptyList()
+
+        val emitted = ArrayList<AcousticSegment>()
+        for (idx in 0 until fullFrames) {
+            val start = idx * frameBytes
+            val frame = all.copyOfRange(start, start + frameBytes)
+            processFrame(frame, nowMs, thermalStage)?.let { emitted.add(it) }
+        }
+        residual.reset()
+        val remOffset = fullFrames * frameBytes
+        if (remOffset < all.size) {
+            residual.write(all, remOffset, all.size - remOffset)
+        }
+        return emitted
+    }
+
+    /**
+     * Flushes any in-progress buffered segment (used when a debug stream or microphone session closes cleanly).
+     */
+    @Synchronized
+    fun flush(nowMs: Long = System.currentTimeMillis()): AcousticSegment? {
+        if (!inSegment) return null
+        return finalizeSegmentLocked(nowMs = nowMs, carryOverlap = false, thermalStage = ThermalStage.NORMAL)
+    }
+
+    private fun processFrame(
+        frame: ByteArray,
+        nowMs: Long,
+        thermalStage: ThermalStage,
+    ): AcousticSegment? {
+        val rms = computeRms(frame)
+        lastFrameRms = rms
+        val speechThreshold = maxOf(minRmsFloor, noiseFloorRms * speechRatioOverFloor)
+        val transientThreshold = maxOf(transientMinRms, noiseFloorRms * transientRatioOverFloor)
+        val isTransient = rms >= transientThreshold
+        val isActive = rms >= speechThreshold
+
+        if (!inSegment) {
+            if (isActive || isTransient) {
+                pendingOnset.add(frame)
+                if (isTransient) sawTransientImpulse = true
+                if (pendingOnset.size >= onsetFrames || (sawTransientImpulse && pendingOnset.size >= minTransientActiveFrames)) {
+                    inSegment = true
+                    silenceRun = 0
+                    segmentFrames.clear()
+                    activeFrameCount = 0
+                    peakRmsInSegment = 0.0
+                    sumRmsInSegment = 0.0
+                    sumSqRmsInSegment = 0.0
+                    for (pr in preRoll) {
+                        segmentFrames.add(pr)
+                    }
+                    preRoll.clear()
+                    for (ps in pendingOnset) {
+                        val prms = computeRms(ps)
+                        segmentFrames.add(ps)
+                        activeFrameCount += 1
+                        if (prms > peakRmsInSegment) peakRmsInSegment = prms
+                        sumRmsInSegment += prms
+                        sumSqRmsInSegment += prms * prms
+                    }
+                    pendingOnset.clear()
+                }
+            } else {
+                // If a single-frame sharp impact (20ms) was immediately followed by quiet, still open a transient segment
+                // so ultra-short glass shatter / thud impulses are never silently dropped!
+                if (sawTransientImpulse && pendingOnset.isNotEmpty()) {
+                    inSegment = true
+                    silenceRun = 1
+                    segmentFrames.clear()
+                    activeFrameCount = 0
+                    peakRmsInSegment = 0.0
+                    sumRmsInSegment = 0.0
+                    sumSqRmsInSegment = 0.0
+                    for (pr in preRoll) segmentFrames.add(pr)
+                    preRoll.clear()
+                    for (ps in pendingOnset) {
+                        val prms = computeRms(ps)
+                        segmentFrames.add(ps)
+                        activeFrameCount += 1
+                        if (prms > peakRmsInSegment) peakRmsInSegment = prms
+                        sumRmsInSegment += prms
+                        sumSqRmsInSegment += prms * prms
+                    }
+                    pendingOnset.clear()
+                    segmentFrames.add(frame)
+                    return null
+                }
+                // Adapt floor strictly on quiet non-active frames
+                noiseFloorRms = (noiseFloorRms * 0.96 + rms * 0.04).coerceIn(140.0, 2_500.0)
+                if (pendingOnset.isNotEmpty()) {
+                    for (ps in pendingOnset) pushPreRoll(ps)
+                    pendingOnset.clear()
+                    sawTransientImpulse = false
+                }
+                pushPreRoll(frame)
+            }
+            return null
+        }
+
+        segmentFrames.add(frame)
+        if (isActive || isTransient) {
+            silenceRun = 0
+            activeFrameCount += 1
+            if (rms > peakRmsInSegment) peakRmsInSegment = rms
+            sumRmsInSegment += rms
+            sumSqRmsInSegment += rms * rms
+            if (isTransient) sawTransientImpulse = true
+        } else {
+            silenceRun += 1
+        }
+
+        val hitSilenceEnd = silenceRun >= silenceHangoverFrames
+        val hitMaxCeiling = segmentFrames.size >= maxSegmentFrames
+        if (hitSilenceEnd || hitMaxCeiling) {
+            return finalizeSegmentLocked(
+                nowMs = nowMs,
+                carryOverlap = hitMaxCeiling && !hitSilenceEnd,
+                thermalStage = thermalStage,
+            )
+        }
+        return null
+    }
+
+    private fun finalizeSegmentLocked(
+        nowMs: Long,
+        carryOverlap: Boolean,
+        thermalStage: ThermalStage,
+    ): AcousticSegment? {
+        val meanRms = if (activeFrameCount > 0) sumRmsInSegment / activeFrameCount else 0.0
+        val variance = if (activeFrameCount > 1) {
+            (sumSqRmsInSegment / activeFrameCount) - (meanRms * meanRms)
+        } else {
+            0.0
+        }
+        val stdRms = sqrt(variance.coerceAtLeast(0.0))
+        val coeffOfVariation = if (meanRms > 1.0) stdRms / meanRms else 1.0
+
+        // Detect steady-state HVAC/fan step-up: if continuous active signal hits the 12s ceiling with
+        // near-constant envelope (CV < 0.12) and no transient spike, adapt the noise floor upward instead
+        // of endlessly re-triggering every 12 seconds!
+        val isSteadyNoiseStep = carryOverlap && !sawTransientImpulse && activeFrameCount >= (maxSegmentFrames * 8) / 10 && coeffOfVariation < 0.12
+        if (isSteadyNoiseStep) {
+            consecutiveCeilingSplits += 1
+            noiseFloorRms = maxOf(noiseFloorRms, meanRms * 0.85).coerceAtMost(2_500.0)
+            if (consecutiveCeilingSplits >= 2) {
+                segmentFrames.clear()
+                inSegment = false
+                silenceRun = 0
+                activeFrameCount = 0
+                peakRmsInSegment = 0.0
+                sumRmsInSegment = 0.0
+                sumSqRmsInSegment = 0.0
+                sawTransientImpulse = false
+                return null
+            }
+        } else if (!carryOverlap) {
+            consecutiveCeilingSplits = 0
+        }
+
+        val qualifiesSpeech = activeFrameCount >= minSustainedActiveFrames
+        val qualifiesTransient = sawTransientImpulse && activeFrameCount >= 1
+        val throttleBlocked = thermalStage == ThermalStage.THROTTLED &&
+            !qualifiesTransient &&
+            (nowMs - lastEmittedAtMs) < throttledCooldownMs
+
+        val outSegment = if ((qualifiesSpeech || qualifiesTransient) && !throttleBlocked) {
+            val rawOut = ByteArrayOutputStream(segmentFrames.size * frameBytes)
+            for (f in segmentFrames) rawOut.write(f)
+            val pcm = rawOut.toByteArray()
+            val kind = if (!qualifiesSpeech && qualifiesTransient) {
+                AcousticTriggerKind.TRANSIENT_IMPULSE
+            } else {
+                AcousticTriggerKind.SPEECH_ACTIVITY
+            }
+            lastEmittedAtMs = nowMs
+            segmentsEmittedCount += 1
+            AcousticSegment(
+                pcm16LeBytes = pcm,
+                sampleRateHz = 16_000,
+                durationMs = (pcm.size / 2L) * 1000L / 16_000L,
+                peakRms = peakRmsInSegment,
+                meanRms = meanRms,
+                noiseFloorRms = noiseFloorRms,
+                triggerKind = kind,
+                capturedAtMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+        if (carryOverlap && segmentFrames.size > overlapFramesOnCeiling) {
+            val tail = segmentFrames.takeLast(overlapFramesOnCeiling)
+            segmentFrames.clear()
+            segmentFrames.addAll(tail)
+            silenceRun = 0
+            activeFrameCount = 0
+            peakRmsInSegment = 0.0
+            sumRmsInSegment = 0.0
+            sumSqRmsInSegment = 0.0
+            sawTransientImpulse = false
+            // Stay in active segment mode with 0.5s sliding overlap
+            inSegment = true
+        } else {
+            segmentFrames.clear()
+            inSegment = false
+            silenceRun = 0
+            activeFrameCount = 0
+            peakRmsInSegment = 0.0
+            sumRmsInSegment = 0.0
+            sumSqRmsInSegment = 0.0
+            sawTransientImpulse = false
+        }
+
+        return outSegment
+    }
+
+    private fun pushPreRoll(frame: ByteArray) {
+        if (preRoll.size >= preRollFrames) preRoll.removeFirst()
+        preRoll.addLast(frame)
+    }
+
+    companion object {
+        fun computeRms(pcm16Le: ByteArray): Double {
+            val samples = pcm16Le.size / 2
+            if (samples == 0) return 0.0
+            var sumSq = 0.0
+            for (i in 0 until samples) {
+                val lo = pcm16Le[i * 2].toInt() and 0xFF
+                val hi = pcm16Le[i * 2 + 1].toInt()
+                val s = (hi shl 8) or lo
+                sumSq += s.toDouble() * s.toDouble()
+            }
+            return sqrt(sumSq / samples)
+        }
+
+        fun rmsToDbfs(rms: Double): Double {
+            if (rms <= 1.0) return -90.0
+            return (20.0 * log10(rms / 32_768.0)).coerceIn(-90.0, 0.0)
+        }
+
+        /**
+         * Parses a RIFF/WAVE header (strictly validating 16kHz Mono 16-bit PCM `fmt ` chunk!) and returns
+         * raw PCM16LE bytes; passes non-RIFF raw PCM16LE bytes through unchanged.
+         */
+        fun extractPcm16FromWavOrRaw(bytes: ByteArray): ByteArray {
+            if (bytes.size >= 12 &&
+                bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte()
+            ) {
+                require(bytes.size >= 44 && String(bytes, 8, 4, Charsets.US_ASCII) == "WAVE") {
+                    "无效的 RIFF/WAVE 音频文件头"
+                }
+                fun u16(off: Int): Int = (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+                fun u32(off: Int): Int = (bytes[off].toInt() and 0xFF) or
+                    ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                    ((bytes[off + 2].toInt() and 0xFF) shl 16) or
+                    ((bytes[off + 3].toInt() and 0xFF) shl 24)
+
+                var fmtValidated = false
+                var dataRange: Pair<Int, Int>? = null
+                var idx = 12
+                while (idx + 8 <= bytes.size) {
+                    val tag = String(bytes, idx, 4, Charsets.US_ASCII)
+                    val sz = u32(idx + 4)
+                    if (sz < 0) break
+                    val chunkStart = idx + 8
+                    if (tag == "fmt " && chunkStart + 16 <= bytes.size) {
+                        val audioFmt = u16(chunkStart)
+                        val channels = u16(chunkStart + 2)
+                        val sampleRate = u32(chunkStart + 4)
+                        val bitsPerSample = u16(chunkStart + 14)
+                        require(audioFmt == 1 && channels == 1 && sampleRate == 16_000 && bitsPerSample == 16) {
+                            "WAV 仅支持 16kHz 单声道 16-bit PCM (收到: fmt=$audioFmt, ch=$channels, sr=$sampleRate, bits=$bitsPerSample)"
+                        }
+                        fmtValidated = true
+                    } else if (tag == "data" && sz > 0) {
+                        val end = minOf(bytes.size, chunkStart + sz)
+                        dataRange = chunkStart to end
+                    }
+                    // RIFF chunks are word-aligned (padded to even byte boundary)
+                    idx = chunkStart + sz + (sz and 1)
+                }
+                require(fmtValidated && dataRange != null) { "WAV 缺少有效的 fmt 或 data 块" }
+                return bytes.copyOfRange(dataRange.first, dataRange.second)
+            }
+            return bytes
+        }
+
+        /**
+         * Gentle peak-safe gain normalization toward ~-18 dBFS (target RMS 3600) for quiet far-field audio.
+         */
+        fun normalizePcm16(pcm16Le: ByteArray, targetRms: Double = 3_600.0): ByteArray {
+            val samples = pcm16Le.size / 2
+            if (samples < 160) return pcm16Le
+            var sumSq = 0.0
+            var maxAbs = 1
+            for (i in 0 until samples) {
+                val lo = pcm16Le[i * 2].toInt() and 0xFF
+                val hi = pcm16Le[i * 2 + 1].toInt()
+                val s = (hi shl 8) or lo
+                sumSq += s.toDouble() * s.toDouble()
+                val a = abs(s)
+                if (a > maxAbs) maxAbs = a
+            }
+            val rms = sqrt(sumSq / samples)
+            if (rms < 150.0) return pcm16Le
+            val desiredGain = (targetRms / rms).coerceIn(1.0, 6.0)
+            val safePeakGain = (30_000.0 / maxAbs.toDouble()).coerceAtLeast(1.0)
+            val gain = minOf(desiredGain, safePeakGain)
+            if (gain <= 1.05) return pcm16Le
+
+            val out = ByteArray(pcm16Le.size)
+            for (i in 0 until samples) {
+                val lo = pcm16Le[i * 2].toInt() and 0xFF
+                val hi = pcm16Le[i * 2 + 1].toInt()
+                val s = (hi shl 8) or lo
+                val scaled = (s * gain).toInt().coerceIn(-32_767, 32_767)
+                out[i * 2] = (scaled and 0xFF).toByte()
+                out[i * 2 + 1] = ((scaled ushr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+    }
+}
+
+/**
+ * Shared cross-platform speaker self-echo guard & 20-second per-room follow-up conversation window.
+ * Suppresses host mic capture while the Butler speaks over a room speaker so Miloco never answers itself.
+ */
+class HostSpeakerEchoGuard {
+    private data class FollowUpWindow(
+        val startMs: Long,
+        val untilMs: Long,
+    )
+
+    @Volatile
+    private var muteUntilMs: Long = 0L
+
+    @Volatile
+    private var lastSpokenText: String = ""
+
+    private val followUpByRoom = ConcurrentHashMap<String, FollowUpWindow>()
+
+    fun recordSpeakerPlayback(
+        text: String,
+        roomId: String? = null,
+        openFollowUpWindow: Boolean = true,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val clean = text.trim()
+        val estimatedDurationMs = (1_600L + (clean.length.coerceAtMost(80) * 195L)).coerceIn(2_400L, 12_000L)
+        val muteEnd = nowMs + estimatedDurationMs
+        muteUntilMs = maxOf(muteUntilMs, muteEnd)
+        lastSpokenText = clean
+        if (openFollowUpWindow && !roomId.isNullOrBlank()) {
+            followUpByRoom[roomId] = FollowUpWindow(
+                startMs = muteEnd,
+                untilMs = muteEnd + FOLLOW_UP_WINDOW_MS,
+            )
+        }
+    }
+
+    fun isMutedNow(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < muteUntilMs
+
+    fun isInFollowUpWindow(roomId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (roomId.isNullOrBlank()) return false
+        val win = followUpByRoom[roomId] ?: return false
+        return nowMs in (win.startMs - 1_500L)..win.untilMs
+    }
+
+    fun clearFollowUpWindow(roomId: String?) {
+        if (!roomId.isNullOrBlank()) followUpByRoom.remove(roomId)
+    }
+
+    fun lastSpokenSummary(): String = lastSpokenText
+
+    companion object {
+        const val FOLLOW_UP_WINDOW_MS: Long = 20_000L
+    }
+}
