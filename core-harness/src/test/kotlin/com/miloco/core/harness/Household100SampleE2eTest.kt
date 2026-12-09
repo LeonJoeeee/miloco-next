@@ -100,6 +100,8 @@ class Household100SampleE2eTest {
         val priorTurns: List<TurnTelemetry>,
         val visualCaption: String?,
         val failureReason: String?,
+        val reasoningEffortUsed: String? = null,
+        val pNeedThink: Float? = null,
     )
 
     @Serializable
@@ -700,6 +702,9 @@ class Household100SampleE2eTest {
                 res
             },
             fastQaRouter = fastQaRouter,
+            defaultReasoningEffortProvider = {
+                System.getProperty("miloco.e2e100.effort")?.trim()?.takeIf { it.isNotEmpty() } ?: "auto"
+            },
             echoGuardProvider = { echoGuard },
         )
         return HarnessEnv(store, driver, engine, harness)
@@ -753,11 +758,14 @@ class Household100SampleE2eTest {
                 priorTurns = priorTurns.map { it.telemetry() },
                 visualCaption = visualCaption,
                 failureReason = err,
+                reasoningEffortUsed = turn.episode.reasoningEffortUsed,
+                pNeedThink = turn.episode.decisionTrace?.vector?.pNeedThink,
             )
             results.add(result)
             val tag = if (result.passed) "PASS" else "FAIL"
             val tools = result.toolsUsed.map { "${it.toolName}:${it.succeeded}" }
-            println("[$tag] $id ($category) $title [${elapsed}ms, steps=${result.stepCount}] tools=$tools actions=${result.actionsTaken} | ${err ?: result.fullReply.take(100)}")
+            val thinkTag = result.pNeedThink?.let { "pThink=${"%.2f".format(it)}" } ?: "pThink=-"
+            println("[$tag] $id ($category) $title [${elapsed}ms, eff=${result.reasoningEffortUsed}, $thinkTag, steps=${result.stepCount}] tools=$tools actions=${result.actionsTaken} | ${err ?: result.fullReply.take(100)}")
         }
 
         private fun detectUtf8Mojibake(text: String): String? {

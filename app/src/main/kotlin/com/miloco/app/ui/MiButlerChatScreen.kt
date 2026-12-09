@@ -731,8 +731,9 @@ private fun InlineEngineeringContextCard(episode: EpisodeRecord) {
                                 fontWeight = FontWeight.Medium,
                                 color = MiColors.Brand,
                             )
+                            val thinkSegment = tr.vector.pNeedThink?.let { " · p_think=${"%.2f".format(it)}" }.orEmpty()
                             Text(
-                                text = "p_react=${"%.2f".format(tr.vector.pNeedReact)} · p_danger=${"%.2f".format(tr.vector.pDanger)} · p_mem=${"%.2f".format(tr.vector.pMemorize)} · p_cloud=${"%.2f".format(tr.vector.pNeedCloud)}",
+                                text = "p_react=${"%.2f".format(tr.vector.pNeedReact)} · p_danger=${"%.2f".format(tr.vector.pDanger)} · p_mem=${"%.2f".format(tr.vector.pMemorize)} · p_cloud=${"%.2f".format(tr.vector.pNeedCloud)}$thinkSegment",
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = MiColors.TextSecondary,

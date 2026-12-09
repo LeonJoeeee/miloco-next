@@ -1302,6 +1302,9 @@ fun FastQaTraceCard(
                 ProbMeterRow("需记忆", vec.pMemorize, isAlert = false)
                 ProbMeterRow("敏感操作", vec.pSensitive, isAlert = false)
                 ProbMeterRow("需上云", vec.pNeedCloud, isAlert = false)
+                vec.pNeedThink?.let { pThink ->
+                    ProbMeterRow("深度思考", pThink, isAlert = false)
+                }
 
                 val hasInterruptEval = vec.pSleeping != null || vec.pOkToVoiceInterrupt != null
                 val interruptStatus = when {

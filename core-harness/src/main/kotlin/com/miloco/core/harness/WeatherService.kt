@@ -15,6 +15,7 @@ import kotlin.math.hypot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -332,17 +333,28 @@ class WeatherService(
 
     private suspend fun httpGet(url: String): String {
         httpGetOverride?.let { return it(url) }
-        return withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "MilocoHomeButler/3.7")
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code} from weather service")
-                resp.body?.string().orEmpty()
+        var lastError: Throwable? = null
+        for (attempt in 0..1) {
+            try {
+                return withContext(Dispatchers.IO) {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "MilocoHomeButler/3.7")
+                        .get()
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code} from weather service")
+                        resp.body?.string().orEmpty()
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt == 0) delay(350L)
             }
         }
+        throw lastError ?: IllegalStateException("Weather HTTP fetch failed")
     }
 
     companion object {

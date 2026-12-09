@@ -39,6 +39,7 @@ tasks.withType<Test>().configureEach {
         "miloco.test.samples.dir",
         "miloco.test.accel",
         "miloco.e2e100.enabled",
+        "miloco.e2e100.effort",
         "miloco.e2e100.study.jpeg",
         "miloco.e2e100.report.dir",
     ).forEach { prop ->

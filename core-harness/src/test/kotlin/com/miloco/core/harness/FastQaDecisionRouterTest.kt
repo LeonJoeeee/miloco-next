@@ -864,4 +864,94 @@ class FastQaDecisionRouterTest {
             store.close()
         }
     }
+
+    @Test
+    fun decisionsThinkingProbeAndDirectTurnRoutingWorksEndToEnd() = runTest {
+        val qs = FastQaDecisionRouter.buildQuestions(hasImages = false, hasAudio = true, isDirectUser = false)
+        assertTrue(qs.any { it.id == "p_need_think" }, "FastQA questions must include p_need_think")
+
+        assertFalse(
+            FastQaDecisionRouter.shouldEnableThinking(
+                com.miloco.core.domain.DecisionVector(pNeedReact = 0.95f, pDanger = 0.02f, pSensitive = 0.01f, pNeedThink = 0.08f),
+            ),
+        )
+        assertTrue(
+            FastQaDecisionRouter.shouldEnableThinking(
+                com.miloco.core.domain.DecisionVector(pNeedReact = 0.95f, pDanger = 0.02f, pSensitive = 0.01f, pNeedThink = 0.72f),
+            ),
+        )
+        assertTrue(
+            FastQaDecisionRouter.shouldEnableThinking(
+                com.miloco.core.domain.DecisionVector(pNeedReact = 0.95f, pDanger = 0.02f, pSensitive = 0.85f, pNeedThink = 0.05f),
+            ),
+        )
+        assertTrue(
+            FastQaDecisionRouter.shouldEnableThinking(
+                com.miloco.core.domain.DecisionVector(pNeedReact = 0.95f, pDanger = 0.65f, pSensitive = 0.01f, pNeedThink = 0.05f),
+            ),
+        )
+
+        val store = MilocoStore.openInMemory()
+        try {
+            val engine = MilocoEngine.createWithMock(store)
+
+            val fakeExec = FakeFastQaExecutor()
+            val router = FastQaDecisionRouter(fakeExec)
+            val seenEfforts = mutableListOf<String>()
+            val localBackend = object : InferenceBackend {
+                override val backendName: String = "local:gemma-4-test"
+                override val supportsVision: Boolean = false
+                override val supportsAudio: Boolean = false
+                override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                    seenEfforts.add(request.reasoningEffort)
+                    return ChatCompletionResponse(
+                        modelUsed = "local:gemma-4-test",
+                        content = "好的，已收到。",
+                        finishReason = "stop",
+                    )
+                }
+            }
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = localBackend,
+                riskRouter = RiskRouter(store = store, verifierBackend = localBackend),
+                fastQaRouter = router,
+            )
+
+            // 1. Simple query -> p_need_think=0.05 -> routes to native No-Think ("low")
+            fakeExec.nextAnswers.set(
+                mapOf(
+                    "p_danger" to yn(0.01f),
+                    "p_sensitive" to yn(0.01f),
+                    "p_need_think" to yn(0.05f),
+                ),
+            )
+            val simpleEp = harness.askButler("现在书房温度多少？", nowMs = 2_000L)
+            assertEquals("low", simpleEp.reasoningEffortUsed)
+            assertEquals("low", seenEfforts.last())
+            assertEquals(0.05f, simpleEp.decisionTrace?.vector?.pNeedThink)
+            assertFalse(simpleEp.contextBreakdown?.thinkingEnabled == true)
+
+            // 2. Complex scheduling query -> p_need_think=0.88 -> routes to native Think ("medium")
+            fakeExec.nextAnswers.set(
+                mapOf(
+                    "p_danger" to yn(0.01f),
+                    "p_sensitive" to yn(0.02f),
+                    "p_need_think" to yn(0.88f),
+                ),
+            )
+            val complexEp = harness.askButler("过二十分钟提醒我收阳台衣服", nowMs = 3_000L)
+            assertEquals("medium", complexEp.reasoningEffortUsed)
+            assertEquals("medium", seenEfforts.last())
+            assertEquals(0.88f, complexEp.decisionTrace?.vector?.pNeedThink)
+            assertTrue(complexEp.contextBreakdown?.thinkingEnabled == true)
+
+            // 3. Explicit per-turn override always wins over Decisions routing
+            val overrideEp = harness.askButler("你好", nowMs = 4_000L, reasoningEffortOverride = "high")
+            assertEquals("high", overrideEp.reasoningEffortUsed)
+            assertEquals("high", seenEfforts.last())
+        } finally {
+            store.close()
+        }
+    }
 }

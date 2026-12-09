@@ -127,8 +127,10 @@ struct EngineState {
     //   kept alive across background FastQA / JEV runs (which only clear `seq_id = 0`).
     // - `seq_id = 0`: active execution sequence (live chat turn or FastQA).
     std::vector<llama_token> pinned_chat_prefix_toks;
+    bool pinned_prefix_is_think = false;
     std::vector<llama_token> active_chat_kv_toks;
     bool seq0_is_chat = false;
+    bool seq0_shares_pinned_prefix = false;
 
     int32_t loaded_n_ctx = 0;
     uint32_t loaded_n_seq_max = 1;
@@ -863,8 +865,10 @@ static void unload_gguf_locked() {
     g_state.wake_token_candidates.clear();
     g_state.sleep_token_candidates.clear();
     g_state.pinned_chat_prefix_toks.clear();
+    g_state.pinned_prefix_is_think = false;
     g_state.active_chat_kv_toks.clear();
     g_state.seq0_is_chat = false;
+    g_state.seq0_shares_pinned_prefix = false;
     g_state.cached_valid = false;
     g_state.cached_base_pos = 0;
     g_state.loaded_n_ctx = 0;
@@ -898,6 +902,7 @@ static void clear_seq0_only_locked() {
     }
     g_state.cached_valid = false;
     g_state.seq0_is_chat = false;
+    g_state.seq0_shares_pinned_prefix = false;
     g_state.active_chat_kv_toks.clear();
 }
 
@@ -909,8 +914,10 @@ static void clear_all_kv_locked() {
     }
     g_state.cached_valid = false;
     g_state.seq0_is_chat = false;
+    g_state.seq0_shares_pinned_prefix = false;
     g_state.active_chat_kv_toks.clear();
     g_state.pinned_chat_prefix_toks.clear();
+    g_state.pinned_prefix_is_think = false;
 }
 
 static bool ensure_gguf_loaded_locked(
@@ -1760,7 +1767,7 @@ static GenerationOutcome run_greedy_generation_locked(
     const int k_linear_max_draft = g_state.active_is_cuda ? 5 : 10;
 
     // Conservative bound on KV cells occupied exclusively by pinned seq_id=1 (outside live seq_id=0)
-    const int pinned_extra_cells = g_state.seq0_is_chat
+    const int pinned_extra_cells = g_state.seq0_shares_pinned_prefix
         ? 0
         : static_cast<int>(g_state.pinned_chat_prefix_toks.size());
 
@@ -2886,6 +2893,18 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     const llama_pos n_swa = g_state.is_gemma4_model ? 512 : 0;
     const size_t n_toks = toks.size();
     const size_t max_reusable = (n_toks > 1) ? (n_toks - 1) : 0;
+    const size_t think_marker_pos = prompt.find("<|think|>");
+    const bool prompt_is_think = g_state.is_gemma4_model &&
+        think_marker_pos != std::string::npos &&
+        think_marker_pos < 64;
+    // Keep the hot No-Think system+tools pin in seq_id = 1 alive across occasional deep-Think turns so
+    // switching into Think once does not force a cold prefill on the next fast turn!
+    const bool preserve_nothink_pin = g_state.is_gemma4_model &&
+        prompt_is_think &&
+        !g_state.pinned_chat_prefix_toks.empty() &&
+        !g_state.pinned_prefix_is_think &&
+        g_state.loaded_n_seq_max >= 2 &&
+        (n_toks + g_state.pinned_chat_prefix_toks.size() + static_cast<size_t>(max_gen) + 64 < static_cast<size_t>(max_ctx));
 
     // Candidate 1: direct reuse of live seq_id = 0 chat KV (ideal for multi-step tool loops & back-to-back turns)
     size_t common_seq0 = 0;
@@ -2905,15 +2924,26 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
         }
     }
 
-    // Candidate 2: zero-copy restore of pinned append-only seq_id = 1 prefix (survives FastQA background ticks!)
+    // Candidate 2: zero-copy restore of pinned seq_id = 1 prefix (supports longest common prefix so Layer-1
+    // System+Tools stays cached even after session compaction or channel/role changes!).
     size_t common_seq1 = 0;
-    if (g_state.loaded_n_seq_max >= 2 && !g_state.pinned_chat_prefix_toks.empty() && mem) {
+    if (g_state.loaded_n_seq_max >= 2 && !g_state.pinned_chat_prefix_toks.empty() && max_reusable > 0 && mem) {
         const size_t pinned_sz = g_state.pinned_chat_prefix_toks.size();
-        if (pinned_sz <= max_reusable &&
-            std::equal(g_state.pinned_chat_prefix_toks.begin(), g_state.pinned_chat_prefix_toks.end(), toks.begin())) {
+        const size_t lim = std::min(pinned_sz, max_reusable);
+        while (common_seq1 < lim && g_state.pinned_chat_prefix_toks[common_seq1] == toks[common_seq1]) {
+            ++common_seq1;
+        }
+        if (common_seq1 > 0) {
             const llama_pos swa_min_1 = llama_memory_seq_pos_min(mem, 1);
-            if (swa_min_1 >= 0) {
-                common_seq1 = pinned_sz;
+            if (swa_min_1 < 0) {
+                common_seq1 = 0;
+            } else if (n_swa > 0 && common_seq1 < pinned_sz) {
+                const bool swa_ok = (swa_min_1 == 0) ||
+                    (swa_min_1 > 0 && static_cast<llama_pos>(common_seq1) >= n_swa &&
+                     swa_min_1 <= static_cast<llama_pos>(common_seq1) - n_swa);
+                if (!swa_ok) {
+                    common_seq1 = 0;
+                }
             }
         }
     }
@@ -2942,18 +2972,25 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
             size_t eval_from = common_seq0;
             bool step_ok = true;
             // If pin_len extends beyond common_seq0 (e.g. a new system prompt or appended turn),
-            // stop at pin_len first and refresh seq_id = 1 so the new stable prefix survives FastQA!
-            const bool need_pin_refresh = (pin_len > common_seq0 && pin_len < n_toks && g_state.loaded_n_seq_max >= 2);
+            // stop at pin_len first and refresh seq_id = 1 unless preserving the hot No-Think pin!
+            const bool need_pin_refresh = !preserve_nothink_pin &&
+                (pin_len > common_seq0 && pin_len < n_toks && g_state.loaded_n_seq_max >= 2);
             if (need_pin_refresh) {
                 llama_pos mid_pos = static_cast<llama_pos>(common_seq0);
                 if (eval_slice(common_seq0, pin_len, false, mid_pos)) {
                     llama_memory_seq_rm(mem, 1, -1, -1);
                     llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));
                     g_state.pinned_chat_prefix_toks.assign(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pin_len));
+                    g_state.pinned_prefix_is_think = prompt_is_think;
+                    g_state.seq0_shares_pinned_prefix = true;
                     eval_from = pin_len;
                 } else {
                     step_ok = false;
                 }
+            } else {
+                g_state.seq0_shares_pinned_prefix = !preserve_nothink_pin &&
+                    !g_state.pinned_chat_prefix_toks.empty() &&
+                    (common_seq0 >= g_state.pinned_chat_prefix_toks.size());
             }
             if (step_ok && eval_slice(eval_from, n_toks, true, pos)) {
                 cached_tokens = common_seq0;
@@ -2962,29 +2999,58 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
         }
     }
 
-    // Path B: zero-copy restore from pinned seq_id = 1 + incremental append-only pin advancement
+    // Path B: zero-copy restore from pinned seq_id = 1 (exact or partial Layer-1 prefix) + pin advancement
     if (!prefill_ok && common_seq1 > 0 && mem) {
+        const size_t pinned_sz = g_state.pinned_chat_prefix_toks.size();
         llama_memory_seq_rm(mem, 0, -1, -1);
         llama_memory_seq_cp(mem, 1, 0, -1, -1);
-        size_t eval_from = common_seq1;
-        bool advance_ok = true;
-        if (pin_len > common_seq1 && pin_len < n_toks) {
-            llama_pos mid_pos = static_cast<llama_pos>(common_seq1);
-            if (eval_slice(common_seq1, pin_len, false, mid_pos)) {
-                llama_memory_seq_cp(mem, 0, 1, static_cast<llama_pos>(common_seq1), static_cast<llama_pos>(pin_len));
-                g_state.pinned_chat_prefix_toks.assign(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pin_len));
-                eval_from = pin_len;
-            } else {
-                advance_ok = false;
+        bool trim_ok = true;
+        if (common_seq1 < pinned_sz) {
+            trim_ok = llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_seq1), -1);
+        }
+        if (trim_ok) {
+            g_state.seq0_shares_pinned_prefix = (common_seq1 == pinned_sz);
+            size_t eval_from = common_seq1;
+            bool advance_ok = true;
+            if (!preserve_nothink_pin && pin_len > 0 && pin_len < n_toks &&
+                (pin_len > common_seq1 || common_seq1 < pinned_sz)) {
+                if (pin_len > common_seq1) {
+                    llama_pos mid_pos = static_cast<llama_pos>(common_seq1);
+                    if (eval_slice(common_seq1, pin_len, false, mid_pos)) {
+                        llama_memory_seq_rm(mem, 1, -1, -1);
+                        llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));
+                        g_state.pinned_chat_prefix_toks.assign(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pin_len));
+                        g_state.pinned_prefix_is_think = prompt_is_think;
+                        g_state.seq0_shares_pinned_prefix = true;
+                        eval_from = pin_len;
+                    } else {
+                        advance_ok = false;
+                    }
+                } else {
+                    llama_memory_seq_rm(mem, 1, -1, -1);
+                    llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));
+                    g_state.pinned_chat_prefix_toks.assign(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pin_len));
+                    g_state.pinned_prefix_is_think = prompt_is_think;
+                    g_state.seq0_shares_pinned_prefix = true;
+                }
+            }
+            if (advance_ok && eval_slice(eval_from, n_toks, true, pos)) {
+                cached_tokens = common_seq1;
+                prefill_ok = true;
             }
         }
-        if (advance_ok && eval_slice(eval_from, n_toks, true, pos)) {
-            cached_tokens = common_seq1;
+    }
+
+    // Path C: cold full prefill (preserving hot No-Think seq_id = 1 if this is an occasional Think turn)
+    if (!prefill_ok && preserve_nothink_pin) {
+        clear_seq0_only_locked();
+        cached_tokens = 0;
+        pos = 0;
+        if (eval_slice(0, n_toks, true, pos)) {
             prefill_ok = true;
         }
     }
 
-    // Path C: cold full prefill + pin stable prefix into seq_id = 1
     if (!prefill_ok) {
         clear_all_kv_locked();
         cached_tokens = 0;
@@ -2995,6 +3061,8 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
             if (eval_slice(0, pin_len, false, mid_pos)) {
                 llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));
                 g_state.pinned_chat_prefix_toks.assign(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pin_len));
+                g_state.pinned_prefix_is_think = prompt_is_think;
+                g_state.seq0_shares_pinned_prefix = true;
                 eval_from = pin_len;
             } else {
                 clear_all_kv_locked();
@@ -3029,9 +3097,11 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     g_state.last_chat_prefill_ms = prefill_ms;
     g_state.last_chat_decode_ms = res.decode_ms;
 
-    LOGI("LocalChat done: n_ctx=%d kv=%s prompt=%zu cached=%zu new=%zu pin=%zu prefill=%ldms decode=%ldms gen=%d tps=%.1f mtp=%d/%d",
+    LOGI("LocalChat done: mode=%s n_ctx=%d kv=%s prompt=%zu cached=%zu new=%zu pin=%zu(%s) prefill=%ldms decode=%ldms gen=%d tps=%.1f mtp=%d/%d",
+         prompt_is_think ? "think" : "fast",
          max_ctx, g_state.kv_cache_type.c_str(), n_toks, cached_tokens, n_toks - cached_tokens,
-         g_state.pinned_chat_prefix_toks.size(), prefill_ms, res.decode_ms,
+         g_state.pinned_chat_prefix_toks.size(), g_state.pinned_prefix_is_think ? "think" : "fast",
+         prefill_ms, res.decode_ms,
          res.generated_tokens, res.toks_per_sec, res.mtp_accepted, res.mtp_drafted);
 
     return std_to_jstring(env, res.text);

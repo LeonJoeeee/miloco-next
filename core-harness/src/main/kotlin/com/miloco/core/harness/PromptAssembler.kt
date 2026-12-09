@@ -190,19 +190,18 @@ object PromptAssembler {
             for (d in devicesSorted) {
                 // Static capabilities & property names ONLY — volatile live values stay in Layer 3 delta to preserve KV-Cache!
                 // Codex #30: NEVER mislabel read-only sensor properties as `writableProps`!
-                val modelSuffix = if (d.model.isNotBlank()) " model=${d.model}" else ""
                 if (d.writableProperties.isNotEmpty()) {
                     val renderedProps = d.writableProperties.sorted().joinToString(",") { p ->
                         val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
                         if (label != null) "$p($label)" else p
                     }
-                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId}$modelSuffix writableProps=[$renderedProps]")
+                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId} writableProps=[$renderedProps]")
                 } else {
                     val renderedRo = d.properties.keys.sorted().joinToString(",") { p ->
                         val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
                         if (label != null) "$p($label)" else p
                     }
-                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId}$modelSuffix readOnlyProps=[$renderedRo]")
+                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId} readOnlyProps=[$renderedRo]")
                 }
             }
             val enabledScenes = scenes.filter { it.enabled }.sortedBy { it.sceneId }
@@ -434,9 +433,14 @@ object PromptAssembler {
                     // During direct chat, skip routine PASSIVE 0.1°C/1% telemetry heartbeats so they never
                     // bloat the turn or push prior chat replies outside Gemma 4's SWA-512 attention window!
                     isDirectChat -> selectBoundedTimeline(
-                        newLines.filter { it.salience != Salience.PASSIVE || it.ingestSeq in triggerSeqs },
+                        newLines.filter { tl ->
+                            (tl.salience != Salience.PASSIVE || tl.ingestSeq in triggerSeqs) &&
+                                "FastQA 静默忽略" !in tl.text &&
+                                "FastQA 静默记忆" !in tl.text &&
+                                "待多模态 FastQA 判别" !in tl.text
+                        },
                         triggerSeqs,
-                        maxRoutineTail = 4,
+                        maxRoutineTail = 3,
                     )
                     priorSessionTurns.isEmpty() && handoverBriefing == null ->
                         selectBoundedTimeline(packet.timeline, triggerSeqs, maxRoutineTail = 24)
@@ -456,9 +460,11 @@ object PromptAssembler {
             if (isDirectChat || packet == null) {
                 appendLine("当前全屋实时快照（含全部房间最新温湿度、传感与开关状态）:")
                 for (r in world.rooms) {
-                    val activeOrStateful = if (isDirectChat) {
-                        r.devices.filter { d ->
-                            if (!d.online) return@filter true // Keep compact `(离线)` label so butler knows offline devices!
+                    val isOccupied = (r.occupancy?.status ?: OccupancyStatus.EMPTY) != OccupancyStatus.EMPTY
+                    if (isDirectChat && r.devices.isEmpty() && !isOccupied) continue
+                    if (isDirectChat) {
+                        val onlineActive = r.devices.filter { d ->
+                            if (!d.online) return@filter false
                             if (d.properties.isEmpty()) return@filter false
                             val isOn = (d.properties["on"] as? JsonPrimitive)?.booleanOrNullCompat() == true
                             val hasEnvOrSecurity = d.properties.keys.any { k ->
@@ -470,16 +476,18 @@ object PromptAssembler {
                             }
                             isOn || hasEnvOrSecurity
                         }.ifEmpty { r.devices.filter { it.online }.take(2) }
+                        val offlineDevs = r.devices.filter { !it.online }
+                        val devs = (onlineActive + offlineDevs).joinToString(", ") { d -> formatDeviceSnapshotInline(d, compact = true) }
+                        val occPart = if ((r.occupancy?.status ?: OccupancyStatus.EMPTY) == OccupancyStatus.EMPTY) {
+                            ""
+                        } else {
+                            " 在场=${r.occupancy?.status ?: "VACANT"} |"
+                        }
+                        appendLine("- ${r.roomId}(${r.roomName}):$occPart [$devs]")
                     } else {
-                        r.devices
+                        val devs = r.devices.joinToString(", ") { d -> formatDeviceSnapshotInline(d, compact = false) }
+                        appendLine("- ${r.roomId}(${r.roomName}): 在场=${r.occupancy?.status ?: "VACANT"} | [$devs]")
                     }
-                    val devs = activeOrStateful.joinToString(", ") { d -> formatDeviceSnapshotInline(d, compact = isDirectChat) }
-                    val occPart = if (isDirectChat && (r.occupancy?.status ?: OccupancyStatus.EMPTY) == OccupancyStatus.EMPTY) {
-                        ""
-                    } else {
-                        " 在场=${r.occupancy?.status ?: "VACANT"} |"
-                    }
-                    appendLine("- ${r.roomId}(${r.roomName}):$occPart [$devs]")
                 }
                 val activeOnDevices = world.rooms.flatMap { r ->
                     r.devices.mapNotNull { d ->
@@ -686,18 +694,18 @@ object SessionCompactor {
         world: WorldSummaryView,
         activeWatches: List<EpisodeRecord>,
         activeCooldowns: List<CooldownSummary>,
-        maxLiveSessionTokens: Int = 48_000,
+        maxLiveSessionTokens: Int = 12_000,
         nowMs: Long = System.currentTimeMillis(),
     ): HandoverBriefing? {
         val turns = store.listSessionTurns()
         val totalTokens = turns.sumOf { it.estimatedTokens }
-        if (turns.size < 2 || (totalTokens <= maxLiveSessionTokens && turns.size <= 24)) {
+        if (turns.size < 2 || (totalTokens <= maxLiveSessionTokens && turns.size <= 12)) {
             return null
         }
 
-        // Compact older turns down to a lean <= 12-turn live tail (preventing legacy 100+ turn DB bloat
-        // from diluting tool-calling accuracy or ballooning on-device prefill beyond 12K tokens).
-        val splitCount = maxOf(turns.size / 2, turns.size - 12).coerceIn(1, turns.size - 1)
+        // Compact older turns down to a lean <= 8-turn live tail (preventing DB/KV bloat on mobile NPU
+        // from slowing prefill & per-token attention bandwidth while preserving recent multi-turn memory).
+        val splitCount = maxOf(turns.size / 2, turns.size - 8).coerceIn(1, turns.size - 1)
         val toCompact = turns.take(splitCount)
         val cutoffSeq = toCompact.last().turnSeq
         val prevBriefing = store.getHandoverBriefing()

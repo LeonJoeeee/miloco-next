@@ -2521,4 +2521,224 @@ class ButlerHarnessTest {
 
         store.close()
     }
+
+    @Test
+    fun ambientVoiceAndReminderInstantFinishAfterAskViaSpeakerSavesRedundantStep2() = runTest {
+        val store = MilocoStore.openInMemory()
+        val engine = MilocoEngine.createWithMock(store)
+        val t0 = 1_760_000_000_000L
+
+        var llmCalls = 0
+        val backend = object : InferenceBackend {
+            override val backendName: String = "local:scripted-fast-finish"
+            override val supportsVision: Boolean = false
+            override val supportsAudio: Boolean = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                llmCalls += 1
+                val spoken = if (llmCalls == 1) "客厅现在 25 度。" else "十点啦，记得吃维生素。"
+                return ChatCompletionResponse(
+                    modelUsed = backendName,
+                    content = "",
+                    toolCalls = listOf(
+                        ChatToolCall(
+                            id = "call_spk_$llmCalls",
+                            name = "ask_via_speaker",
+                            argumentsJson = """{"roomId":"living_room","shortPrompt":"$spoken"}""",
+                        ),
+                    ),
+                    finishReason = "tool_calls",
+                )
+            }
+        }
+        val harness = ButlerHarness(
+            engine = engine,
+            llmBackend = backend,
+            riskRouter = RiskRouter(store = store, verifierBackend = backend),
+            voiceReplySpeakerHandler = { roomId, _ ->
+                com.miloco.core.domain.SpeakerSpeakResult(spoken = true, actualRoomId = roomId)
+            },
+        )
+
+        val voiceEp = harness.askButler(
+            userRequest = "管家，客厅现在多少度？",
+            callerRole = MemberRole.MEMBER,
+            nowMs = t0 + 1_000L,
+            inputChannel = com.miloco.core.domain.ButlerInputChannel.AMBIENT_AUDIO,
+            sourceRoomId = "living_room",
+        )
+        assertEquals(1, llmCalls, "AMBIENT_AUDIO must finish immediately after ask_via_speaker succeeds (no redundant Step 2)")
+        assertEquals(TurnDecision.ACTED, voiceEp.decision)
+        assertEquals("客厅现在 25 度。", voiceEp.auditSummary)
+
+        val reminder = com.miloco.core.domain.ScheduledReminder(
+            reminderId = "rem_fast_1",
+            title = "吃维生素",
+            instruction = "十点啦，记得吃维生素。",
+            roomId = "living_room",
+            nextTriggerAtMs = t0 + 2_000L,
+            createdAtMs = t0,
+            updatedAtMs = t0,
+        )
+        val bgEp = harness.runWakeTurn(
+            reason = com.miloco.core.domain.WakeReason.PeriodicTick,
+            triggeredReminder = reminder,
+            nowMs = t0 + 2_000L,
+        )
+        assertEquals(2, llmCalls, "Real scheduled reminder runWakeTurn must also finish in 1 step after ask_via_speaker")
+        assertEquals(TurnDecision.ACTED, bgEp.decision)
+        assertEquals("十点啦，记得吃维生素。", bgEp.auditSummary)
+
+        // When speakerAskHandler returns RESIDENT_REPLIED:, harness MUST NOT skip Step 2!
+        var interactiveSteps = 0
+        val interactiveBackend = object : InferenceBackend {
+            override val backendName: String = "local:scripted-interactive"
+            override val supportsVision: Boolean = false
+            override val supportsAudio: Boolean = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                interactiveSteps += 1
+                return if (interactiveSteps == 1) {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "",
+                        toolCalls = listOf(
+                            ChatToolCall(
+                                id = "call_ask_1",
+                                name = "ask_via_speaker",
+                                argumentsJson = """{"roomId":"living_room","shortPrompt":"需要把客厅灯关了吗？"}""",
+                            ),
+                        ),
+                        finishReason = "tool_calls",
+                    )
+                } else {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "收到住户回复，保持客厅灯开启。",
+                        toolCalls = emptyList(),
+                        finishReason = "stop",
+                    )
+                }
+            }
+        }
+        val interactiveHarness = ButlerHarness(
+            engine = engine,
+            llmBackend = interactiveBackend,
+            riskRouter = RiskRouter(store = store, verifierBackend = interactiveBackend),
+            speakerAskHandler = { _, _ -> "不用关，我还在看书" },
+        )
+        val replyEp = interactiveHarness.askButler(
+            userRequest = "管家，问下客厅要不要关灯",
+            callerRole = MemberRole.MEMBER,
+            nowMs = t0 + 3_000L,
+            inputChannel = com.miloco.core.domain.ButlerInputChannel.AMBIENT_AUDIO,
+            sourceRoomId = "living_room",
+        )
+        assertEquals(2, interactiveSteps, "RESIDENT_REPLIED must continue to Step 2 so model processes resident's answer")
+        assertTrue("保持客厅灯开启" in replyEp.auditSummary, "Step 2 reply must be preserved, got: ${replyEp.auditSummary}")
+
+        store.close()
+    }
+
+    @Test
+    fun emptyPostToolEogAfterControlDeviceFinishesCleanlyAsActed() = runTest {
+        val store = MilocoStore.openInMemory()
+        val engine = MilocoEngine.createWithMock(store)
+        val t0 = 1_760_000_000_000L
+
+        var step = 0
+        val backend = object : InferenceBackend {
+            override val backendName: String = "local:scripted-eog"
+            override val supportsVision: Boolean = false
+            override val supportsAudio: Boolean = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                step += 1
+                return if (step == 1) {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "",
+                        toolCalls = listOf(
+                            ChatToolCall(
+                                id = "call_ctrl_1",
+                                name = "control_device",
+                                argumentsJson = """{"deviceId":"light_living","property":"on","value":false,"reason":"关客厅灯"}""",
+                            ),
+                        ),
+                        finishReason = "tool_calls",
+                    )
+                } else {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "",
+                        toolCalls = emptyList(),
+                        finishReason = "stop",
+                    )
+                }
+            }
+        }
+        val harness = ButlerHarness(
+            engine = engine,
+            llmBackend = backend,
+            riskRouter = RiskRouter(store = store, verifierBackend = backend),
+            voiceReplySpeakerHandler = { roomId, _ ->
+                com.miloco.core.domain.SpeakerSpeakResult(spoken = true, actualRoomId = roomId)
+            },
+        )
+
+        val ep = harness.askButler(
+            userRequest = "管家，关客厅灯",
+            callerRole = MemberRole.MEMBER,
+            nowMs = t0 + 1_000L,
+            inputChannel = com.miloco.core.domain.ButlerInputChannel.AMBIENT_AUDIO,
+            sourceRoomId = "living_room",
+        )
+        assertEquals(TurnDecision.ACTED, ep.decision)
+        assertTrue(ep.actionsTaken.isNotEmpty(), "Action must be recorded")
+        assertTrue("已为您办妥" in ep.auditSummary, "Empty post-tool EOG must synthesize confirmation, got: ${ep.auditSummary}")
+
+        // Pending irreversible approval + empty EOG MUST NOT falsely claim "已为您办妥"!
+        var lockStep = 0
+        val lockBackend = object : InferenceBackend {
+            override val backendName: String = "local:scripted-lock-eog"
+            override val supportsVision: Boolean = false
+            override val supportsAudio: Boolean = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                lockStep += 1
+                return if (lockStep == 1) {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "",
+                        toolCalls = listOf(
+                            ChatToolCall(
+                                id = "call_lock_1",
+                                name = "control_device",
+                                argumentsJson = """{"deviceId":"lock_front","property":"locked","value":false,"reason":"开门"}""",
+                            ),
+                        ),
+                        finishReason = "tool_calls",
+                    )
+                } else {
+                    ChatCompletionResponse(
+                        modelUsed = backendName,
+                        content = "",
+                        toolCalls = emptyList(),
+                        finishReason = "stop",
+                    )
+                }
+            }
+        }
+        val lockHarness = ButlerHarness(
+            engine = engine,
+            llmBackend = lockBackend,
+            riskRouter = RiskRouter(store = store, verifierBackend = lockBackend),
+        )
+        val lockEp = lockHarness.askButler(
+            userRequest = "帮我把入户大门打开",
+            callerRole = MemberRole.ADMIN,
+            nowMs = t0 + 2_000L,
+        )
+        assertEquals(TurnDecision.AWAITING_APPROVAL, lockEp.decision)
+        assertTrue("已为您办妥" !in lockEp.auditSummary, "Pending approval must NEVER claim 已为您办妥: ${lockEp.auditSummary}")
+        assertTrue("核身确认" in lockEp.auditSummary, "Pending approval fallback must explain pending verification: ${lockEp.auditSummary}")
+
+        store.close()
+    }
 }

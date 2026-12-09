@@ -1145,7 +1145,8 @@ class SupervisorIsolatedInferenceClient(
         }
         val activeModelName = hwBefore?.loadedButlerModelFile
             ?: hwBefore?.loadedJevModelFile
-        val activeContextTokens = hwBefore?.loadedContextTokens?.takeIf { it > 0 } ?: 4_096
+        val activeContextTokens = hwBefore?.loadedContextTokens?.takeIf { it > 0 }
+            ?: if (isGemma4ModelFile(activeModelName)) 32_768 else 4_096
         val formattedPrompt = formatPromptForModel(request, activeModelName, activeContextTokens)
         val resp = callWorkerWithAutoHeal(
             IsolatedInferenceRequest(
@@ -1156,7 +1157,8 @@ class SupervisorIsolatedInferenceClient(
             ),
         )
         val text = resp?.localChatReply
-        return if (text != null && text != "LOCAL_FALLBACK_NO_OP") {
+        val isPostToolStep = request.messages.lastOrNull()?.role == ChatRole.TOOL
+        return if (text != null && text != "LOCAL_FALLBACK_NO_OP" && (text.isNotBlank() || isPostToolStep)) {
             val normalizedText = if (formattedPrompt.endsWith("<|channel>thought\n") && !text.trimStart().startsWith("<|channel>thought")) {
                 "<|channel>thought\n$text"
             } else {

@@ -191,6 +191,7 @@ data class DecisionVector(
     val pStrangerPresent: Float? = null,
     val pNeedVision: Float? = null,
     val pContinuation: Float? = null,
+    val pNeedThink: Float? = null,
     val physicalHardAlarm: Boolean = false,
 ) {
     val voiceInterruptAllowed: Boolean

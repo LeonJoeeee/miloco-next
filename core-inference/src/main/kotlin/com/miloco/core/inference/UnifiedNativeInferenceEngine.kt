@@ -284,7 +284,7 @@ class UnifiedNativeInferenceEngine(
         if (!nativeReady || prompt.isBlank() || thermalStage == ThermalStage.CRITICAL) return null
         val out = runCatching {
             nativeCompleteLocal(prompt, thermalStage == ThermalStage.THROTTLED)
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         if (out != null) {
             refreshProfileSnapshot()
         }
@@ -597,7 +597,8 @@ class UnifiedLocalChatBackend(
             throw java.io.IOException("Local native inference paused under thermal stage $curThermal")
         }
         val activeModelName = hwBefore.loadedButlerModelFile ?: hwBefore.loadedJevModelFile
-        val activeContextTokens = hwBefore.loadedContextTokens.takeIf { it > 0 } ?: 4_096
+        val activeContextTokens = hwBefore.loadedContextTokens.takeIf { it > 0 }
+            ?: if (SupervisorIsolatedInferenceClient.isGemma4ModelFile(activeModelName)) 32_768 else 4_096
         val formattedPrompt = SupervisorIsolatedInferenceClient.formatPromptForModel(
             request = request,
             modelFileName = activeModelName,
@@ -605,7 +606,11 @@ class UnifiedLocalChatBackend(
         )
         val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             engine.completeLocal(formattedPrompt, curThermal)
-        } ?: throw java.io.IOException("Local native completion returned empty output")
+        } ?: throw java.io.IOException("Local native completion failed")
+        val isPostToolStep = request.messages.lastOrNull()?.role == com.miloco.core.domain.ChatRole.TOOL
+        if (raw.isBlank() && !isPostToolStep) {
+            throw java.io.IOException("Local native completion returned empty output")
+        }
 
         val normalizedRaw = if (formattedPrompt.endsWith("<|channel>thought\n") && !raw.trimStart().startsWith("<|channel>thought")) {
             "<|channel>thought\n$raw"

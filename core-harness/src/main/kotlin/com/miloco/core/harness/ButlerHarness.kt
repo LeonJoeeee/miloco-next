@@ -293,7 +293,7 @@ class ButlerHarness(
     val fastQaRouter: FastQaDecisionRouter? = null,
     private val localVisionDescriber: (suspend (jpegBytes: ByteArray, cameraLabel: String, userQuestion: String?) -> String?)? = null,
     private val echoGuardProvider: () -> HostSpeakerEchoGuard? = { null },
-    private val maxLiveSessionTokens: Int = 48_000,
+    private val maxLiveSessionTokens: Int = 12_000,
     private val maxAgentSteps: Int = 8,
     private val maxDailyProactiveVisionFrames: Int = 180,
 ) {
@@ -2310,17 +2310,58 @@ class ButlerHarness(
         // 2. Per-turn Engineering Mode override (none/low/medium/high/xhigh/max) takes precedence;
         // 3. Otherwise honor configured preference:
         //    - Cloud "auto": low on direct chat / high on background patrol;
-        //    - Local GGUF "auto": keep ALL local Gemma 4 turns on consistent "medium" (`enableThinking = true`)
-        //      so (1) `<|think|>` at token 2 never flips between chat & patrol (preserving `seq_id = 1` Prefix KV-Cache),
-        //      and (2) multi-turn text history never causes 4B models to mimic prose and skip `<|tool_call>`!
+        //    - Local GGUF "auto": delegate to System-1 `Decisions` (`p_need_think`, `p_sensitive`, `p_danger`) so
+        //      simple daily queries/actuation run native Gemma 4 No-Think ("low", ~3-5s on phone) while complex
+        //      scheduling/watches/multi-step/sensitive turns automatically activate native `<|think|>` ("medium")!
         val isLocalBackend = llmBackend.backendName.startsWith("isolated-local") || llmBackend.backendName.startsWith("local:")
         val validEfforts = setOf("none", "low", "medium", "high", "xhigh", "max")
         val cleanOverride = reasoningEffortOverride?.trim()?.lowercase()?.takeIf { it in validEfforts }
         val configuredPref = defaultReasoningEffortProvider().trim().lowercase()
+        var effectiveDecisionTrace: DecisionTrace? = decisionTraceOverride
+        val decisionsRoutedLocalEffort: String? = if (
+            priority != TurnPriority.SAFETY &&
+            cleanOverride == null &&
+            configuredPref !in validEfforts &&
+            isLocalBackend
+        ) {
+            val existingTrace = effectiveDecisionTrace
+            val router = fastQaRouter
+            if (existingTrace != null) {
+                if (existingTrace.vector.pNeedThink != null) {
+                    if (FastQaDecisionRouter.shouldEnableThinking(existingTrace.vector)) "medium" else "low"
+                } else {
+                    null
+                }
+            } else if (router != null && !directUserRequest.isNullOrBlank()) {
+                val directTrace = runCatching {
+                    withFastQaLock {
+                        router.classifyDirectTurnThinking(
+                            userRequest = directUserRequest,
+                            roomId = sourceRoomId,
+                            roomName = sourceRoomId?.let { world.topology.roomName(it) },
+                            callerRole = callerRole.name,
+                            sourceChannel = inputChannel.name,
+                            nowMs = nowMs,
+                        )
+                    }
+                }.getOrNull()
+                if (directTrace != null) {
+                    effectiveDecisionTrace = directTrace
+                    if (FastQaDecisionRouter.shouldEnableThinking(directTrace.vector)) "medium" else "low"
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         val effectiveReasoningEffort = when {
             priority == TurnPriority.SAFETY -> "high"
             cleanOverride != null -> cleanOverride
             configuredPref in validEfforts -> configuredPref
+            decisionsRoutedLocalEffort != null -> decisionsRoutedLocalEffort
             isLocalBackend -> "medium"
             else -> if (!directUserRequest.isNullOrBlank()) "low" else "high"
         }
@@ -2363,7 +2404,11 @@ class ButlerHarness(
                 attachedMediaRefs = mediaManifest,
                 callerRole = callerRole.name,
                 inputChannel = inputChannel.name,
-                thinkingEnabled = effectiveReasoningEffort !in setOf("none", "disabled"),
+                thinkingEnabled = if (isLocalBackend) {
+                    effectiveReasoningEffort !in setOf("low", "none", "disabled")
+                } else {
+                    effectiveReasoningEffort !in setOf("none", "disabled")
+                },
                 reasoningEffort = effectiveReasoningEffort,
                 kvPrefixHash = assembled.systemPrefixHash,
                 estimatedPromptChars = totalChars,
@@ -2533,11 +2578,22 @@ class ButlerHarness(
                     messages.add(ChatMessage(role = ChatRole.ASSISTANT, content = resp.content))
                 }
                 val rawProse = resp.content.trim()
+                val newActions = actionsTaken.drop(resumedWatch?.actionsTaken?.size ?: 0)
+                val lastCompletedAction = newActions.lastOrNull { act ->
+                    !act.startsWith("QUEUED_APPROVAL:") &&
+                        !act.startsWith("RBAC_DENIED:") &&
+                        !act.startsWith("BLOCKED:") &&
+                        !act.startsWith("SPEECH_BLOCKED")
+                }
                 val fallbackSummary = when {
-                    inputChannel.isAmbientAudio && !turnLoopState.lastSpokenPrompt.isNullOrBlank() ->
+                    inputChannel.isAmbientAudio &&
+                        !turnLoopState.hadResidentSpeakerReply &&
+                        !turnLoopState.lastSpokenPrompt.isNullOrBlank() ->
                         turnLoopState.lastSpokenPrompt!!.trim()
                     rawProse.isNotEmpty() -> rawProse
                     !turnLoopState.lastSpokenPrompt.isNullOrBlank() -> turnLoopState.lastSpokenPrompt!!.trim()
+                    turnLoopState.awaitingApprovalQueued -> "该高危操作已提交等待成年住户核身确认，尚未执行。"
+                    lastCompletedAction != null -> "好的，已为您办妥（$lastCompletedAction）。"
                     else -> "全屋态势平稳，管家保持静默守候"
                 }
                 val inferredDecision = inferDefaultDecision(
@@ -2702,6 +2758,28 @@ class ButlerHarness(
                     turnLoopState.explicitFinish = TurnDecision.NO_OP to "已记下当前房间情况。"
                     break
                 }
+            }
+
+            // Lossless fast-path (ambient voice & scheduled speaker wake): once `ask_via_speaker` has ALREADY spoken
+            // the resident's answer/reminder in this step (with no pending read-only query, watch, schedule, alert,
+            // or failed/queued actuation), finish immediately with `lastSpokenPrompt` instead of wasting 6–10s on a
+            // redundant Step 2 echo!
+            if (turnLoopState.explicitFinish == null &&
+                (inputChannel.isAmbientAudio || inputChannel == ButlerInputChannel.BACKGROUND_WAKE) &&
+                (!directUserRequest.isNullOrBlank() || triggeredReminder != null) &&
+                turnLoopState.routineSpokenInTurn &&
+                !turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
+                readOnlyCalls.isEmpty() &&
+                effectiveToolCalls.any { it.name == "ask_via_speaker" } &&
+                effectiveToolCalls.none { it.name in setOf("set_watch", "manage_schedule", "manage_semantic_watch", "notify_owner") } &&
+                effectiveToolCalls.all { tc ->
+                    val res = resultsByCallId[tc.id]?.second.orEmpty()
+                    isToolResultSucceeded(res) &&
+                        !res.startsWith("QUEUED_FOR_ADULT_APPROVAL") &&
+                        !res.startsWith("RESIDENT_REPLIED:")
+                }
+            ) {
+                turnLoopState.explicitFinish = TurnDecision.ACTED to turnLoopState.lastSpokenPrompt!!.trim()
             }
 
             // Append all tool outputs in original tool_calls order for next step & record full HarnessStepTrace
@@ -2934,7 +3012,7 @@ class ButlerHarness(
             turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
             contextBreakdown = buildTurnContextBreakdown(actuallySentMediaRefs),
             stepTraces = stepTraces.toList(),
-            decisionTrace = decisionTraceOverride,
+            decisionTrace = effectiveDecisionTrace,
         )
 
         if (finalState == EpisodeState.WATCHING) {
@@ -3384,6 +3462,7 @@ class ButlerHarness(
         val blockedVoiceRooms: MutableSet<String> = LinkedHashSet(),
         var ambientLockDenied: Boolean = false,
         var lastSpokenPrompt: String? = null,
+        var hadResidentSpeakerReply: Boolean = false,
         var emptyReplyRetried: Boolean = false,
         var consecutiveDuplicateSteps: Int = 0,
         var forceTextFinalization: Boolean = false,
@@ -3630,7 +3709,7 @@ class ButlerHarness(
                                 actionsTaken.add("scene:${triggered.name}")
                                 "SCENE_EXECUTED: ${triggered.name} (${triggered.sceneId})"
                             } catch (e: MilocoException) {
-                                "BLOCKED: ${e.message}"
+                                "BLOCKED: ${e.message}（请直接向当前住户说明该安全限制即可，切勿猜测渠道或额外调用 notify_owner）"
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -3714,6 +3793,7 @@ class ButlerHarness(
                                     recordShortDedupWindow(recentSpeechWindow, dedupHash, actionNowMs)
                                     state.routineSpokenInTurn = true
                                     state.lastSpokenPrompt = prompt
+                                    if (reply.isNotBlank()) state.hadResidentSpeakerReply = true
                                     actionsTaken.add("ask_speaker($roomId)")
                                     if (reply.isBlank()) "SPOKEN_NO_IMMEDIATE_REPLY" else "RESIDENT_REPLIED: $reply"
                                 }
@@ -5055,7 +5135,7 @@ class ButlerHarness(
                         "properties",
                         buildJsonObject {
                             put("deviceId", stringProp("设备 ID，如 light_living 或 sw_study_3gang"))
-                            put("property", stringProp("属性名，如 on / brightness / target_temp / volume / locked；多键开关全开全关传 on，单路控制传 switch_1 / switch_2 等"))
+                            put("property", stringProp("属性名，如 on / brightness / target_temp / volume / locked；多键开关全开全关传 on，单路控制传 switch_1 / switch_2 等；空调当前关机且要求打开并调温时须同时调用 on=true 与 target_temp"))
                             put(
                                 "value",
                                 buildJsonObject {
@@ -5084,7 +5164,7 @@ class ButlerHarness(
                     put(
                         "properties",
                         buildJsonObject {
-                            put("sceneId", stringProp("手动场景 ID，来自 <manual_scenes>"))
+                            put("sceneId", stringProp("手动场景 ID 或中文场景名（严格对照 <manual_scenes> 原样填写，切勿自行翻译英文 ID）"))
                             put("reason", stringProp("触发该场景的简短原因"))
                         },
                     )
