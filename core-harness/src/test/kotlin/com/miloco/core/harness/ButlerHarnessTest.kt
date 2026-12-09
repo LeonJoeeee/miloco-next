@@ -190,13 +190,13 @@ class ButlerHarnessTest {
             )
             candId = c.memoryId
         }
-        // Overheated host (40.2°C) skips Dreaming
+        // Overheated host (44.2°C) skips Dreaming
         val skippedHot = harness.dreamingJob.runIfEligible(
             localHour = 3,
             houseMode = HouseMode.SLEEP,
             isCharging = true,
             batteryPercent = 85,
-            tempCelsius = 40.2f,
+            tempCelsius = 44.2f,
             nowMs = t0 + 3 * dayMs,
         )
         assertEquals(false, skippedHot.ran)

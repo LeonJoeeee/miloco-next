@@ -231,4 +231,598 @@ class Slice2RoomEarAndAudioAuditTest {
             assertFalse(gate.meterSnapshot().active, "Pause must unconditionally reset acoustic gate buffer!")
         }
     }
+
+    @Test
+    fun `ambient audio FastQA normalizes quiet PCM, strips passive telemetry noise and stale refresh frames, and updates event summary`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val capturedContexts = ArrayList<String>()
+            val capturedAudioRms = ArrayList<Double>()
+            val capturedImageCounts = ArrayList<Int>()
+
+            // Ingest noisy cross-room IOT_TELEMETRY + a 0-block periodic refresh VISION frame before audio
+            engine.ingestEvent(
+                com.miloco.core.domain.PerceptEventInput(
+                    eventTimeMs = 10_000L,
+                    roomId = "bedroom",
+                    modality = com.miloco.core.domain.Modality.IOT_TELEMETRY,
+                    salience = com.miloco.core.domain.Salience.PASSIVE,
+                    source = "miot_cloud",
+                    summary = "米家设备状态更新 空气净化器.co2: 450 -> 453",
+                ),
+            )
+            engine.ingestEvent(
+                com.miloco.core.domain.PerceptEventInput(
+                    eventTimeMs = 11_000L,
+                    roomId = "living_room",
+                    modality = com.miloco.core.domain.Modality.VISION,
+                    salience = com.miloco.core.domain.Salience.PASSIVE,
+                    source = "cam_living",
+                    summary = "客厅画面刷新(变化区块=0/256)",
+                    payload = kotlinx.serialization.json.buildJsonObject {
+                        put("trigger_kind", kotlinx.serialization.json.JsonPrimitive("refresh"))
+                        put("changed_blocks", kotlinx.serialization.json.JsonPrimitive(0))
+                    },
+                    mediaRef = com.miloco.core.domain.MediaRef("cam_living", "frm_refresh_0", 11_000L, 0.1f),
+                ),
+            )
+
+            // Quiet far-field sine wave (~380 RMS, matching real desk phone mic!)
+            val samples = 16_000
+            val quietPcm = ByteArray(samples * 2)
+            for (i in 0 until samples) {
+                val v = (kotlin.math.sin(2.0 * Math.PI * 300.0 * i / 16_000.0) * 540.0).toInt()
+                quietPcm[i * 2] = (v and 0xFF).toByte()
+                quietPcm[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+            val rawRms = AdaptiveAcousticGate.computeRms(quietPcm)
+            assertTrue(rawRms in 300.0..450.0, "Expected quiet raw RMS, got $rawRms")
+
+            val audioEv = engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(
+                    pcm16LeBytes = quietPcm,
+                    sampleRateHz = 16_000,
+                    durationMs = 1_000L,
+                    peakRms = 540.0,
+                    meanRms = rawRms,
+                    noiseFloorRms = 200.0,
+                    triggerKind = AcousticTriggerKind.SPEECH_ACTIVITY,
+                    capturedAtMs = 12_000L,
+                ),
+                nowMs = 12_000L,
+            )
+            assertNotNull(audioEv)
+
+            val fakeExec = object : FastQaExecutor {
+                override fun isAvailable(): Boolean = true
+                override fun hardwareProfile(): NativeHardwareProfile = NativeHardwareProfile(
+                    nativeLibraryLoaded = true,
+                    activeAccelerator = "Fake-NPU",
+                    mtmdAudioReady = true,
+                    mtmdVisionReady = true,
+                )
+                override suspend fun evaluateFastQa(
+                    systemPrompt: String,
+                    contextText: String,
+                    imageJpegs: List<ByteArray>,
+                    audioPcm16k: ByteArray?,
+                    questions: List<FastQaQuestionSpec>,
+                ): FastQaEvaluationResult {
+                    capturedContexts.add(contextText)
+                    capturedImageCounts.add(imageJpegs.size)
+                    audioPcm16k?.let { capturedAudioRms.add(AdaptiveAcousticGate.computeRms(it)) }
+                    return FastQaEvaluationResult(
+                        ok = true,
+                        cacheEpochId = 99L,
+                        kvRollbackOk = true,
+                        answers = mapOf(
+                            "p_need_react" to yn(0.08f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.05f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.02f),
+                        ),
+                    )
+                }
+                override suspend fun completeFromCached(
+                    expectedCacheEpochId: Long,
+                    continuationPrompt: String,
+                    maxTokens: Int,
+                    useMtp: Boolean,
+                ): CachedCompletionResult? = null
+                override suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse? = null
+            }
+
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = object : InferenceBackend {
+                    override val backendName: String = "local:test"
+                    override val supportsVision: Boolean = false
+                    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse =
+                        ChatCompletionResponse(modelUsed = backendName, content = "ok")
+                },
+                frameBytesLookup = { byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()) },
+                fastQaRouter = FastQaDecisionRouter(fakeExec),
+            )
+
+            val trace = harness.processFastQaCycle(nowMs = 12_500L)
+            assertNotNull(trace)
+            assertEquals(DecisionRoute.SILENT_NO_OP, trace.route)
+            assertEquals(0, capturedImageCounts.single(), "0-block refresh frame must not be attached to audio FastQA!")
+            assertTrue(capturedAudioRms.single() > rawRms * 3.0, "Quiet far-field audio must be normalized before FastQA, got ${capturedAudioRms.single()} vs raw $rawRms")
+            assertFalse("IOT_TELEMETRY" in capturedContexts.single(), "Passive telemetry jitter must be filtered out of audio FastQA context")
+            assertFalse("待多模态 FastQA 判别" in capturedContexts.single(), "Pending placeholder must be filtered out of audio FastQA context")
+            assertTrue("客厅" in capturedContexts.single(), "Room name must stay in audio FastQA context")
+
+            val updatedAudioEv = engine.recentEvents(10).first { it.ingestSeq == audioEv.ingestSeq }
+            assertFalse("待多模态 FastQA 判别" in updatedAudioEv.summary, "Audio event summary must be annotated after FastQA: ${updatedAudioEv.summary}")
+            assertTrue("静默忽略" in updatedAudioEv.summary, "Expected annotated verdict in summary: ${updatedAudioEv.summary}")
+        }
+    }
+
+    @Test
+    fun `background vision cache_epoch_mismatch never leaks internal context into chat userPrompt and filters already-handled audio`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val seenContexts = ArrayList<String>()
+            var askButlerLlmCalled = false
+
+            // Simulate an already-evaluated audio event followed by a concurrent VISION_FRAME
+            val audioEv = engine.ingestEvent(
+                com.miloco.core.domain.PerceptEventInput(
+                    eventTimeMs = 10_000L,
+                    roomId = "living_room",
+                    modality = com.miloco.core.domain.Modality.AUDIO,
+                    salience = com.miloco.core.domain.Salience.URGENT,
+                    source = "android_host_mic",
+                    summary = "房间环境人声片段（2400ms · FastQA 命中唤醒 · 转交管家处理 (p=0.97)）",
+                ),
+            )
+            assertNotNull(audioEv)
+            engine.ingestEvent(
+                com.miloco.core.domain.PerceptEventInput(
+                    eventTimeMs = 11_000L,
+                    roomId = "living_room",
+                    modality = com.miloco.core.domain.Modality.VISION,
+                    salience = com.miloco.core.domain.Salience.URGENT,
+                    source = "cam_living",
+                    summary = "客厅画面出现明显动态变化(变化区块=16/256)",
+                    mediaRef = com.miloco.core.domain.MediaRef("cam_living", "frm_vis_1", 11_000L, 0.8f),
+                ),
+            )
+
+            val fakeExec = object : FastQaExecutor {
+                override fun isAvailable(): Boolean = true
+                override fun hardwareProfile(): NativeHardwareProfile = NativeHardwareProfile(
+                    nativeLibraryLoaded = true,
+                    activeAccelerator = "Fake-NPU",
+                    mtmdAudioReady = true,
+                    mtmdVisionReady = true,
+                )
+                override suspend fun evaluateFastQa(
+                    systemPrompt: String,
+                    contextText: String,
+                    imageJpegs: List<ByteArray>,
+                    audioPcm16k: ByteArray?,
+                    questions: List<FastQaQuestionSpec>,
+                ): FastQaEvaluationResult {
+                    seenContexts.add(contextText)
+                    return FastQaEvaluationResult(
+                        ok = true,
+                        cacheEpochId = 50L,
+                        kvRollbackOk = true,
+                        answers = mapOf(
+                            "p_need_react" to yn(0.60f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.02f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.05f),
+                        ),
+                    )
+                }
+                override suspend fun completeFromCached(
+                    expectedCacheEpochId: Long,
+                    continuationPrompt: String,
+                    maxTokens: Int,
+                    useMtp: Boolean,
+                ): CachedCompletionResult = CachedCompletionResult(
+                    ok = false,
+                    error = "cache_epoch_mismatch",
+                )
+                override suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse? = null
+            }
+
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = object : InferenceBackend {
+                    override val backendName: String = "local:test"
+                    override val supportsVision: Boolean = false
+                    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                        askButlerLlmCalled = true
+                        return ChatCompletionResponse(modelUsed = backendName, content = "should-not-be-called")
+                    }
+                },
+                frameBytesLookup = { byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()) },
+                fastQaRouter = FastQaDecisionRouter(fakeExec),
+            )
+
+            val trace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 11_500L)
+            assertNotNull(trace)
+            assertFalse("FastQA 命中唤醒" in seenContexts.single(), "Already-dispatched audio must be filtered out of subsequent VISION_FRAME FastQA context!")
+            assertFalse(askButlerLlmCalled, "Non-audio cache_epoch_mismatch MUST NOT fall back into askButler with raw internal context!")
+            assertTrue(store.listRecentChatEpisodes(10).isEmpty(), "No bogus chat episode with internal event log userPrompt may be created!")
+        }
+    }
+
+    @Test
+    fun `audio FastQA stays available during THROTTLED and replaces Step-2 meta-audit prose with spoken reply`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            engine.updateBatteryThermalState(45.2f, charging = true) // THROTTLED
+
+            var fastQaEvaluations = 0
+            val fakeExec = object : FastQaExecutor {
+                override fun isAvailable(): Boolean = engine.currentThermalStage() == ThermalStage.NORMAL
+                override fun isAvailableForAudio(): Boolean = engine.currentThermalStage() != ThermalStage.CRITICAL
+                override fun hardwareProfile(): NativeHardwareProfile = NativeHardwareProfile(
+                    nativeLibraryLoaded = true,
+                    activeAccelerator = "Hexagon NPU",
+                    mtmdVisionReady = true,
+                    mtmdAudioReady = true,
+                )
+                override suspend fun evaluateFastQa(
+                    systemPrompt: String,
+                    contextText: String,
+                    imageJpegs: List<ByteArray>,
+                    audioPcm16k: ByteArray?,
+                    questions: List<FastQaQuestionSpec>,
+                ): FastQaEvaluationResult {
+                    fastQaEvaluations += 1
+                    return FastQaEvaluationResult(
+                        ok = true,
+                        cacheEpochId = 99L,
+                        kvRollbackOk = true,
+                        answers = mapOf(
+                            "p_need_react" to yn(0.95f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.05f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.05f),
+                            "p_need_vision" to yn(0.05f),
+                        ),
+                    )
+                }
+                override suspend fun completeFromCached(
+                    expectedCacheEpochId: Long,
+                    continuationPrompt: String,
+                    maxTokens: Int,
+                    useMtp: Boolean,
+                ): CachedCompletionResult = CachedCompletionResult(ok = true, text = "用户询问客厅温度。")
+                override suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse? = null
+            }
+
+            val router = FastQaDecisionRouter(fakeExec)
+            // 1. Background non-audio input is paused during THROTTLED
+            val bgOutcome = router.evaluateAndRoute(
+                FastQaInputBundle(contextText = "例行传感更新", roomId = "living_room", sourceChannel = "VISION_FRAME"),
+            )
+            assertEquals(DecisionRoute.SILENT_NO_OP, bgOutcome.trace.route)
+            assertEquals(0, fastQaEvaluations)
+
+            // 2. Audio input is allowed during THROTTLED and replaces Step-2 meta-audit prose with spoken reply!
+            var step = 0
+            val llmBackend = object : InferenceBackend {
+                override val backendName: String = "local:gemma-4"
+                override val supportsVision: Boolean = false
+                override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                    step += 1
+                    return if (step == 1) {
+                        ChatCompletionResponse(
+                            modelUsed = backendName,
+                            content = "",
+                            toolCalls = listOf(
+                                com.miloco.core.domain.ChatToolCall(
+                                    id = "tc_speak",
+                                    name = "ask_via_speaker",
+                                    argumentsJson = """{"roomId":"living_room","shortPrompt":"客厅现在的温度是 26 度，湿度是 58%。"}""",
+                                ),
+                            ),
+                        )
+                    } else {
+                        ChatCompletionResponse(
+                            modelUsed = backendName,
+                            content = "已向住户汇报客厅的当前温度和湿度。",
+                            toolCalls = emptyList(),
+                        )
+                    }
+                }
+            }
+
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = llmBackend,
+                speakerAskHandler = { _, _ -> "" },
+                fastQaRouter = router,
+            )
+
+            val spokenPcm = ByteArray(16_000) { i -> if (i % 2 == 0) 0 else 4 }
+            engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(
+                    pcm16LeBytes = spokenPcm,
+                    sampleRateHz = 16_000,
+                    durationMs = 500L,
+                    peakRms = 1024.0,
+                    meanRms = 800.0,
+                    noiseFloorRms = 120.0,
+                    triggerKind = AcousticTriggerKind.SPEECH_ACTIVITY,
+                    capturedAtMs = 20_000L,
+                ),
+                nowMs = 20_000L,
+            )
+
+            val trace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 20_500L)
+            assertNotNull(trace)
+            assertEquals(1, fastQaEvaluations, "Audio FastQA must still run during THROTTLED!")
+            val episodes = store.listRecentChatEpisodes(5)
+            assertEquals(1, episodes.size)
+            assertEquals(
+                "客厅现在的温度是 26 度，湿度是 58%。",
+                episodes.single().auditSummary,
+                "Chat episode auditSummary must show the real spoken answer rather than meta-audit prose!",
+            )
+        }
+    }
+
+    @Test
+    fun `audio FastQA never pre-attaches motion frames, preserves pNeedReact across on-demand vision pull, and skips vision on silent chatter`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val passImageCounts = ArrayList<Int>()
+            val passContexts = ArrayList<String>()
+            var snapshotPulls = 0
+            var evalMode = "active_cmd"
+
+            // Recent non-refresh motion frame (21 changed blocks, 1s before audio!)
+            engine.ingestEvent(
+                com.miloco.core.domain.PerceptEventInput(
+                    eventTimeMs = 10_000L,
+                    roomId = "living_room",
+                    modality = com.miloco.core.domain.Modality.VISION,
+                    salience = com.miloco.core.domain.Salience.URGENT,
+                    source = "cam_living",
+                    summary = "客厅画面出现明显动态变化(变化区块=21/256)",
+                    payload = kotlinx.serialization.json.buildJsonObject {
+                        put("trigger_kind", kotlinx.serialization.json.JsonPrimitive("motion"))
+                        put("changed_blocks", kotlinx.serialization.json.JsonPrimitive(21))
+                    },
+                    mediaRef = com.miloco.core.domain.MediaRef("cam_living", "frm_motion_21", 10_000L, 0.9f),
+                ),
+            )
+
+            val fakeExec = object : FastQaExecutor {
+                override fun isAvailable(): Boolean = true
+                override fun hardwareProfile(): NativeHardwareProfile = NativeHardwareProfile(
+                    nativeLibraryLoaded = true,
+                    activeAccelerator = "Fake-CUDA",
+                    mtmdAudioReady = true,
+                    mtmdVisionReady = true,
+                )
+                override suspend fun evaluateFastQa(
+                    systemPrompt: String,
+                    contextText: String,
+                    imageJpegs: List<ByteArray>,
+                    audioPcm16k: ByteArray?,
+                    questions: List<FastQaQuestionSpec>,
+                ): FastQaEvaluationResult {
+                    passImageCounts.add(imageJpegs.size)
+                    passContexts.add(contextText)
+                    val ans = when {
+                        evalMode == "active_cmd" && imageJpegs.isEmpty() -> mapOf(
+                            "p_need_react" to yn(0.97f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.05f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.02f),
+                            "p_need_vision" to yn(0.75f),
+                        )
+                        evalMode == "active_cmd" && imageJpegs.isNotEmpty() -> mapOf(
+                            // Simulate Gemma 4 E4B visual token dilution in Pass 2!
+                            "p_need_react" to yn(0.07f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.05f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.02f),
+                            "people_count" to FastQaAnswer("1", 0.9f, mapOf("0" to 0.05f, "1" to 0.90f)),
+                            "p_sleeping" to yn(0.02f),
+                            "p_ok_to_voice_interrupt" to yn(0.05f),
+                        )
+                        else -> mapOf(
+                            // Benign background chatter with noisy p_need_vision=0.73 -> MUST NOT pull camera!
+                            "p_need_react" to yn(0.04f),
+                            "p_danger" to yn(0.01f),
+                            "p_memorize" to yn(0.05f),
+                            "p_sensitive" to yn(0.01f),
+                            "p_need_cloud" to yn(0.01f),
+                            "p_need_vision" to yn(0.73f),
+                        )
+                    }
+                    return FastQaEvaluationResult(ok = true, cacheEpochId = passImageCounts.size.toLong(), kvRollbackOk = true, answers = ans)
+                }
+                override suspend fun completeFromCached(
+                    expectedCacheEpochId: Long,
+                    continuationPrompt: String,
+                    maxTokens: Int,
+                    useMtp: Boolean,
+                ): CachedCompletionResult = CachedCompletionResult(ok = true, text = "用户要求关闭客厅灯。")
+                override suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse? = null
+            }
+
+            val spoken = ArrayList<String>()
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = object : InferenceBackend {
+                    override val backendName: String = "cloud-probe"
+                    override val supportsVision: Boolean = false
+                    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse =
+                        ChatCompletionResponse(modelUsed = backendName, content = "ok")
+                },
+                cameraSource = object : com.miloco.core.domain.CameraSource {
+                    override val sourceName: String = "fake-cam"
+                    override suspend fun captureSnapshot(cameraId: String): ByteArray {
+                        snapshotPulls += 1
+                        return byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+                    }
+                },
+                frameBytesLookup = { byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()) },
+                voiceReplySpeakerHandler = { r, txt ->
+                    spoken.add("$r:$txt")
+                    SpeakerSpeakResult(spoken = true, actualRoomId = r, speakerId = "spk_$r")
+                },
+                fastQaRouter = FastQaDecisionRouter(fakeExec),
+            )
+
+            val pcm = ByteArray(16_000) { i -> if (i % 2 == 0) 0 else 5 }
+            engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(pcm, 16_000, 500L, 1200.0, 900.0, 150.0, AcousticTriggerKind.SPEECH_ACTIVITY, 11_000L),
+                nowMs = 11_000L,
+            )
+            val activeTrace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 11_100L)
+            assertNotNull(activeTrace)
+            assertEquals(listOf(0, 1), passImageCounts, "Pass 1 must stay audio-only (0 images) even with fresh 21-block motion frame; Pass 2 pulls 1 frame on demand!")
+            assertFalse("| VISION |" in passContexts.first(), "Passive/motion VISION text lines must be stripped from audio Pass 1 context!")
+            assertEquals(1, snapshotPulls)
+            assertEquals(DecisionRoute.LOCAL_SHARED_KV, activeTrace.route, "Pass-2 visual dilution MUST NEVER downgrade Pass-1 acoustic pNeedReact=0.97!")
+            assertTrue(activeTrace.vector.pNeedReact >= 0.95f)
+            assertTrue(spoken.isNotEmpty(), "Direct spoken query in busy room (pOkToVoiceInterrupt=0.05, isSleeping=false) MUST NOT be muted!")
+
+            // Case 2: Silent chatter with high p_need_vision must NOT waste a camera pull
+            evalMode = "silent_chatter"
+            passImageCounts.clear()
+            engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(pcm, 16_000, 500L, 1200.0, 900.0, 150.0, AcousticTriggerKind.SPEECH_ACTIVITY, 20_000L),
+                nowMs = 20_000L,
+            )
+            val silentTrace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 20_100L)
+            assertNotNull(silentTrace)
+            assertEquals(DecisionRoute.SILENT_NO_OP, silentTrace.route)
+            assertEquals(listOf(0), passImageCounts, "Benign silent chatter must NOT trigger a 2nd vision pass!")
+            assertEquals(1, snapshotPulls, "Camera must not be pulled on benign silent chatter!")
+        }
+    }
+
+    @Test
+    fun `finish_turn promotes NO_OP to ACTED after ask_via_speaker and replaces meta-audit prose with spoken reply`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            var step = 0
+            val harness = ButlerHarness(
+                engine = engine,
+                llmBackend = object : InferenceBackend {
+                    override val backendName: String = "local:gemma-4"
+                    override val supportsVision: Boolean = false
+                    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                        step += 1
+                        return if (step == 1) {
+                            ChatCompletionResponse(
+                                modelUsed = backendName,
+                                content = "",
+                                toolCalls = listOf(
+                                    com.miloco.core.domain.ChatToolCall(
+                                        id = "tc1",
+                                        name = "ask_via_speaker",
+                                        argumentsJson = """{"roomId":"living_room","shortPrompt":"书房现在温度 27.5 度，湿度 62%。"}""",
+                                    ),
+                                ),
+                            )
+                        } else {
+                            ChatCompletionResponse(
+                                modelUsed = backendName,
+                                content = "已向住户播报书房温度和湿度。",
+                                toolCalls = listOf(
+                                    com.miloco.core.domain.ChatToolCall(
+                                        id = "tc2",
+                                        name = "finish_turn",
+                                        argumentsJson = """{"decision":"NO_OP","auditSummary":"已向住户汇报书房温湿度。"}""",
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                },
+                speakerAskHandler = { _, _ -> "" },
+            )
+
+            val ep = harness.askButler(
+                userRequest = "用户询问书房温度。",
+                callerRole = MemberRole.MEMBER,
+                inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
+                sourceRoomId = "living_room",
+                nowMs = 10_000L,
+            )
+            assertEquals(com.miloco.core.domain.TurnDecision.ACTED, ep.decision, "Spoken turn must be recorded as ACTED, not NO_OP!")
+            assertEquals("书房现在温度 27.5 度，湿度 62%。", ep.auditSummary, "Meta-audit prose + finish_turn summary must be replaced by actual spoken prompt!")
+        }
+    }
+
+    @Test
+    fun `expired or CRITICAL-discarded audio events are annotated cleanly instead of staying stuck on pending`() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val pcm = ByteArray(16_000) { i -> if (i % 2 == 0) 0 else 4 }
+
+            val ev1 = engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(pcm, 16_000, 500L, 1000.0, 800.0, 120.0, AcousticTriggerKind.SPEECH_ACTIVITY, 10_000L),
+                nowMs = 10_000L,
+            )!!
+            // Advance beyond 90s TTL: calling hasPendingInMemoryAudio() FIRST must NOT silently drop without annotating;
+            // pruneExpiredInMemoryAudioAndAnnotate() must still annotate the SQLite row cleanly!
+            val expiredNow = 10_000L + MilocoEngine.IN_MEMORY_AUDIO_TTL_MS + 5_000L
+            assertFalse(engine.hasPendingInMemoryAudio(nowMs = expiredNow))
+            assertEquals(1, engine.pruneExpiredInMemoryAudioAndAnnotate(nowMs = expiredNow))
+            val expiredRow = engine.recentEvents(10).first { it.ingestSeq == ev1.ingestSeq }
+            assertFalse("待多模态 FastQA 判别" in expiredRow.summary, "Expired audio event must not stay stuck on pending: ${expiredRow.summary}")
+            assertTrue("过期丢弃" in expiredRow.summary, "Expected expiry reason in summary: ${expiredRow.summary}")
+
+            // Urgent sensor/system alert lines MUST survive audio context filtering while passive telemetry jitter is stripped
+            val filtered = FastQaDecisionRouter.buildAnnotatedContextText(
+                rawContext = """
+                    当前家居模式: HOME | 房间: 书房
+                    - [seq=10 | IOT_TELEMETRY | 书房] 温度 26.1°C
+                    - [seq=11 | IOT_TELEMETRY | 书房] 书房 CO2 浓度超标告警 (1850 ppm)
+                    - [seq=12 | SYSTEM | 书房] 温度异常骤升警报
+                    - [seq=13 | VISION | 书房] 书房画面出现明显动态变化(变化区块=21/256)
+                """.trimIndent(),
+                sceneImageCount = 0,
+                memberRefs = emptyList(),
+                hasAudio = true,
+                isDirectUser = false,
+                roomLabel = "书房",
+            )
+            assertFalse("26.1°C" in filtered, "Passive telemetry jitter should be stripped: $filtered")
+            assertFalse("变化区块=21" in filtered, "Non-alert vision motion line should be stripped: $filtered")
+            assertTrue("CO2 浓度超标告警" in filtered, "Urgent CO2 alert must be preserved: $filtered")
+            assertTrue("温度异常骤升警报" in filtered, "Urgent system alert must be preserved: $filtered")
+
+            val ev2 = engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(pcm, 16_000, 500L, 1000.0, 800.0, 120.0, AcousticTriggerKind.SPEECH_ACTIVITY, 200_000L),
+                nowMs = 200_000L,
+            )!!
+            val drainedSeq = engine.discardPendingInMemoryAudio("高温保护暂停 FastQA 判别", nowMs = 201_000L)
+            assertEquals(ev2.ingestSeq, drainedSeq)
+            val critRow = engine.recentEvents(10).first { it.ingestSeq == ev2.ingestSeq }
+            assertTrue("高温保护暂停" in critRow.summary, "CRITICAL-discarded audio must be annotated cleanly: ${critRow.summary}")
+        }
+    }
 }

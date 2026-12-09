@@ -140,7 +140,7 @@ fun main(args: Array<String>) = runBlocking {
         }
     }
     val fastQaRouter: FastQaDecisionRouter? = localNativeEngine?.let { eng ->
-        FastQaDecisionRouter(DirectFastQaExecutor(eng))
+        FastQaDecisionRouter(DirectFastQaExecutor(eng, thermalStageProvider = { engine.currentThermalStage() }))
     }
 
     // Restore persisted AI settings (defaulting to gpt-6.1-terra + auto reasoning effort)
@@ -367,20 +367,32 @@ fun main(args: Array<String>) = runBlocking {
         keyframeDiskCache = keyframeCache,
         frameBytesLookup = { ref -> keyframeCache.readKeyframe(ref.cameraId, ref.frameId) },
         speakerAskHandler = { roomId, text ->
+            // Pre-mute during MIoT RPC so speaker playback starting before HTTP return cannot leak into room mic;
+            // release the pre-mute immediately if no speaker actually spoke so the room mic is never deafened.
+            val hostWasMuted = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+            hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = roomId, openFollowUpWindow = false)
             val res = engine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, strictRoomMatch = false)
             if (res.spoken) {
+                if (!hostWasMuted && res.actualRoomId != null && res.actualRoomId != roomId) {
+                    hostAcousticGate.echoGuard.clearMute(roomId)
+                }
                 cameraHub.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
                 hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
                 ""
             } else {
+                if (!hostWasMuted) hostAcousticGate.echoGuard.clearMute(roomId)
                 null
             }
         },
         voiceReplySpeakerHandler = { roomId, text ->
+            val hostWasMuted = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+            hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = roomId, openFollowUpWindow = false)
             val res = engine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, strictRoomMatch = true)
             if (res.spoken) {
                 cameraHub.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
                 hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
+            } else if (!hostWasMuted) {
+                hostAcousticGate.echoGuard.clearMute(roomId)
             }
             res
         },
@@ -394,6 +406,9 @@ fun main(args: Array<String>) = runBlocking {
         defaultReasoningEffortProvider = { effortRef.get() },
         hasActiveClientsProvider = { activeWsCount.get() > 0 },
         fastQaRouter = fastQaRouter,
+        localVisionDescriber = fastQaRouter?.let { r ->
+            { jpg, label, q -> r.describeLocalImage(jpegBytes = jpg, cameraLabel = label, userQuestion = q) }
+        },
         echoGuardProvider = { hostAcousticGate.echoGuard },
     )
 

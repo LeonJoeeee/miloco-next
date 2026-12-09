@@ -3,6 +3,7 @@ package com.miloco.app.service
 import android.app.Service
 import android.content.Intent
 import android.net.LocalServerSocket
+import android.os.Binder
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
@@ -10,9 +11,13 @@ import com.miloco.app.inference.AndroidNativeInferenceEngine
 import com.miloco.core.domain.ThermalStage
 import com.miloco.core.inference.InferenceWorkerDispatcher
 import com.miloco.core.inference.IsolatedInferenceProtocol
+import com.miloco.core.inference.IsolatedInferenceRequest
+import com.miloco.core.inference.IsolatedOpKind
 import com.miloco.core.inference.NativeAcceleratorPreference
 import com.miloco.core.inference.OnDemandModelPackManager
 import java.io.File
+import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Isolated `:inference` worker process service (`android:process=":inference"`).
@@ -30,10 +36,13 @@ import kotlinx.coroutines.launch
  */
 class InferenceWorkerService : Service() {
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceBinder = Binder()
     private var acceptJob: Job? = null
     private var serverSocket: LocalServerSocket? = null
     private var boundSocketName: String? = null
     private var nativeEngine: AndroidNativeInferenceEngine? = null
+    @Volatile
+    private var preloadReady: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { complete(Unit) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val socketName = intent?.getStringExtra(EXTRA_SOCKET_NAME)?.trim().orEmpty()
@@ -90,21 +99,28 @@ class InferenceWorkerService : Service() {
         val myUid = Process.myUid()
 
         // Start the accept loop FIRST so incoming PING/IPC calls never block in the kernel backlog during
-        // multi-GB cold GGUF loading; run startup preload in a sibling coroutine (serialized by C++ `g_state.mu`).
+        // multi-GB cold GGUF loading; run startup preload in a sibling coroutine and gate inference ops on
+        // `preloadReady` so requests arriving right after startup/respawn never race into `model_not_loaded`!
+        val currentPreload = CompletableDeferred<Unit>()
+        preloadReady = currentPreload
         acceptJob = workerScope.launch {
             launch {
-                val verifiedPacks = runCatching { packManager.listVerifiedPacks() }.getOrDefault(emptyList())
-                if (verifiedPacks.isNotEmpty() && isActive) {
-                    runCatching {
-                        hook.reloadVerifiedModels(
-                            packs = verifiedPacks,
-                            thermalStage = ThermalStage.NORMAL,
-                            acceleratorPreference = accelPref,
-                            preferredLocalPackId = preferredPackId,
-                        )
-                    }.onFailure { err ->
-                        Log.w(TAG, "Deferred eager model preload on worker startup: ${err.message}")
+                try {
+                    val verifiedPacks = runCatching { packManager.listVerifiedPacks() }.getOrDefault(emptyList())
+                    if (verifiedPacks.isNotEmpty() && isActive) {
+                        runCatching {
+                            hook.reloadVerifiedModels(
+                                packs = verifiedPacks,
+                                thermalStage = ThermalStage.NORMAL,
+                                acceleratorPreference = accelPref,
+                                preferredLocalPackId = preferredPackId,
+                            )
+                        }.onFailure { err ->
+                            Log.w(TAG, "Deferred eager model preload on worker startup: ${err.message}")
+                        }
                     }
+                } finally {
+                    currentPreload.complete(Unit)
                 }
             }
             while (isActive) {
@@ -123,6 +139,15 @@ class InferenceWorkerService : Service() {
                         }
                         val reqFrame = runCatching { IsolatedInferenceProtocol.readFrame(sock.inputStream) }.getOrNull()
                             ?: return@use
+                        val parsedOp = runCatching {
+                            IsolatedInferenceProtocol.json.decodeFromString(
+                                IsolatedInferenceRequest.serializer(),
+                                String(reqFrame, StandardCharsets.UTF_8),
+                            ).op
+                        }.getOrNull()
+                        if (parsedOp != null && parsedOp != IsolatedOpKind.PING && parsedOp != IsolatedOpKind.RELOAD_MODELS) {
+                            withTimeoutOrNull(45_000L) { currentPreload.await() }
+                        }
                         val respFrame = dispatcher.handleFrameBytes(reqFrame)
                         runCatching { IsolatedInferenceProtocol.writeFrame(sock.outputStream, respFrame) }
                     }
@@ -159,7 +184,7 @@ class InferenceWorkerService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = serviceBinder
 
     companion object {
         private const val TAG = "MilocoInferenceWorker"

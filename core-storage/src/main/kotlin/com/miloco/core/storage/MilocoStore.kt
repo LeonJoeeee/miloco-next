@@ -542,6 +542,16 @@ class MilocoStore private constructor(
         appendEventRaw(input, ingestedAtMs)
     }
 
+    suspend fun updateEventSummary(ingestSeq: Long, summary: String): Boolean = dbMutex.withLock {
+        if (ingestSeq <= 0L || summary.isBlank()) return@withLock false
+        connection.prepare("UPDATE events SET summary = ? WHERE ingest_seq = ?").use { stmt ->
+            stmt.bindText(1, summary)
+            stmt.bindLong(2, ingestSeq)
+            stmt.step()
+        }
+        true
+    }
+
     private fun appendEventRaw(input: PerceptEventInput, ingestedAtMs: Long): PerceptEvent {
         val payloadJson = json.encodeToString(JsonObject.serializer(), input.payload)
         val mediaJson = input.mediaRef?.let { json.encodeToString(MediaRef.serializer(), it) }

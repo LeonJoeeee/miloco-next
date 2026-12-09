@@ -99,6 +99,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -315,6 +316,8 @@ class ButlerHarness(
 
     fun isFastQaAvailable(): Boolean = fastQaRouter?.isAvailable() == true
 
+    fun isFastQaAvailableForAudio(): Boolean = fastQaRouter?.isAvailableForAudio() == true
+
     fun fastQaHardwareProfile(): com.miloco.core.inference.NativeHardwareProfile? =
         fastQaRouter?.hardwareProfile()
 
@@ -501,11 +504,59 @@ class ButlerHarness(
         // Avoid double-gating: when fastQaRouter is attached, bypass legacy gateModel pre-advancing gateSeq before FastQA!
         val effectiveSchedulerGate = if (fastQaRouter != null) null else gateModel
         val schedJob = engine.launchScheduler(scope = this, gateModel = effectiveSchedulerGate) { reason ->
-            if (fastQaRouter != null && fastQaRouter.isAvailable() && reason !is WakeReason.SafetyAlert) {
-                processFastQaCycle(nowMs = System.currentTimeMillis())
-            } else if (reason is WakeReason.PeriodicTick && fastQaRouter != null && gateModel != null) {
-                val decision = engine.runGatePass(gateModel)
-                if (decision.shouldWakeButler) {
+            if (fastQaRouter != null && reason !is WakeReason.SafetyAlert) {
+                engine.pruneExpiredInMemoryAudioAndAnnotate()
+                val stage = engine.currentThermalStage()
+                val hasPendingAudio = engine.hasPendingInMemoryAudio()
+                if (stage == ThermalStage.CRITICAL) {
+                    // Overheat protection (>46°C): never fall through to background `runWakeTurn`!
+                    // Annotate & discard pending volatile PCM cleanly so EARS never stays stuck on "待判别".
+                    if (hasPendingAudio) {
+                        val drainedMaxSeq = engine.discardPendingInMemoryAudio("高温保护暂停 FastQA 判别")
+                        if (drainedMaxSeq != null) {
+                            engine.commitGateOnlyCursor(drainedMaxSeq)
+                        }
+                    }
+                    return@launchScheduler
+                }
+                var ready = if (hasPendingAudio) fastQaRouter.isAvailableForAudio() else fastQaRouter.isAvailable()
+                if (!ready && hasPendingAudio) {
+                    // Wait cleanly for `:inference` worker cold-load/respawn (bounded wall-clock 15s) instead of
+                    // swallowing live volatile PCM audio with a text-only System-2 fallback turn!
+                    val deadlineMs = System.currentTimeMillis() + 15_000L
+                    while (!ready && System.currentTimeMillis() < deadlineMs && engine.hasPendingInMemoryAudio()) {
+                        val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+                        ready = withTimeoutOrNull(remainingMs) {
+                            fastQaRouter.executor.refreshAvailability(allowThrottled = true)
+                        } == true
+                        if (ready) break
+                        val sleepMs = (deadlineMs - System.currentTimeMillis()).coerceAtMost(1_000L)
+                        if (sleepMs > 0L) delay(sleepMs)
+                    }
+                } else if (!ready && stage == ThermalStage.NORMAL) {
+                    ready = fastQaRouter.executor.refreshAvailability(allowThrottled = false)
+                }
+                val isLocalPrimary = llmBackend.backendName.startsWith("isolated-local") ||
+                    llmBackend.backendName.startsWith("local:")
+                if (ready) {
+                    processFastQaCycle(nowMs = System.currentTimeMillis())
+                } else if (hasPendingAudio) {
+                    // Worker still unavailable after bounded wait: discard only on CRITICAL thermal state;
+                    // otherwise retain fresh volatile PCM within its 90s privacy TTL (annotated on expiry if unhandled).
+                    if (engine.currentThermalStage() == ThermalStage.CRITICAL) {
+                        val drainedMaxSeq = engine.discardPendingInMemoryAudio("高温保护暂停 FastQA 判别")
+                        if (drainedMaxSeq != null) engine.commitGateOnlyCursor(drainedMaxSeq)
+                    }
+                } else if (stage == ThermalStage.THROTTLED) {
+                    // Background non-audio vision/IoT wakes stay paused during THROTTLED without spamming NO_OP episodes.
+                } else if (isLocalPrimary) {
+                    // Local primary model is still cold-loading on startup: skip premature text-only boot episode!
+                } else if (reason is WakeReason.PeriodicTick && gateModel != null) {
+                    val decision = engine.runGatePass(gateModel)
+                    if (decision.shouldWakeButler) {
+                        runWakeTurn(reason)
+                    }
+                } else {
                     runWakeTurn(reason)
                 }
             } else {
@@ -576,7 +627,7 @@ class ButlerHarness(
                             .firstOrNull { it.id == media.cameraId }?.name ?: media.cameraId
                         extraCaption = runCatching {
                             if (localDesc != null) {
-                                localDesc(bytes, camLabel, null)
+                                withFastQaLock { localDesc(bytes, camLabel, null) }
                             } else {
                                 withFastQaLock { router?.describeLocalImage(bytes, camLabel) }
                             }
@@ -1173,25 +1224,31 @@ class ButlerHarness(
         }
 
         val world = engine.worldSummary()
-        val roomId = roomIdHint
-            ?: bundle.latestAudioRoomId
+        val roomId = bundle.latestAudioRoomId
+            ?: roomIdHint
             ?: bundle.events.lastOrNull { !it.roomId.isNullOrBlank() }?.roomId
             ?: "living_room"
-        val roomCameras = world.topology.cameras.filter {
+        val primaryRoomCameras = world.topology.cameras.filter {
             it.enabled && it.primaryRoom == roomId && !engine.isCameraShutterClosed(it.id)
         }
-        val roomCameraIds = world.topology.cameras
-            .filter {
-                it.enabled && !engine.isCameraShutterClosed(it.id) &&
-                    (it.primaryRoom == roomId || roomId in it.visibleRooms)
-            }
-            .map { it.id }
-            .toSet()
+        val visibleRoomCameras = world.topology.cameras.filter {
+            it.enabled && it.primaryRoom != roomId && roomId in it.visibleRooms && !engine.isCameraShutterClosed(it.id)
+        }
+        val roomCameras = primaryRoomCameras + visibleRoomCameras
+        val roomCameraIds = roomCameras.map { it.id }.toSet()
         val roomHasCamera = roomCameras.isNotEmpty()
         // Restrict keyframes STRICTLY to enabled cameras covering `roomId` so rooms without a covering
         // camera never borrow another room's frame and misattribute sleeping/occupancy LivingSituationState!
-        val roomFrameRefs = bundle.keyframeRefs
-            .filter { ref -> roomCameraIds.isNotEmpty() && ref.cameraId in roomCameraIds }
+        // When evaluating an ambient audio clip, keep Pass-1 strictly audio-first (no pre-attached camera JPEGs):
+        // empirical Gemma 4 E4B benchmarks show 264 visual tokens dilute 52 audio tokens and collapse `p_need_react`
+        // from ~0.97 down to ~0.07..0.20; FastQA Pass-2 still pulls a live frame on demand whenever `p_need_vision`
+        // or `p_danger` requires visual context (while preserving Pass-1's acoustic wake/danger scores).
+        val hasPendingAudioPcm = (bundle.latestAudioPcm16Le?.size ?: 0) >= 2
+        val roomFrameRefs = if (hasPendingAudioPcm) {
+            emptyList()
+        } else {
+            bundle.keyframeRefs.filter { ref -> roomCameraIds.isNotEmpty() && ref.cameraId in roomCameraIds }
+        }
         val latestFrameCapturedAtMs = roomFrameRefs.maxOfOrNull { it.capturedAtMs }
         val roomImages = roomFrameRefs
             .mapNotNull { ref ->
@@ -1226,6 +1283,7 @@ class ButlerHarness(
             input = FastQaInputBundle(
                 contextText = bundle.renderedContextText,
                 roomId = roomId,
+                roomName = world.topology.roomName(roomId),
                 sourceChannel = sourceChannel,
                 imageJpegs = roomImages,
                 memberReferences = memberRefs,
@@ -1241,6 +1299,8 @@ class ButlerHarness(
                 { rId ->
                     val cam = world.topology.cameras.firstOrNull {
                         it.enabled && (rId == null || it.primaryRoom == rId) && !engine.isCameraShutterClosed(it.id)
+                    } ?: world.topology.cameras.firstOrNull {
+                        it.enabled && rId != null && rId in it.visibleRooms && !engine.isCameraShutterClosed(it.id)
                     } ?: roomCameras.firstOrNull()
                     cam?.let { runCatching { camSource.captureSnapshot(it.id) }.getOrNull() }
                 }
@@ -1266,7 +1326,39 @@ class ButlerHarness(
         // If FastQA inference failed on a background event, do NOT consume volatile PCM or commit gateSeq
         // as a quiet observation — retain the evidence within its privacy TTL for bounded retry!
         if (outcome.inferenceFailed && trace.route == DecisionRoute.SILENT_NO_OP) {
+            bundle.latestAudioSeq?.let { audioSeq ->
+                val dur = bundle.latestAudioDurationMs ?: 0L
+                engine.annotateEventSummary(
+                    audioSeq,
+                    "房间环境人声片段（${dur}ms · 本地推理暂未就绪，等待重试）",
+                )
+            }
             return FastQaDispatchPlan.Done(trace)
+        }
+
+        // Annotate evaluated audio event summary in SQLite with factual FastQA routing verdict
+        // (zero raw PCM / zero private transcript leak on silent exits) so EARS timeline never stays stuck on "待判别"!
+        bundle.latestAudioSeq?.let { audioSeq ->
+            val dur = bundle.latestAudioDurationMs ?: 0L
+            val kindPrefix = when (bundle.latestAudioTriggerKind) {
+                com.miloco.core.fusion.AcousticTriggerKind.TRANSIENT_IMPULSE -> "房间声学突变片段"
+                com.miloco.core.fusion.AcousticTriggerKind.DEBUG_INJECTED -> "调试注入原声片段"
+                else -> "房间环境人声片段"
+            }
+            val verdictLabel = when (trace.route) {
+                DecisionRoute.SILENT_NO_OP -> "FastQA 静默忽略 (p=${"%.2f".format(vec.pNeedReact)})"
+                DecisionRoute.SILENT_MEMORIZE -> "FastQA 静默记忆 (p_mem=${"%.2f".format(vec.pMemorize)})"
+                DecisionRoute.LOCAL_SHARED_KV -> "FastQA 命中唤醒 · 转交管家处理 (p=${"%.2f".format(vec.pNeedReact)})"
+                DecisionRoute.CLOUD_NATIVE_AUDIO,
+                DecisionRoute.CLOUD_LOCAL_HANDOFF,
+                DecisionRoute.CLOUD_ONLY_DIRECT,
+                -> "FastQA 命中唤醒 · 端云协同处理 (p=${"%.2f".format(vec.pNeedReact)})"
+                DecisionRoute.SEMANTIC_DANGER_CHECK,
+                DecisionRoute.SEMANTIC_DANGER_VERIFY,
+                DecisionRoute.HARD_SAFETY_FAST_TRACK,
+                -> "FastQA 触发安全复核 (p_danger=${"%.2f".format(vec.pDanger)})"
+            }
+            engine.annotateEventSummary(audioSeq, "$kindPrefix（${dur}ms · $verdictLabel）")
         }
 
         // Silently refresh RoomSituation whenever vision add-ons ran, preserving original frame capture time
@@ -1439,8 +1531,7 @@ class ButlerHarness(
                 // AFTER releasing `fastQaMutex` (preventing self-deadlock if System-2 invokes local `inspect_camera`!).
                 val isLocalSystem2 = llmBackend.backendName.startsWith("isolated-local") ||
                     llmBackend.backendName.startsWith("local:")
-                if (vec.pNeedCloud >= FastQaDecisionRouter.THRESHOLD_NEED_CLOUD &&
-                    isLocalSystem2 &&
+                if (isLocalSystem2 &&
                     trace.hasAudio &&
                     eval.kvRollbackOk
                 ) {
@@ -1612,8 +1703,10 @@ class ButlerHarness(
             val failNote = "本地共享 KV 续写失败 (${comp?.error ?: "null"})"
             val failTrace = baseTrace.copy(note = "${baseTrace.note} -> $failNote")
             router.recordTrace(failTrace)
-            // Graceful fallback when cloud text egress is allowed so the resident's request isn't dropped!
-            if (world.egressPolicy.canSendText) {
+            // Only fall back to direct `askButler` when this turn actually came from resident speech (`baseTrace.hasAudio`)!
+            // Background VISION_FRAME / IoT failures (e.g. `cache_epoch_mismatch` while a higher-priority user turn
+            // ran on the NPU) MUST NEVER create a fake chat bubble with raw internal event logs as `userPrompt`!
+            if (baseTrace.hasAudio && world.egressPolicy.canSendText) {
                 val wavAttachment = if (world.egressPolicy.canSendAudioAsr && llmBackend.supportsAudio) {
                     consumedPcm?.takeIf { it.size >= 2 }?.let { FastQaDecisionRouter.buildCloudAudioAttachment(it) }
                 } else {
@@ -1624,7 +1717,7 @@ class ButlerHarness(
                         userRequest = bundle.renderedContextText.take(1_200),
                         callerRole = MemberRole.MEMBER,
                         nowMs = nowMs,
-                        inputChannel = if (baseTrace.hasAudio) ButlerInputChannel.AMBIENT_AUDIO else ButlerInputChannel.BACKGROUND_WAKE,
+                        inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                         sourceRoomId = roomId,
                         audioAttachment = wavAttachment,
                         decisionTraceOverride = failTrace,
@@ -1641,6 +1734,9 @@ class ButlerHarness(
                     )
                     engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
                 }
+            } else if (!baseTrace.hasAudio && comp?.error == "cache_epoch_mismatch") {
+                // Another higher-priority turn invalidated seq_id=0 KV concurrently; advance gate only cleanly.
+                engine.commitGateOnlyCursor(bundle.toSeq)
             } else {
                 saveFastQaEpisode(
                     roomId = roomId,
@@ -1669,7 +1765,12 @@ class ButlerHarness(
         val actionsTaken = ArrayList<String>()
         val isSensitive = baseTrace.vector.pSensitive >= FastQaDecisionRouter.THRESHOLD_SENSITIVE
         val episodeId = "ep_local_${UUID.randomUUID().toString().take(8)}"
-        val voiceAllowed = finalTrace.vector.voiceInterruptAllowed && !isRoomVoiceBlocked(roomId, nowMs)
+        val directVoiceReply = baseTrace.hasAudio && (
+            finalTrace.vector.pNeedReact >= FastQaDecisionRouter.THRESHOLD_NEED_REACT ||
+                (finalTrace.vector.pContinuation ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_REACT
+            )
+        val voiceAllowed = (directVoiceReply || finalTrace.vector.voiceInterruptAllowed) &&
+            !isRoomVoiceBlocked(roomId, nowMs, allowBusyRoomDirectReply = directVoiceReply)
         var explicitSpokenReply: String? = null
         var explicitFinishSummary: String? = null
         var spokeExplicitly = false
@@ -1731,7 +1832,9 @@ class ButlerHarness(
                     if (prompt.isNotEmpty()) {
                         explicitSpokenReply = if (ambientLockDenied) AMBIENT_LOCK_GUIDANCE else prompt
                         val spokenPrompt = truncateForSpokenTts(explicitSpokenReply)
-                        val roomVoiceOk = finalTrace.vector.voiceInterruptAllowed && !isRoomVoiceBlocked(targetRoom, nowMs)
+                        val allowDirectForRoom = directVoiceReply && targetRoom == canonicalRoomId
+                        val roomVoiceOk = (allowDirectForRoom || finalTrace.vector.voiceInterruptAllowed) &&
+                            !isRoomVoiceBlocked(targetRoom, nowMs, allowBusyRoomDirectReply = allowDirectForRoom)
                         if (roomVoiceOk && !spokeExplicitly && spokenPrompt.isNotEmpty()) {
                             val customVoice = voiceReplySpeakerHandler
                             val ok = if (customVoice != null) {
@@ -1893,9 +1996,13 @@ class ButlerHarness(
         return exactName ?: q
     }
 
-    private suspend fun isRoomVoiceBlocked(roomId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+    private suspend fun isRoomVoiceBlocked(
+        roomId: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        allowBusyRoomDirectReply: Boolean = false,
+    ): Boolean {
         val world = engine.worldSummary()
-        if (world.houseMode == HouseMode.SLEEP) return true
+        if (world.houseMode == HouseMode.SLEEP && !allowBusyRoomDirectReply) return true
         if (roomId.isNullOrBlank()) return false
         val canonical = resolveCanonicalRoomId(roomId, world) ?: roomId
         val sit = runCatching { currentLivingSituation(nowMs) }.getOrNull() ?: return false
@@ -1904,7 +2011,8 @@ class ButlerHarness(
         val observedAtMs = rs.lastVisualAtMs ?: rs.updatedAtMs
         val fresh = observedAtMs > 0L && (nowMs - observedAtMs) <= 30 * 60_000L
         if (!fresh) return false
-        return rs.isSleeping == true || rs.okToVoiceInterrupt == false
+        if (rs.isSleeping == true) return true
+        return !allowBusyRoomDirectReply && rs.okToVoiceInterrupt == false
     }
 
     private suspend fun saveFastQaEpisode(
@@ -2078,6 +2186,14 @@ class ButlerHarness(
         val cachedWeather = runCatching {
             engine.store.getKv<com.miloco.core.domain.HouseholdWeatherSnapshot>(WeatherService.KV_HOUSEHOLD_WEATHER)
         }.getOrNull()?.takeIf { WeatherService.matchesProfileLocation(it, householdProfile) }
+        SessionCompactor.compactIfOverBudget(
+            store = engine.store,
+            world = world,
+            activeWatches = watchRegistry.listActiveWatches(),
+            activeCooldowns = ov.activeCooldowns,
+            maxLiveSessionTokens = maxLiveSessionTokens,
+            nowMs = nowMs,
+        )
         val handoverBriefing = engine.store.getHandoverBriefing()
         val priorTurns = engine.store.listSessionTurns()
 
@@ -2415,9 +2531,16 @@ class ButlerHarness(
                     }
                     messages.add(ChatMessage(role = ChatRole.ASSISTANT, content = resp.content))
                 }
-                val fallbackSummary = resp.content.trim()
-                    .ifEmpty { turnLoopState.lastSpokenPrompt?.trim().orEmpty() }
-                    .ifEmpty { "全屋态势平稳，管家保持静默守候" }
+                val rawProse = resp.content.trim()
+                val fallbackSummary = when {
+                    inputChannel.isAmbientAudio &&
+                        !turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
+                        (rawProse.isEmpty() || isMetaAuditSummaryText(rawProse)) ->
+                        turnLoopState.lastSpokenPrompt!!.trim()
+                    rawProse.isNotEmpty() -> rawProse
+                    !turnLoopState.lastSpokenPrompt.isNullOrBlank() -> turnLoopState.lastSpokenPrompt!!.trim()
+                    else -> "全屋态势平稳，管家保持静默守候"
+                }
                 val inferredDecision = inferDefaultDecision(
                     pendingWatch = turnLoopState.pendingWatch,
                     awaitingApproval = turnLoopState.awaitingApprovalQueued,
@@ -3202,7 +3325,8 @@ class ButlerHarness(
         if (engine.isPerceptionPaused()) return
         val rawRoom = sourceRoomId ?: primaryRoom ?: "living_room"
         val spokenRoom = resolveCanonicalRoomId(rawRoom, world) ?: rawRoom
-        if (isRoomVoiceBlocked(spokenRoom, nowMs)) return
+        val isDirectReply = !directUserRequest.isNullOrBlank()
+        if (isRoomVoiceBlocked(spokenRoom, nowMs, allowBusyRoomDirectReply = isDirectReply)) return
         val cleanSummary = finalSummary.trim()
         if (cleanSummary.isBlank()) return
         // NEVER speak synthetic silence placeholders, passive NO_OP summaries, or silent situation/memory updates!
@@ -3501,10 +3625,13 @@ class ButlerHarness(
                     val roomId = resolveCanonicalRoomId(rawRoomId, world) ?: rawRoomId
                     val prompt = if (state.ambientLockDenied) AMBIENT_LOCK_GUIDANCE
                         else args["shortPrompt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    val currentMode = engine.worldSummary().houseMode
+                    val isDirectVoiceReplyToSourceRoom = inputChannel.isAmbientAudio &&
+                        !directUserRequest.isNullOrBlank() &&
+                        primaryRoom != null &&
+                        (resolveCanonicalRoomId(primaryRoom, world) ?: primaryRoom) == roomId
                     if (prompt.isEmpty()) {
                         "INVALID_ARGUMENTS: shortPrompt 不能为空"
-                    } else if ((currentMode == HouseMode.SLEEP || isRoomVoiceBlocked(roomId, nowMs)) && priority != TurnPriority.SAFETY) {
+                    } else if ((isRoomVoiceBlocked(roomId, nowMs, allowBusyRoomDirectReply = isDirectVoiceReplyToSourceRoom)) && priority != TurnPriority.SAFETY) {
                         state.voiceBlockedQuietHours = true
                         "BLOCKED_QUIET_HOURS: 当前房间处于睡眠/不可语音打扰状态或全屋 SLEEP 模式，非紧急场景禁止音箱发声"
                     } else {
@@ -3773,7 +3900,7 @@ class ButlerHarness(
                 val rawDec = args["decision"]?.jsonPrimitive?.contentOrNull
                     ?: args["action"]?.jsonPrimitive?.contentOrNull
                     ?: "NO_OP"
-                val parsedDec = runCatching { TurnDecision.valueOf(rawDec.uppercase()) }.getOrElse {
+                val parsedRawDec = runCatching { TurnDecision.valueOf(rawDec.uppercase()) }.getOrElse {
                     inferDefaultDecision(
                         pendingWatch = state.pendingWatch,
                         awaitingApproval = state.awaitingApprovalQueued,
@@ -3781,14 +3908,34 @@ class ButlerHarness(
                         acted = actionsTaken.isNotEmpty(),
                     )
                 }
+                val performedVisibleAction = state.routineSpokenInTurn || actionsTaken.any { act ->
+                    act.startsWith("ask_speaker(") ||
+                        act.startsWith("voice_reply_speaker(") ||
+                        act.startsWith("scene:") ||
+                        (act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:"))
+                }
+                val parsedDec = if (parsedRawDec == TurnDecision.NO_OP && performedVisibleAction) {
+                    TurnDecision.ACTED
+                } else {
+                    parsedRawDec
+                }
                 val argSummary = args["auditSummary"]?.jsonPrimitive?.contentOrNull
                     ?: args["note"]?.jsonPrimitive?.contentOrNull
                     ?: ""
+                val isMetaAuditSummary = isMetaAuditSummaryText(argSummary)
+                val isMetaProse = isMetaAuditSummaryText(assistantProse)
                 val summary = when {
-                    argSummary.isNotBlank() && assistantProse.isNotBlank() &&
+                    assistantProse.isNotBlank() &&
+                        !isMetaProse &&
                         !directUserRequest.isNullOrBlank() &&
-                        assistantProse.length > argSummary.length + 12 &&
-                        !assistantProse.startsWith("<") -> assistantProse
+                        !assistantProse.startsWith("<") &&
+                        (isMetaAuditSummary || argSummary.isBlank() || assistantProse.length > argSummary.length + 12) ->
+                        assistantProse
+                    inputChannel.isAmbientAudio &&
+                        !directUserRequest.isNullOrBlank() &&
+                        (isMetaAuditSummary || isMetaProse || argSummary.isBlank()) &&
+                        !state.lastSpokenPrompt.isNullOrBlank() ->
+                        state.lastSpokenPrompt!!
                     argSummary.isNotBlank() -> argSummary
                     assistantProse.isNotBlank() -> assistantProse
                     else -> "管家已完成本轮态势评估 ($parsedDec)"
@@ -4497,6 +4644,16 @@ class ButlerHarness(
         } else {
             null
         }
+    }
+
+    private fun isMetaAuditSummaryText(text: String): Boolean {
+        val trimmed = text.trim()
+        return trimmed.startsWith("已向住户") ||
+            trimmed.startsWith("已回复") ||
+            trimmed.startsWith("已完成") ||
+            trimmed.startsWith("已通过音箱") ||
+            trimmed.startsWith("已播报") ||
+            trimmed.startsWith("已告知")
     }
 
     private fun inferDefaultDecision(

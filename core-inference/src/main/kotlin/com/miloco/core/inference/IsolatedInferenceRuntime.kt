@@ -768,7 +768,9 @@ class InferenceWorkerDispatcher(
                 val decodedAudio = req.pcm16LeBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
                     runCatching { Base64.getDecoder().decode(b64) }.getOrNull()?.takeIf { it.size >= 2 }
                 }
-                val res = if (req.thermalStage == ThermalStage.NORMAL) {
+                val allowThermal = req.thermalStage == ThermalStage.NORMAL ||
+                    (req.thermalStage == ThermalStage.THROTTLED && decodedAudio != null)
+                val res = if (allowThermal) {
                     nativeHook?.evaluateFastQa(
                         systemPrompt = req.systemPrompt.orEmpty(),
                         contextText = req.contextText.orEmpty(),
@@ -802,7 +804,7 @@ class InferenceWorkerDispatcher(
             }
 
             IsolatedOpKind.COMPLETE_FROM_CACHED_CONTEXT -> {
-                val res = if (req.thermalStage == ThermalStage.NORMAL) {
+                val res = if (req.thermalStage != ThermalStage.CRITICAL) {
                     nativeHook?.completeFromCached(
                         expectedCacheEpochId = req.expectedCacheEpochId,
                         continuationPrompt = req.continuationPrompt.orEmpty(),
@@ -1229,7 +1231,7 @@ class SupervisorIsolatedInferenceClient(
 
             // Cold Android `:inference` process startup (`dlopen` + LocalServerSocket bind) can exceed 220ms;
             // use bounded exponential backoff on connect/EOF errors while never duplicating slow read timeouts.
-            val retryDelaysMs = longArrayOf(150L, 300L, 600L, 1_200L)
+            val retryDelaysMs = longArrayOf(150L, 300L, 600L, 1_200L, 2_000L)
             var respawned = false
             for (attempt in 0..retryDelaysMs.size) {
                 try {

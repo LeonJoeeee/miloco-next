@@ -529,6 +529,15 @@ class HostSpeakerEchoGuard {
         if (!roomId.isNullOrBlank()) followUpByRoom.remove(roomId)
     }
 
+    fun clearMute(roomId: String? = null) {
+        val cleanRoom = roomId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanRoom != null) {
+            muteUntilByRoom.remove(cleanRoom)
+        } else {
+            globalMuteUntilMs = 0L
+        }
+    }
+
     fun lastSpokenSummary(): String = lastSpokenText
 
     companion object {

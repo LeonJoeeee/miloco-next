@@ -81,6 +81,15 @@ sealed interface WsEvent {
     }
 
     @Serializable
+    @SerialName("event_annotated")
+    data class EventAnnotated(
+        val ingestSeq: Long,
+        val summary: String,
+    ) : WsEvent {
+        override val seqHint: Long get() = ingestSeq
+    }
+
+    @Serializable
     @SerialName("wake_completed")
     data class WakeCompleted(val packet: FusedContextPacket) : WsEvent {
         override val seqHint: Long get() = packet.toSeq
@@ -275,6 +284,7 @@ class MilocoEngine private constructor(
         val pcm16LeBytes: ByteArray,
         val durationMs: Long,
         val capturedAtMs: Long,
+        @Volatile var ingestSeq: Long = 0L,
     )
 
     private val inMemoryAudioById = ConcurrentHashMap<String, InMemoryAudioEntry>()
@@ -297,6 +307,9 @@ class MilocoEngine private constructor(
         val latestAudioTriggerKind: AcousticTriggerKind?,
         val hasPhysicalHardAlarm: Boolean,
         val renderedContextText: String,
+        val latestAudioSeq: Long? = null,
+        val latestAudioCapturedAtMs: Long? = null,
+        val latestAudioDurationMs: Long? = null,
     )
 
     @Volatile
@@ -761,11 +774,12 @@ class MilocoEngine private constructor(
         // Stage volatile PCM in memory BEFORE ingestEvent() fires wakeSignal so a fast scheduler
         // coroutine can never observe the audio event before its in-memory PCM payload is visible.
         if (perceptionPausedFlag) return null
+        val droppedEntries = ArrayList<InMemoryAudioEntry>()
         synchronized(inMemoryAudioOrder) {
-            pruneExpiredAudioLocked(nowMs)
+            pruneExpiredAudioLocked(nowMs, droppedEntries)
             while (inMemoryAudioOrder.size >= MAX_IN_MEMORY_AUDIO_SEGMENTS) {
                 val oldest = inMemoryAudioOrder.pollFirst() ?: break
-                inMemoryAudioById.remove(oldest)
+                inMemoryAudioById.remove(oldest)?.let { droppedEntries.add(it) }
             }
             inMemoryAudioById[segId] = InMemoryAudioEntry(
                 segmentId = segId,
@@ -778,6 +792,7 @@ class MilocoEngine private constructor(
             )
             inMemoryAudioOrder.addLast(segId)
         }
+        annotateDroppedAudioEntries(droppedEntries, "等待超时/队列满已过期丢弃")
         val event = ingestEvent(
             PerceptEventInput(
                 eventTimeMs = nowMs,
@@ -803,10 +818,14 @@ class MilocoEngine private constructor(
             }
             return null
         }
+        inMemoryAudioById[segId]?.ingestSeq = event.ingestSeq
         return event
     }
 
-    private fun pruneExpiredAudioLocked(nowMs: Long) {
+    private fun pruneExpiredAudioLocked(
+        nowMs: Long,
+        droppedOut: MutableList<InMemoryAudioEntry>? = null,
+    ) {
         val cutoff = nowMs - IN_MEMORY_AUDIO_TTL_MS
         val it = inMemoryAudioOrder.iterator()
         while (it.hasNext()) {
@@ -814,9 +833,41 @@ class MilocoEngine private constructor(
             val entry = inMemoryAudioById[id]
             if (entry == null || entry.capturedAtMs < cutoff) {
                 it.remove()
-                inMemoryAudioById.remove(id)
+                inMemoryAudioById.remove(id)?.let { droppedOut?.add(it) }
             }
         }
+    }
+
+    private suspend fun annotateDroppedAudioEntries(entries: List<InMemoryAudioEntry>, reason: String) {
+        for (entry in entries) {
+            if (entry.ingestSeq <= 0L) continue
+            val prefix = when (entry.triggerKind) {
+                AcousticTriggerKind.TRANSIENT_IMPULSE -> "房间声学突变片段"
+                AcousticTriggerKind.DEBUG_INJECTED -> "调试注入原声片段"
+                AcousticTriggerKind.SPEECH_ACTIVITY -> "房间环境人声片段"
+            }
+            annotateEventSummary(entry.ingestSeq, "$prefix（${entry.durationMs}ms · $reason）")
+        }
+    }
+
+    /**
+     * Drains all pending volatile PCM segments (e.g. during `ThermalStage.CRITICAL`), annotates their SQLite
+     * event summaries cleanly so the EARS stream never stays stuck on "待判别", and returns the highest drained seq.
+     */
+    suspend fun discardPendingInMemoryAudio(
+        reason: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? {
+        val drained = ArrayList<InMemoryAudioEntry>()
+        synchronized(inMemoryAudioOrder) {
+            pruneExpiredAudioLocked(nowMs, drained)
+            while (inMemoryAudioOrder.isNotEmpty()) {
+                val id = inMemoryAudioOrder.pollFirst() ?: break
+                inMemoryAudioById.remove(id)?.let { drained.add(it) }
+            }
+        }
+        annotateDroppedAudioEntries(drained, reason)
+        return drained.map { it.ingestSeq }.filter { it > 0L }.maxOrNull()
     }
 
     fun clearInMemoryAudio() {
@@ -831,6 +882,33 @@ class MilocoEngine private constructor(
         synchronized(inMemoryAudioOrder) {
             pruneExpiredAudioLocked(nowMs)
             return inMemoryAudioById[segmentId]?.pcm16LeBytes
+        }
+    }
+
+    fun hasPendingInMemoryAudio(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (perceptionPausedFlag) return false
+        val cutoff = nowMs - IN_MEMORY_AUDIO_TTL_MS
+        synchronized(inMemoryAudioOrder) {
+            return inMemoryAudioById.values.any { it.capturedAtMs >= cutoff }
+        }
+    }
+
+    suspend fun pruneExpiredInMemoryAudioAndAnnotate(nowMs: Long = System.currentTimeMillis()): Int {
+        val dropped = ArrayList<InMemoryAudioEntry>()
+        synchronized(inMemoryAudioOrder) {
+            pruneExpiredAudioLocked(nowMs, dropped)
+        }
+        if (dropped.isNotEmpty()) {
+            annotateDroppedAudioEntries(dropped, "等待超时已过期丢弃")
+        }
+        return dropped.size
+    }
+
+    suspend fun annotateEventSummary(ingestSeq: Long, updatedSummary: String) {
+        if (ingestSeq <= 0L || updatedSummary.isBlank()) return
+        val ok = runCatching { store.updateEventSummary(ingestSeq, updatedSummary) }.isSuccess
+        if (ok) {
+            _wsEvents.tryEmit(WsEvent.EventAnnotated(ingestSeq = ingestSeq, summary = updatedSummary))
         }
     }
 
@@ -862,11 +940,12 @@ class MilocoEngine private constructor(
             // FIFO ambient audio queue: process the EARLIEST live non-expired in-memory PCM segment first
             // and cap `toSeq` at its seq if another live audio segment follows it, so back-to-back or
             // multi-room utterances are NEVER skipped or overwritten!
+            val droppedExpired = ArrayList<InMemoryAudioEntry>()
             val liveAudioMatches: List<Pair<PerceptEvent, InMemoryAudioEntry>> = if (perceptionPausedFlag) {
                 emptyList()
             } else {
                 synchronized(inMemoryAudioOrder) {
-                    pruneExpiredAudioLocked(nowMs)
+                    pruneExpiredAudioLocked(nowMs, droppedExpired)
                     unconsumedAll.mapNotNull { ev ->
                         if (ev.modality != Modality.AUDIO) return@mapNotNull null
                         val sid = ev.payload["audio_segment_id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -874,6 +953,9 @@ class MilocoEngine private constructor(
                         ev to entry
                     }
                 }
+            }
+            if (droppedExpired.isNotEmpty()) {
+                annotateDroppedAudioEntries(droppedExpired, "等待超时已过期丢弃")
             }
             val selectedAudioPair = liveAudioMatches.firstOrNull()
             val hasLaterLiveAudio = liveAudioMatches.size > 1
@@ -921,6 +1003,9 @@ class MilocoEngine private constructor(
                 latestAudioTriggerKind = audioEntry?.triggerKind,
                 hasPhysicalHardAlarm = hasHardAlarm,
                 renderedContextText = rendered,
+                latestAudioSeq = latestAudioEv?.ingestSeq,
+                latestAudioCapturedAtMs = audioEntry?.capturedAtMs ?: latestAudioEv?.eventTimeMs,
+                latestAudioDurationMs = audioEntry?.durationMs,
             )
         }
 
@@ -1539,17 +1624,20 @@ class MilocoEngine private constructor(
     }
 
     /**
-     * 3-Stage `BatteryManager` thermal ladder with hysteresis (`38.0°C` recovery threshold).
+     * 3-Stage `BatteryManager` thermal ladder with hysteresis (`43.0°C` on battery / `45.0°C` on AC power
+     * for THROTTLED; `46.0°C` CRITICAL — plugged-in flagship hub phones routinely run 41..44°C during NPU turns).
      */
     suspend fun updateBatteryThermalState(tempCelsius: Float, charging: Boolean): ThermalStage = stateMutex.withLock {
         isCharging = charging
         blackboard.batteryTempCelsius = tempCelsius
         val prev = blackboard.thermalStage
+        val throttledEnter = if (charging) 45.0f else 43.0f
+        val throttledExit = if (charging) 43.0f else 41.0f
         val next = when {
-            tempCelsius > 42.0f -> ThermalStage.CRITICAL
-            prev == ThermalStage.CRITICAL && tempCelsius > 38.0f -> ThermalStage.CRITICAL
-            tempCelsius >= 39.0f -> ThermalStage.THROTTLED
-            tempCelsius <= 38.0f -> ThermalStage.NORMAL
+            tempCelsius > 46.0f -> ThermalStage.CRITICAL
+            prev == ThermalStage.CRITICAL && tempCelsius > 43.0f -> ThermalStage.CRITICAL
+            tempCelsius >= throttledEnter -> ThermalStage.THROTTLED
+            tempCelsius <= throttledExit -> ThermalStage.NORMAL
             else -> if (prev == ThermalStage.NORMAL) ThermalStage.NORMAL else ThermalStage.THROTTLED
         }
         blackboard.thermalStage = next

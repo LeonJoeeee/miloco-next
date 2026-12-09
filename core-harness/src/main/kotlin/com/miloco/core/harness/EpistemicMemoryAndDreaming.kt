@@ -296,7 +296,7 @@ class DreamingJob(
         localHour !in 3..4 -> "非凌晨 03:00~05:00 离线整理窗口 (当前 hour=$localHour)"
         !isCharging -> "主机未插电充电，跳过夜间 Dreaming"
         batteryPercent < 60 -> "主机电量 ${batteryPercent}% < 60%，跳过夜间 Dreaming"
-        tempCelsius >= 39.0f -> "主机电池温度 ${tempCelsius}°C >= 39.0°C 温控门限，推迟夜间 Dreaming"
+        tempCelsius >= 43.0f -> "主机电池温度 ${tempCelsius}°C >= 43.0°C 温控门限，推迟夜间 Dreaming"
         houseMode == HouseMode.GUEST -> "访客模式期间暂停习惯沉淀"
         else -> null
     }

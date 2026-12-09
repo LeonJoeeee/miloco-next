@@ -199,8 +199,10 @@ class UnifiedNativeInferenceEngine(
         questions: List<FastQaQuestionSpec>,
         thermalStage: ThermalStage,
     ): FastQaEvaluationResult? {
-        // Honor Android 39..42C THROTTLED & >42C CRITICAL policy (`docs/architecture.md` §6.3): pause heavy local GGUF inference!
-        if (!nativeReady || thermalStage != ThermalStage.NORMAL) return null
+        // Allow rate-limited audio FastQA probes during THROTTLED; pause background vision/telemetry & pause all at CRITICAL.
+        val allowThermal = thermalStage == ThermalStage.NORMAL ||
+            (thermalStage == ThermalStage.THROTTLED && audioPcm16k != null && audioPcm16k.size >= 2)
+        if (!nativeReady || !allowThermal) return null
         val questionsJson = IsolatedInferenceProtocol.json.encodeToString(
             ListSerializer(FastQaQuestionSpec.serializer()),
             questions,
@@ -213,7 +215,7 @@ class UnifiedNativeInferenceEngine(
                 imageJpegs = imagesArray,
                 audioPcm16k = audioPcm16k?.takeIf { it.size >= 2 },
                 questionsJson = questionsJson,
-                throttled = false,
+                throttled = thermalStage == ThermalStage.THROTTLED,
             )
         }.getOrNull() ?: return null
         refreshProfileSnapshot()
@@ -229,15 +231,15 @@ class UnifiedNativeInferenceEngine(
         useMtp: Boolean,
         thermalStage: ThermalStage,
     ): CachedCompletionResult? {
-        // Honor Android 39..42C THROTTLED & >42C CRITICAL policy: pause heavy local GGUF/MTP generation!
-        if (!nativeReady || thermalStage != ThermalStage.NORMAL || continuationPrompt.isBlank()) return null
+        // Cached KV completion is only invoked after a permitted FastQA probe; block on CRITICAL thermal state.
+        if (!nativeReady || thermalStage == ThermalStage.CRITICAL || continuationPrompt.isBlank()) return null
         val raw = runCatching {
             nativeCompleteFromCachedJson(
                 expectedCacheEpochId = expectedCacheEpochId,
                 continuationPrompt = continuationPrompt,
                 maxTokens = maxTokens.coerceIn(1, 512),
                 useMtp = useMtp,
-                throttled = false,
+                throttled = thermalStage == ThermalStage.THROTTLED,
             )
         }.getOrNull() ?: return null
         refreshProfileSnapshot()

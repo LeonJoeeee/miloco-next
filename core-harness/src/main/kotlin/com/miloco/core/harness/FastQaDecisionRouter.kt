@@ -9,6 +9,7 @@ import com.miloco.core.domain.DecisionVector
 import com.miloco.core.domain.EgressPolicy
 import com.miloco.core.domain.ThermalStage
 import com.miloco.core.domain.TokenUsage
+import com.miloco.core.fusion.AdaptiveAcousticGate
 import com.miloco.core.inference.CachedCompletionResult
 import com.miloco.core.inference.FastQaEvaluationResult
 import com.miloco.core.inference.FastQaQuestionSpec
@@ -29,6 +30,9 @@ import kotlinx.coroutines.withContext
  */
 interface FastQaExecutor {
     fun isAvailable(): Boolean
+    fun isAvailableForAudio(): Boolean = isAvailable()
+    suspend fun refreshAvailability(allowThrottled: Boolean = false): Boolean =
+        if (allowThrottled) isAvailableForAudio() else isAvailable()
     fun hardwareProfile(): NativeHardwareProfile?
     suspend fun evaluateFastQa(
         systemPrompt: String,
@@ -56,6 +60,13 @@ class DirectFastQaExecutor(
         val hw = engine.hardwareProfile()
         return hw.nativeLibraryLoaded &&
             thermalStageProvider() == ThermalStage.NORMAL &&
+            (!hw.loadedButlerModelFile.isNullOrBlank() || !hw.loadedJevModelFile.isNullOrBlank())
+    }
+
+    override fun isAvailableForAudio(): Boolean {
+        val hw = engine.hardwareProfile()
+        return hw.nativeLibraryLoaded &&
+            thermalStageProvider() != ThermalStage.CRITICAL &&
             (!hw.loadedButlerModelFile.isNullOrBlank() || !hw.loadedJevModelFile.isNullOrBlank())
     }
 
@@ -132,6 +143,19 @@ class IsolatedFastQaExecutor(
     override fun isAvailable(): Boolean =
         thermalStageProvider() == ThermalStage.NORMAL && client.isLocalModelLoaded()
 
+    override fun isAvailableForAudio(): Boolean =
+        thermalStageProvider() != ThermalStage.CRITICAL && client.isLocalModelLoaded()
+
+    override suspend fun refreshAvailability(allowThrottled: Boolean): Boolean {
+        val ready = if (allowThrottled) isAvailableForAudio() else isAvailable()
+        if (ready) return true
+        val stage = thermalStageProvider()
+        val thermalOk = if (allowThrottled) stage != ThermalStage.CRITICAL else stage == ThermalStage.NORMAL
+        if (!thermalOk) return false
+        runCatching { client.pingWorker() }
+        return if (allowThrottled) isAvailableForAudio() else isAvailable()
+    }
+
     override fun hardwareProfile(): NativeHardwareProfile? = client.latestHardwareProfile()
 
     override suspend fun evaluateFastQa(
@@ -167,6 +191,7 @@ class IsolatedFastQaExecutor(
 data class FastQaInputBundle(
     val contextText: String,
     val roomId: String? = null,
+    val roomName: String? = null,
     val sourceChannel: String = "AMBIENT_AUDIO",
     val imageJpegs: List<ByteArray> = emptyList(),
     /** Optional compressed <=256px reference portraits `(memberId to memberName, jpegBytes)` — max 4 on demand! */
@@ -204,6 +229,8 @@ class FastQaDecisionRouter(
     private val recentTracesRing = ArrayDeque<DecisionTrace>(MAX_RECENT_TRACES + 1)
 
     fun isAvailable(): Boolean = executor.isAvailable()
+
+    fun isAvailableForAudio(): Boolean = executor.isAvailableForAudio()
 
     fun hardwareProfile(): NativeHardwareProfile? = executor.hardwareProfile()
 
@@ -302,7 +329,12 @@ class FastQaDecisionRouter(
         }
 
         // 2. Cloud-only fallback (no local GGUF loaded or thermal throttled) -> zero regression for USER_DIRECT!
-        if (!executor.isAvailable()) {
+        val executorAvailable = if (hasAudio || input.isDirectUser) {
+            executor.isAvailableForAudio()
+        } else {
+            executor.isAvailable()
+        }
+        if (!executorAvailable) {
             val route = if (input.isDirectUser) DecisionRoute.CLOUD_ONLY_DIRECT else DecisionRoute.SILENT_NO_OP
             val vec = DecisionVector(
                 pNeedReact = if (input.isDirectUser) 1.0f else 0.0f,
@@ -331,7 +363,11 @@ class FastQaDecisionRouter(
         val canUseAudio = hw?.mtmdAudioReady == true
         val boundedRefs = if (canUseVision) input.memberReferences.take(MAX_MEMBER_REFERENCES) else emptyList()
         var currentImages = if (canUseVision) input.imageJpegs else emptyList()
-        val effectiveAudio = if (canUseAudio && hasAudio) input.audioPcm16k else null
+        val effectiveAudio = if (canUseAudio && hasAudio) {
+            AdaptiveAcousticGate.normalizePcm16(input.audioPcm16k!!)
+        } else {
+            null
+        }
         if (hasAudio && !canUseAudio && currentImages.isEmpty() && !input.isDirectUser) {
             val trace = DecisionTrace(
                 traceId = traceId,
@@ -375,6 +411,7 @@ class FastQaDecisionRouter(
             memberRefs = if (currentImages.isNotEmpty()) boundedRefs else emptyList(),
             hasAudio = effectiveAudio != null,
             isDirectUser = input.isDirectUser,
+            roomLabel = input.roomName ?: input.roomId,
         )
 
         var eval = executor.evaluateFastQa(
@@ -413,13 +450,21 @@ class FastQaDecisionRouter(
         var totalPrefillMs = eval.prefillMs
         var totalFastQaMs = eval.fastQaMs
 
-        // 4. Audio-only on-demand vision pull (`p_need_vision >= 0.60` or `p_danger >= 0.50`)!
+        // 4. Audio-only on-demand vision pull (only when danger is suspected OR an actionable spoken request needs vision)!
+        val effectiveReactBeforeVision = if (input.inFollowUpWindow && vector.pContinuation != null) {
+            maxOf(vector.pNeedReact, vector.pContinuation!!)
+        } else {
+            vector.pNeedReact
+        }
         val wantOnDemandVision = effectiveAudio != null &&
             currentImages.isEmpty() &&
             input.roomHasAuthorizedCamera &&
             canUseVision &&
             onDemandFramePuller != null &&
-            ((vector.pNeedVision ?: 0f) >= THRESHOLD_NEED_VISION || vector.pDanger >= THRESHOLD_DANGER_CHECK)
+            (
+                vector.pDanger >= THRESHOLD_DANGER_CHECK ||
+                    ((vector.pNeedVision ?: 0f) >= THRESHOLD_NEED_VISION && effectiveReactBeforeVision >= THRESHOLD_NEED_REACT)
+            )
 
         if (wantOnDemandVision) {
             val frame = runCatching { onDemandFramePuller?.invoke(input.roomId) }.getOrNull()
@@ -441,6 +486,7 @@ class FastQaDecisionRouter(
                     memberRefs = boundedRefs,
                     hasAudio = true,
                     isDirectUser = input.isDirectUser,
+                    roomLabel = input.roomName ?: input.roomId,
                 )
                 val reEval = executor.evaluateFastQa(
                     systemPrompt = FAST_QA_SYSTEM_PROMPT,
@@ -455,11 +501,21 @@ class FastQaDecisionRouter(
                     totalFastQaMs += reEval.fastQaMs
                     val prevVec = vector
                     val nextVec = parseDecisionVector(reEval, memberRefs = boundedRefs, hasPhysicalHardAlarm = false)
-                    // SAFETY INVARIANT: An off-camera benign visual frame MUST NEVER downgrade an already-detected
-                    // acoustic danger signal below independent RiskRouter verification or safety check!
+                    // SAFETY & RECALL INVARIANT: An on-demand visual frame MUST NEVER downgrade an already-detected
+                    // acoustic danger signal OR an already-confirmed spoken wake/follow-up (`p_need_react` / `p_continuation`)!
+                    val mergedContinuation = if (prevVec.pContinuation != null || nextVec.pContinuation != null) {
+                        maxOf(prevVec.pContinuation ?: 0f, nextVec.pContinuation ?: 0f)
+                    } else {
+                        null
+                    }
                     vector = nextVec.copy(
                         pDanger = maxOf(prevVec.pDanger, nextVec.pDanger),
-                        pNeedReact = if (prevVec.pDanger >= THRESHOLD_DANGER_CHECK) maxOf(prevVec.pNeedReact, nextVec.pNeedReact) else nextVec.pNeedReact,
+                        pNeedReact = if (prevVec.pDanger >= THRESHOLD_DANGER_CHECK || prevVec.pNeedReact >= THRESHOLD_NEED_REACT) {
+                            maxOf(prevVec.pNeedReact, nextVec.pNeedReact)
+                        } else {
+                            nextVec.pNeedReact
+                        },
+                        pContinuation = mergedContinuation,
                         pNeedVision = prevVec.pNeedVision,
                     )
                 }
@@ -558,22 +614,60 @@ class FastQaDecisionRouter(
             memberRefs: List<Triple<String, String, ByteArray>>,
             hasAudio: Boolean,
             isDirectUser: Boolean,
+            roomLabel: String? = null,
         ): String = buildString {
             if (sceneImageCount > 0) {
-                append("媒体说明：前 ").append(sceneImageCount).append(" 张图为房间实时画面")
+                append("前 ").append(sceneImageCount).append(" 张图为房间实时画面")
                 if (memberRefs.isNotEmpty()) {
                     append("；随后依次附带 ").append(memberRefs.size).append(" 张家庭成员参考头像（")
                     append(memberRefs.mapIndexed { idx, (_, name, _) -> "参考图${idx + 1}=$name" }.joinToString("，"))
                     append("）")
                 }
-                if (hasAudio) append("；最后 1 段为室内麦克风采集的真实环境原声")
+                if (hasAudio) append("；最后 1 段音频为室内麦克风刚刚录到的房间人声")
                 append("。\n")
             } else if (hasAudio) {
-                append("媒体说明：上方音频是室内麦克风刚刚采集到的真实环境旁听原声，并非用户主动在 App 打字。\n")
+                append("以上是室内麦克风刚刚录到的一段房间人声。\n")
             } else if (isDirectUser) {
                 append("媒体说明：下方是主人在对话界面亲手打字发来的主动消息。\n")
             }
-            append(rawContext.trim())
+            if (hasAudio && !isDirectUser) {
+                // Keep real causal events (safety/state/override/vision) while stripping passive sensor telemetry
+                // jitter & redundant "待多模态 FastQA 判别" placeholder lines that otherwise dilute Gemma 4's audio attention!
+                val filteredLines = ArrayList<String>()
+                var headerEmitted = false
+                for (rawLine in rawContext.lineSequence()) {
+                    val t = rawLine.trim()
+                    if (t.isEmpty()) continue
+                    if (t.startsWith("当前家居模式:")) {
+                        val modePart = t.substringBefore('|').trim()
+                        val roomPart = roomLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { " | 房间: $it" }.orEmpty()
+                        filteredLines.add("$modePart$roomPart")
+                        headerEmitted = true
+                        continue
+                    }
+                    val isUrgentAlertLine = "告警" in t || "警报" in t || "超标" in t || "异常" in t
+                    if ("| AUDIO |" in t ||
+                        (!isUrgentAlertLine && ("| IOT_TELEMETRY |" in t || "| SYSTEM |" in t || "| VISION |" in t))
+                    ) continue
+                    filteredLines.add(t)
+                }
+                if (!headerEmitted && !roomLabel.isNullOrBlank()) {
+                    filteredLines.add(0, "房间: ${roomLabel.trim()}")
+                }
+                append(filteredLines.joinToString("\n").ifBlank { rawContext.trim() })
+            } else if (!isDirectUser) {
+                // Prevent already-dispatched audio events (annotated with "FastQA 命中唤醒" / "FastQA 静默")
+                // from re-triggering a subsequent concurrent VISION_FRAME FastQA before askButler commits butlerSeq!
+                val filtered = rawContext.lineSequence()
+                    .filterNot { line ->
+                        "| AUDIO |" in line && ("FastQA 命中唤醒" in line || "FastQA 静默" in line)
+                    }
+                    .joinToString("\n")
+                    .trim()
+                append(filtered.ifBlank { rawContext.trim() })
+            } else {
+                append(rawContext.trim())
+            }
         }
 
         fun buildQuestions(
@@ -586,10 +680,15 @@ class FastQaDecisionRouter(
         ): List<FastQaQuestionSpec> = buildList {
             // 1. Universal probes (asked on every input)
             if (!isDirectUser) {
+                val reactPrompt = if (hasAudio) {
+                    "请听上方音频：是否有人在直接呼叫管家提问/下达指令，或发生紧急求救/安全险情？（若是普通闲聊、第三人称谈论管家或无关噪音，答 NO）只答 YES 或 NO。"
+                } else {
+                    "这段输入中，是否明确有人正在直接呼叫 AI 管家并下达指令/提问，或已发生明显安全险情？（如果只是环境平稳或常规传感数值微调，必须答 NO）只答 YES 或 NO。"
+                }
                 add(
                     FastQaQuestionSpec(
                         id = "p_need_react",
-                        prompt = "这段输入（若是音频则属于房间环境旁听原声）中，是否明确有人正在直接呼叫 AI 管家并下达指令/提问，或已发生明显安全险情？（如果只是人与人互相闲聊、对电脑语音输入、打比方提到管家或环境平稳，必须答 NO）只答 YES 或 NO。",
+                        prompt = reactPrompt,
                     ),
                 )
             }
@@ -665,7 +764,7 @@ class FastQaDecisionRouter(
                 add(
                     FastQaQuestionSpec(
                         id = "p_need_vision",
-                        prompt = "仅凭这段声音是否信息不足，需要立刻抓拍一眼同房摄像头画面才能准确判断或回应？只答 YES 或 NO。",
+                        prompt = "用户是否明确要求你查看画面/找人找物，或声音疑似跌倒撞击等安全险情需要调看摄像头确认？（普通语音问答、开关设备或无关闲聊答 NO）只答 YES 或 NO。",
                     ),
                 )
             }

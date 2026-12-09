@@ -489,22 +489,29 @@ class MilocoEngineTest {
         )
         assertTrue(engine.recentEvents(5).any { it.source == "fusion_promoter" && it.summary.contains("突变") })
 
-        // 4. Thermal CRITICAL (>42°C) drops vision frames and stays latched until cooling to <= 38.0°C!
-        assertEquals(ThermalStage.CRITICAL, engine.updateBatteryThermalState(43.2f, charging = true))
-        assertEquals(ThermalStage.CRITICAL, engine.updateBatteryThermalState(40.5f, charging = true))
-        val droppedAt40C = engine.ingestEvent(
+        // 4. Charging flagship phone at 39.5°C stays NORMAL; thermal CRITICAL (>46°C) drops vision frames until cooling to <= 41°C!
+        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(39.5f, charging = true))
+        assertEquals(ThermalStage.CRITICAL, engine.updateBatteryThermalState(46.8f, charging = true))
+        assertEquals(ThermalStage.CRITICAL, engine.updateBatteryThermalState(44.2f, charging = true))
+        val droppedAt44C = engine.ingestEvent(
             PerceptEventInput(
                 eventTimeMs = System.currentTimeMillis(),
                 roomId = "living_room",
                 modality = Modality.VISION,
                 salience = Salience.URGENT,
                 source = "cam_living",
-                summary = "40.5°C 未回落至 38°C 前继续暂停抽帧",
+                summary = "44.2°C 未回落至 43°C 前继续暂停抽帧",
                 mediaRef = MediaRef("cam_living", "hot_f", System.currentTimeMillis(), 0.9f),
             ),
         )
-        assertNull(droppedAt40C)
-        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(38.0f, charging = true))
+        assertNull(droppedAt44C)
+        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(41.0f, charging = true))
+        // Plugged-in flagship hub stays NORMAL at 43.5°C and throttles at 45.0°C; on battery throttles at 43.0°C.
+        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(43.5f, charging = true))
+        assertEquals(ThermalStage.THROTTLED, engine.updateBatteryThermalState(45.2f, charging = true))
+        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(42.8f, charging = true))
+        assertEquals(ThermalStage.THROTTLED, engine.updateBatteryThermalState(43.5f, charging = false))
+        assertEquals(ThermalStage.NORMAL, engine.updateBatteryThermalState(40.5f, charging = false))
         engine.store.close()
     }
 

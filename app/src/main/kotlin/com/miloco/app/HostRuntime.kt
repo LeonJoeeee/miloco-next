@@ -3,13 +3,17 @@ package com.miloco.app
 import android.app.Notification
 import android.app.NotificationChannel as AndroidNotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Uri
+import android.os.IBinder
 import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -294,6 +298,43 @@ object HostRuntime {
     private val _engineeringChatModeFlow = MutableStateFlow(false)
     val engineeringChatModeFlow: StateFlow<Boolean> = _engineeringChatModeFlow.asStateFlow()
     private var hostMicLoopJob: Job? = null
+    @Volatile
+    private var inferenceWorkerBound: Boolean = false
+    private val inferenceWorkerGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val inferenceWorkerConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            inferenceWorkerBound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            // Keep `inferenceWorkerBound = true`: Android retains the BIND_AUTO_CREATE registration
+            // across process death until `unbindService()` is explicitly called.
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            unbindInferenceWorker()
+        }
+    }
+
+    private fun bindInferenceWorkerImportant(intent: Intent) {
+        runCatching {
+            val ok = appContext.bindService(
+                intent,
+                inferenceWorkerConnection,
+                Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+            )
+            if (ok) inferenceWorkerBound = true
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to bind InferenceWorkerService with BIND_IMPORTANT: ${err.message}")
+        }
+    }
+
+    private fun unbindInferenceWorker() {
+        if (inferenceWorkerBound) {
+            runCatching { appContext.unbindService(inferenceWorkerConnection) }
+            inferenceWorkerBound = false
+        }
+    }
 
     fun isHostMicEnabled(): Boolean = _hostMicEnabledFlow.value
 
@@ -1543,6 +1584,8 @@ object HostRuntime {
             val activeGateModel: com.miloco.core.domain.GateModel
             if (!spawnLocalWorker) {
                 // Pure cloud with JEV gate off & local fallback off: zero `:inference` process spawn & zero RAM footprint!
+                inferenceWorkerGeneration.incrementAndGet()
+                unbindInferenceWorker()
                 runCatching { appContext.stopService(Intent(appContext, InferenceWorkerService::class.java)) }
                 createdIsolatedClient = null
                 _hardwareProfileFlow.value = NativeHardwareProfile(
@@ -1564,7 +1607,10 @@ object HostRuntime {
                         putExtra(InferenceWorkerService.EXTRA_PREFERRED_PACK_ID, it)
                     }
                 }
-                runCatching { appContext.startService(buildWorkerIntent()) }
+                val activeWorkerGen = inferenceWorkerGeneration.incrementAndGet()
+                val initWorkerIntent = buildWorkerIntent()
+                bindInferenceWorkerImportant(initWorkerIntent)
+                runCatching { appContext.startService(initWorkerIntent) }
 
                 val client = SupervisorIsolatedInferenceClient(
                     ipcAuthToken = ipcAuthToken,
@@ -1580,8 +1626,12 @@ object HostRuntime {
                         }
                     },
                     onRespawnWorker = {
-                        runCatching { appContext.startService(buildWorkerIntent()) }
-                        delay(220L)
+                        if (inferenceWorkerGeneration.get() != activeWorkerGen) return@SupervisorIsolatedInferenceClient
+                        val respawnIntent = buildWorkerIntent()
+                        unbindInferenceWorker()
+                        bindInferenceWorkerImportant(respawnIntent)
+                        runCatching { appContext.startService(respawnIntent) }
+                        delay(350L)
                     },
                     unconfiguredChatFallback = if (_demoSandboxEnabledFlow.value) {
                         ScriptedButlerBackend()
@@ -1649,18 +1699,30 @@ object HostRuntime {
                 },
                 keyframeDiskCache = createdKeyframeCache,
                 speakerAskHandler = { roomId, prompt ->
+                    // Pre-mute during MIoT RPC so speaker playback starting before HTTP return cannot leak into room mic;
+                    // release the pre-mute immediately if no speaker actually spoke so the room mic is never deafened.
+                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+                    hostAcousticGate.echoGuard.recordSpeakerPlayback(prompt, roomId = roomId, openFollowUpWindow = false)
                     val res = createdEngine.speakViaRoomSpeakerDetailed(roomId = roomId, text = prompt, strictRoomMatch = false)
                     if (res.spoken) {
+                        if (!wasMutedBefore && res.actualRoomId != null && res.actualRoomId != roomId) {
+                            hostAcousticGate.echoGuard.clearMute(roomId)
+                        }
                         hostAcousticGate.echoGuard.recordSpeakerPlayback(prompt, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
                         ""
                     } else {
+                        if (!wasMutedBefore) hostAcousticGate.echoGuard.clearMute(roomId)
                         null
                     }
                 },
                 voiceReplySpeakerHandler = { roomId, text ->
+                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+                    hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = roomId, openFollowUpWindow = false)
                     val res = createdEngine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, strictRoomMatch = true)
                     if (res.spoken) {
                         hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = true)
+                    } else if (!wasMutedBefore) {
+                        hostAcousticGate.echoGuard.clearMute(roomId)
                     }
                     res
                 },
@@ -1711,6 +1773,20 @@ object HostRuntime {
                 secretUnsealer = AndroidKeystoreCrypto::unsealString,
             )
             val tlsMaterial = createdSecurity.ensureInitialized()
+
+            val isDebuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val debugTokenFile = File(appContext.filesDir, ".debug_loopback_token")
+            if (isDebuggable) {
+                runCatching {
+                    debugTokenFile.writeText(createdSecurity.localHostAdminBearerToken, Charsets.UTF_8)
+                    debugTokenFile.setReadable(false, false)
+                    debugTokenFile.setReadable(true, true)
+                    debugTokenFile.setWritable(false, false)
+                    debugTokenFile.setWritable(true, true)
+                }
+            } else {
+                runCatching { if (debugTokenFile.exists()) debugTokenFile.delete() }
+            }
 
             val server = MilocoHttpServer(
                 milocoEngine = createdEngine,
@@ -1785,6 +1861,7 @@ object HostRuntime {
                     createdMiotCameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
                     createdEngine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
                 },
+                enableDebugAudio = isDebuggable,
                 host = "127.0.0.1",
                 port = 1830,
                 enableLanTls = true,
@@ -2095,6 +2172,8 @@ object HostRuntime {
         _butlerProgressFlow.value = null
         runCatching { httpServer?.stop() }
         httpServer = null
+        inferenceWorkerGeneration.incrementAndGet()
+        unbindInferenceWorker()
         runCatching { appContext.stopService(Intent(appContext, InferenceWorkerService::class.java)) }
         isolatedInferenceClient = null
         speechTranscriber = null

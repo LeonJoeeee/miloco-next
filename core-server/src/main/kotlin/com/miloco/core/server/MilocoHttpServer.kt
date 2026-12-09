@@ -1604,7 +1604,7 @@ fun Application.configureMilocoModule(
 
             val runSync = call.request.queryParameters["sync"]?.equals("true", ignoreCase = true) == true
             var lastIngestedSeq: Long? = null
-            val syncTrace = if (runSync && harness.isFastQaAvailable()) {
+            val syncTrace = if (runSync && harness.isFastQaAvailableForAudio()) {
                 harness.ingestAndProcessFastQaCycle(
                     ingestBlock = {
                         for (seg in segments) {
@@ -1742,6 +1742,7 @@ fun Application.configureMilocoModule(
                         when (wsEv) {
                             is WsEvent.ApprovalQueued -> return@collect
                             is WsEvent.EventIngested -> if (wsEv.event.mediaRef != null || wsEv.event.modality == Modality.AUDIO) return@collect
+                            is WsEvent.EventAnnotated -> return@collect
                             is WsEvent.WakeCompleted -> return@collect
                             is WsEvent.ButlerProgress -> return@collect
                             is WsEvent.CameraStatusUpdated -> return@collect
