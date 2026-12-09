@@ -834,7 +834,7 @@ class AnnexBKeyframeExtractor {
     companion object {
         private val START_CODE = byteArrayOf(0, 0, 0, 1)
 
-        internal fun splitAnnexBNalus(data: ByteArray): List<ByteArray> {
+        fun splitAnnexBNalus(data: ByteArray): List<ByteArray> {
             val starts = ArrayList<Pair<Int, Int>>() // (startCodePos, payloadPos)
             var i = 0
             while (i + 2 < data.size) {

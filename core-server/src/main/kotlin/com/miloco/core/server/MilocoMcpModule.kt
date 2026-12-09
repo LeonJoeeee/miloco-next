@@ -267,6 +267,31 @@ private fun buildMilocoMcpServer(
         CallToolResult(content = listOf(TextContent(text)), isError = false)
     }
 
+    // Tool 4: get_weather(city?: String) — read-only public weather tool respecting EgressPolicy
+    server.addTool(
+        name = "get_weather",
+        description = "查询家庭所在地或指定城市的实时天气、空气质量及未来预报（公开只读，遵循零出网/只读联网策略）。",
+        inputSchema = ToolSchema(
+            properties = buildJsonObject {
+                put(
+                    "city",
+                    buildJsonObject {
+                        put("type", "string")
+                        put("description", "可选目标城市名（如 三亚 / 北京海淀 / 东京），留空查询家庭所在地天气")
+                    },
+                )
+            },
+            required = emptyList(),
+        ),
+    ) { req ->
+        val city = req.arguments?.get("city")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val weatherText = harness.queryWeatherPublicReadOnly(city = city.ifEmpty { null })
+        CallToolResult(
+            content = listOf(TextContent(weatherText)),
+            isError = weatherText.startsWith("WEATHER_UNAVAILABLE") || weatherText.startsWith("WEATHER_LOCATION_NOT_FOUND"),
+        )
+    }
+
     // Tool 3: set_home_note(note: String, expiresAt?: String)
     server.addTool(
         name = "set_home_note",

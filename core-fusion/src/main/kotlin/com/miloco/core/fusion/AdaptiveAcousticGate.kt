@@ -116,15 +116,17 @@ class AdaptiveAcousticGate(
         nowMs: Long = System.currentTimeMillis(),
         perceptionPaused: Boolean = false,
         thermalStage: ThermalStage = ThermalStage.NORMAL,
+        roomId: String? = null,
     ): List<AcousticSegment> {
         if (pcmBytes.isEmpty()) return emptyList()
         if (perceptionPaused || thermalStage == ThermalStage.CRITICAL) {
-            if (inSegment || pendingOnset.isNotEmpty()) reset()
+            // Always flush pre-roll, residual bytes, and active segment so pre-pause audio never leaks after resume!
+            reset()
             return emptyList()
         }
-        if (echoGuard.isMutedNow(nowMs)) {
+        if (echoGuard.isMutedNow(nowMs, roomId)) {
             lastMutedByEcho = true
-            if (inSegment || pendingOnset.isNotEmpty() || preRoll.isNotEmpty()) {
+            if (inSegment || pendingOnset.isNotEmpty() || preRoll.isNotEmpty() || residual.size() > 0) {
                 reset()
             }
             return emptyList()
@@ -473,7 +475,9 @@ class HostSpeakerEchoGuard {
     )
 
     @Volatile
-    private var muteUntilMs: Long = 0L
+    private var globalMuteUntilMs: Long = 0L
+
+    private val muteUntilByRoom = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var lastSpokenText: String = ""
@@ -489,17 +493,31 @@ class HostSpeakerEchoGuard {
         val clean = text.trim()
         val estimatedDurationMs = (1_600L + (clean.length.coerceAtMost(80) * 195L)).coerceIn(2_400L, 12_000L)
         val muteEnd = nowMs + estimatedDurationMs
-        muteUntilMs = maxOf(muteUntilMs, muteEnd)
+        val cleanRoom = roomId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanRoom != null) {
+            muteUntilByRoom.merge(cleanRoom, muteEnd) { a, b -> maxOf(a, b) }
+        } else {
+            globalMuteUntilMs = maxOf(globalMuteUntilMs, muteEnd)
+        }
         lastSpokenText = clean
-        if (openFollowUpWindow && !roomId.isNullOrBlank()) {
-            followUpByRoom[roomId] = FollowUpWindow(
+        if (openFollowUpWindow && cleanRoom != null) {
+            followUpByRoom[cleanRoom] = FollowUpWindow(
                 startMs = muteEnd,
                 untilMs = muteEnd + FOLLOW_UP_WINDOW_MS,
             )
         }
     }
 
-    fun isMutedNow(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < muteUntilMs
+    fun isMutedNow(nowMs: Long = System.currentTimeMillis(), roomId: String? = null): Boolean {
+        if (nowMs < globalMuteUntilMs) return true
+        val cleanRoom = roomId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanRoom != null) {
+            val roomEnd = muteUntilByRoom[cleanRoom] ?: 0L
+            return nowMs < roomEnd
+        }
+        // When caller didn't specify a room (legacy single-room call), check if ANY room is actively playing
+        return muteUntilByRoom.values.any { nowMs < it }
+    }
 
     fun isInFollowUpWindow(roomId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (roomId.isNullOrBlank()) return false

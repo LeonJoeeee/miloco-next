@@ -77,6 +77,9 @@ fun main(args: Array<String>) = runBlocking {
     val tlsPort = optValue("tls-port", "MILOCO_TLS_PORT")?.toIntOrNull() ?: 18443
     val enableDebugAudio = optValue("enable-debug-audio", "MILOCO_ENABLE_DEBUG_AUDIO")?.equals("true", ignoreCase = true) == true
     val legacyCameraAsr = optValue("legacy-camera-asr", "MILOCO_LEGACY_CAMERA_ASR")?.equals("true", ignoreCase = true) == true
+    val observeOnly = optValue("observe-only", "MILOCO_OBSERVE_ONLY")?.equals("true", ignoreCase = true) == true
+    val localOnly = optValue("local-only", "MILOCO_LOCAL_ONLY")?.equals("true", ignoreCase = true) == true
+    val auditDirPath = optValue("audit-dir", "MILOCO_AUDIT_DIR")
     val hostMicDevice = optValue("mic-device", "MILOCO_MIC_DEVICE")
     val hostMicRoom = optValue("mic-room", "MILOCO_MIC_ROOM") ?: "living_room"
     val nativeAccelRaw = optValue("native-accel", "MILOCO_NATIVE_ACCEL")?.lowercase() ?: "auto"
@@ -116,6 +119,25 @@ fun main(args: Array<String>) = runBlocking {
     } else {
         null
     }
+    val shadowRecorder: ShadowObservationRecorder? = if (observeOnly || auditDirPath != null) {
+        val dir = File(auditDirPath ?: File(dbFile.parentFile ?: defaultDataDir, "shadow_audit").absolutePath)
+        ShadowObservationRecorder(
+            auditDir = dir,
+            studentModelProvider = {
+                localNativeEngine?.hardwareProfile()?.loadedButlerModelFile
+                    ?: resolvedTriad?.first?.name
+                    ?: "gemma-4-E4B"
+            },
+        )
+    } else {
+        null
+    }
+    if (observeOnly) {
+        engine.setReadOnlyObservationMode(enabled = true) { intercepted ->
+            shadowRecorder?.recordInterceptedAction(intercepted)
+            println("[MilocoShadow] DRY-RUN INTERCEPTED ${intercepted.kind} target=${intercepted.target} room=${intercepted.roomId} detail=${intercepted.detail}")
+        }
+    }
     val fastQaRouter: FastQaDecisionRouter? = localNativeEngine?.let { eng ->
         FastQaDecisionRouter(DirectFastQaExecutor(eng))
     }
@@ -144,21 +166,25 @@ fun main(args: Array<String>) = runBlocking {
             thermalStageProvider = { engine.currentThermalStage() },
         )
     }
-    val initialRouter: ResilientLlmRouter? = initialBaseUrl?.let { baseUrl ->
-        val baseCfg = rawGatewayConfig ?: LlmGatewayConfig(baseUrl = baseUrl, apiKey = initialApiKey)
-        ResilientLlmRouter(
-            config = baseCfg.copy(
-                baseUrl = baseUrl,
-                apiKey = initialApiKey,
-                primaryModel = initialPrimaryModel,
-                defaultReasoningEffort = initialEffort,
-            ),
-            localFallbackBackend = localChatBackend,
-            liveEgressPolicyProvider = { engine.currentEgressPolicy() },
-        )
+    val initialRouter: ResilientLlmRouter? = if (localOnly) {
+        null
+    } else {
+        initialBaseUrl?.let { baseUrl ->
+            val baseCfg = rawGatewayConfig ?: LlmGatewayConfig(baseUrl = baseUrl, apiKey = initialApiKey)
+            ResilientLlmRouter(
+                config = baseCfg.copy(
+                    baseUrl = baseUrl,
+                    apiKey = initialApiKey,
+                    primaryModel = initialPrimaryModel,
+                    defaultReasoningEffort = initialEffort,
+                ),
+                localFallbackBackend = localChatBackend,
+                liveEgressPolicyProvider = { engine.currentEgressPolicy() },
+            )
+        }
     }
     val llmRouterRef = AtomicReference<ResilientLlmRouter?>(initialRouter)
-    val scriptedFallbackBackend = ScriptedButlerBackend()
+    val unconfiguredFallbackBackend = com.miloco.core.harness.HonestUnconfiguredBackend()
     val llmBackend = object : com.miloco.core.domain.InferenceBackend {
         private fun active(): com.miloco.core.domain.InferenceBackend {
             val router = llmRouterRef.get()
@@ -167,7 +193,7 @@ fun main(args: Array<String>) = runBlocking {
             if (localChatBackend != null && (hw?.loadedButlerModelFile != null || hw?.loadedJevModelFile != null)) {
                 return localChatBackend
             }
-            return scriptedFallbackBackend
+            return unconfiguredFallbackBackend
         }
         override val backendName: String
             get() = active().backendName
@@ -236,6 +262,18 @@ fun main(args: Array<String>) = runBlocking {
         onPassiveConversationReady = {
             runCatching { butlerHarness.runPassiveSituationDigest() }
         },
+        onProactiveFrameCaptured = shadowRecorder?.let { rec ->
+            { camId, roomId, changedBlocks, jpegBytes, capturedAtMs ->
+                rec.recordFrame(
+                    cameraId = camId,
+                    roomId = roomId,
+                    trigger = "proactive",
+                    changedBlocks = changedBlocks,
+                    jpegBytes = jpegBytes,
+                    capturedAtMs = capturedAtMs,
+                )
+            }
+        },
         onVoiceWakeCommand = { roomId, camId, transcript ->
             println("[Miloco VoiceWake] room=$roomId cam=$camId transcript=$transcript")
             butlerHarness.askButler(
@@ -271,32 +309,52 @@ fun main(args: Array<String>) = runBlocking {
     // and replace dummy RecordingNotificationChannel entries with real speaker / local-host / WS delivery channels!
     val desktopRiskRouter = RiskRouter(
         store = engine.store,
-        verifierBackendProvider = { llmRouterRef.get() },
-        channels = listOf(
-            object : NotificationChannel {
-                override val channelName: String = "lan_miot_speaker_siren"
-                override val worksOfflineLan: Boolean = false
-                override suspend fun deliverAlert(severity: String, title: String, body: String) {
-                    val text = "紧急警报：$title。$body".take(90)
-                    val res = engine.speakViaRoomSpeakerDetailed(roomId = null, text = text, strictRoomMatch = false)
-                    if (!res.spoken) error("无在线小爱音箱可执行语音警报播报")
-                    cameraHub.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId, openFollowUpWindow = false)
-                    hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId, openFollowUpWindow = false)
-                }
-            },
-            object : NotificationChannel {
-                override val channelName: String = "local_host_siren_red_flash"
-                override val worksOfflineLan: Boolean = true
-                override suspend fun deliverAlert(severity: String, title: String, body: String) {
-                    System.err.println("\u0007[MILOCO EMERGENCY][$severity] $title — $body")
-                    runCatching {
-                        ProcessBuilder("notify-send", "-u", "critical", "Miloco 紧急警报：$title", body)
-                            .redirectErrorStream(true)
-                            .start()
+        verifierBackendProvider = { if (localOnly) null else llmRouterRef.get() },
+        channels = if (observeOnly) {
+            listOf(
+                object : NotificationChannel {
+                    override val channelName: String = "shadow_audit_siren_log"
+                    override val worksOfflineLan: Boolean = true
+                    override suspend fun deliverAlert(severity: String, title: String, body: String) {
+                        shadowRecorder?.recordInterceptedAction(
+                            MilocoEngine.ShadowInterceptedAction(
+                                tsMs = System.currentTimeMillis(),
+                                kind = "emergency_alert",
+                                target = severity,
+                                detail = "$title — $body",
+                            ),
+                        )
+                        println("[MilocoShadow] DRY-RUN ALERT [$severity] $title — $body")
                     }
-                }
-            },
-        ),
+                },
+            )
+        } else {
+            listOf(
+                object : NotificationChannel {
+                    override val channelName: String = "lan_miot_speaker_siren"
+                    override val worksOfflineLan: Boolean = false
+                    override suspend fun deliverAlert(severity: String, title: String, body: String) {
+                        val text = "紧急警报：$title。$body".take(90)
+                        val res = engine.speakViaRoomSpeakerDetailed(roomId = null, text = text, strictRoomMatch = false)
+                        if (!res.spoken) error("无在线小爱音箱可执行语音警报播报")
+                        cameraHub.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId, openFollowUpWindow = false)
+                        hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId, openFollowUpWindow = false)
+                    }
+                },
+                object : NotificationChannel {
+                    override val channelName: String = "local_host_siren_red_flash"
+                    override val worksOfflineLan: Boolean = true
+                    override suspend fun deliverAlert(severity: String, title: String, body: String) {
+                        System.err.println("\u0007[MILOCO EMERGENCY][$severity] $title — $body")
+                        runCatching {
+                            ProcessBuilder("notify-send", "-u", "critical", "Miloco 紧急警报：$title", body)
+                                .redirectErrorStream(true)
+                                .start()
+                        }
+                    }
+                },
+            )
+        },
     )
 
     butlerHarness = ButlerHarness(
@@ -421,6 +479,7 @@ fun main(args: Array<String>) = runBlocking {
             perceptionPausedProvider = { engine.isPerceptionPaused() },
             thermalStageProvider = { engine.currentThermalStage() },
             onAcousticSegment = { rId, srcId, seg ->
+                cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
                 engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
             },
         ).also { it.launch(hostScope) }
@@ -429,6 +488,88 @@ fun main(args: Array<String>) = runBlocking {
         while (isActive) {
             delay(15_000L)
             runCatching { cameraHub.syncStreamsWithTopology() }
+        }
+    }
+    if (shadowRecorder != null) {
+        val bootTs = System.currentTimeMillis()
+        hostScope.launch {
+            engine.wsEvents.collect { ev ->
+                if (ev is com.miloco.core.fusion.WsEvent.EventIngested) {
+                    shadowRecorder.recordEvent(ev.event)
+                }
+            }
+        }
+        hostScope.launch {
+            while (isActive) {
+                delay(5_000L)
+                runCatching {
+                    fastQaRouter?.recentTraces()?.forEach { tr ->
+                        if (tr.timestampMs >= bootTs) {
+                            shadowRecorder.recordDecisionTraceIfNew(tr)
+                        }
+                    }
+                    store.listRecentEpisodes(limit = 24).forEach { ep ->
+                        if (ep.updatedAtMs >= bootTs) {
+                            shadowRecorder.recordEpisodeIfNew(ep)
+                        }
+                    }
+                }
+            }
+        }
+        if (observeOnly) {
+            // Periodic live camera snapshot heartbeat during --observe-only so even a quiet/empty room
+            // records real study frames & triggers real Gemma 4 FastQA evaluations for the Shadow-Mode dataset!
+            hostScope.launch {
+                delay(25_000L)
+                while (isActive) {
+                    runCatching {
+                        val enabledCams = engine.worldSummary().topology.cameras.filter { it.enabled && cameraHub.listCameraStatuses().any { s -> s.cameraId == it.id && !s.shutterClosed } }
+                        for (cam in enabledCams) {
+                            val maskGenBefore = keyframeCache.currentCameraGeneration(cam.id)
+                            val snap = cameraHub.captureMaskedSnapshot(cam.id)
+                            if (snap != null && snap.isNotEmpty()) {
+                                val nowTs = System.currentTimeMillis()
+                                val frameId = "shadow_${cam.id}_$nowTs"
+                                val shadowRef = com.miloco.core.domain.MediaRef(
+                                    cameraId = cam.id,
+                                    frameId = frameId,
+                                    capturedAtMs = nowTs,
+                                    salienceScore = 0.5f,
+                                    privacyMasked = true,
+                                )
+                                val retained = keyframeCache.retainMaskedKeyframe(
+                                    mediaRef = shadowRef,
+                                    maskedJpegBytes = snap,
+                                    expectedGeneration = maskGenBefore,
+                                )
+                                if (retained == null) continue
+                                val relPath = shadowRecorder.recordFrame(
+                                    cameraId = cam.id,
+                                    roomId = cam.primaryRoom,
+                                    trigger = "periodic_shadow",
+                                    changedBlocks = 0,
+                                    jpegBytes = snap,
+                                    capturedAtMs = nowTs,
+                                )
+                                val roomLabel = engine.worldSummary().topology.roomName(cam.primaryRoom)
+                                engine.ingestEvent(
+                                    com.miloco.core.domain.PerceptEventInput(
+                                        eventTimeMs = nowTs,
+                                        roomId = cam.primaryRoom,
+                                        modality = com.miloco.core.domain.Modality.VISION,
+                                        salience = com.miloco.core.domain.Salience.PASSIVE,
+                                        source = cam.id,
+                                        summary = "${roomLabel}影子观测定期抓拍(${cam.name}, file=$relPath)",
+                                        mediaRef = shadowRef,
+                                    ),
+                                )
+                                println("[MilocoShadow] Captured live frame $relPath (${snap.size} bytes) -> room=${cam.primaryRoom}")
+                            }
+                        }
+                    }
+                    delay(90_000L)
+                }
+            }
         }
     }
 
@@ -475,6 +616,7 @@ fun main(args: Array<String>) = runBlocking {
         },
         sharedAcousticGate = hostAcousticGate,
         ambientAudioSegmentHandler = { rId, srcId, seg ->
+            cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
             engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
         },
         enableDebugAudio = enableDebugAudio,
@@ -483,7 +625,7 @@ fun main(args: Array<String>) = runBlocking {
             val savedCustom = runCatching { store.getKv<PersistedAiHostSettings>(KV_V4_AI_SETTINGS) }.getOrNull()
             val hw = localNativeEngine?.hardwareProfile()
             AiEngineSettingsDto(
-                primaryModel = curCfg?.primaryModel ?: "scripted-offline",
+                primaryModel = curCfg?.primaryModel ?: hw?.loadedButlerModelFile?.let { "local:$it" } ?: "unconfigured",
                 fallbackModels = curCfg?.fallbackModels.orEmpty(),
                 reasoningEffort = effortRef.get(),
                 disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
@@ -551,7 +693,7 @@ fun main(args: Array<String>) = runBlocking {
                 nextCustomKey ?: rawGatewayConfig?.apiKey.orEmpty()
             }
 
-            if (effectiveBase != null) {
+            if (!localOnly && effectiveBase != null) {
                 val existingRouter = llmRouterRef.get()
                 if (existingRouter != null) {
                     val cur = existingRouter.currentConfig()
@@ -594,7 +736,7 @@ fun main(args: Array<String>) = runBlocking {
             val finalCfg = llmRouterRef.get()?.currentConfig()
             val hw = localNativeEngine?.hardwareProfile()
             AiEngineSettingsDto(
-                primaryModel = finalCfg?.primaryModel ?: "scripted-offline",
+                primaryModel = finalCfg?.primaryModel ?: hw?.loadedButlerModelFile?.let { "local:$it" } ?: "unconfigured",
                 fallbackModels = finalCfg?.fallbackModels.orEmpty(),
                 reasoningEffort = effortRef.get(),
                 disturbanceSensitivity = engine.currentDisturbanceSensitivity(),
@@ -660,7 +802,11 @@ fun main(args: Array<String>) = runBlocking {
     println("============================================================")
     println("Miloco v6 Living Butler Host 已启动 (Unified Gemma 4 FastQA)")
     println("  DB:      ${dbFile.absolutePath}")
-    println("  Cloud:   ${llmRouterRef.get()?.currentConfig()?.primaryModel ?: "scripted-offline"} (effort=${effortRef.get()})")
+    if (observeOnly) {
+        println("  MODE:    STRICT READ-ONLY SHADOW OBSERVATION (--observe-only: ZERO device actuation / ZERO scenes / ZERO speaker TTS)")
+        println("  Audit:   ${shadowRecorder?.auditDir?.absolutePath}")
+    }
+    println("  Cloud:   ${if (localOnly) "DISABLED (--local-only 纯本地推理)" else (llmRouterRef.get()?.currentConfig()?.primaryModel ?: "scripted-offline")} (effort=${effortRef.get()})")
     println(
         "  Local:   " + if (localNativeEngine != null && resolvedTriad != null) {
             "${resolvedTriad.first.name} (accel=$nativeAccelPref, jni=${resolvedNativeLibDir?.absolutePath})"

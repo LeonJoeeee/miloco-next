@@ -73,6 +73,7 @@ fun MiCameraGovernanceSection(
     cameraHub: AndroidMaskedCameraHub?,
     localSensorsEnabled: Boolean,
     hostMicEnabled: Boolean = false,
+    hostMicRoomName: String = "",
     perceptionPaused: Boolean = false,
     allowKeyframeEgress: Boolean = false,
     zeroEgress: Boolean = false,
@@ -102,8 +103,12 @@ fun MiCameraGovernanceSection(
     val unmaskedEnabledCams = remember(enabledCams) { enabledCams.filter { it.privacyMasks.isEmpty() } }
 
     fun describeCameraFrameStatus(cam: CameraSpec, health: CameraHealthState): String {
+        val missStatus = com.miloco.app.HostRuntime.cameraLiveStatusLabel(cam.id)
+        if (!missStatus.isNullOrBlank()) return missStatus
+        if (com.miloco.app.HostRuntime.isMiotCameraFresh(cam.id)) return "画面正常"
         val latest = cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id)
         val hasUrl = !cameraHub?.listRegisteredSnapshotUrls()?.get(cam.id).isNullOrBlank()
+        val isMiotCam = cam.id.startsWith("cam_miot_") || cam.linkedDeviceIds.isNotEmpty()
         return when (health) {
             CameraHealthState.ONLINE -> "画面正常"
             CameraHealthState.SHUTTER_SLEEP -> "镜头休眠"
@@ -117,6 +122,7 @@ fun MiCameraGovernanceSection(
                     }.getOrNull()
                     if (t != null) "上次画面 $t" else "近期无新画面"
                 }
+                isMiotCam -> "米家局域网直连待命"
                 hasUrl || cam.id == "cam_living" -> "暂无近期画面"
                 else -> "尚未配置画面地址"
             }
@@ -413,10 +419,12 @@ fun MiCameraGovernanceSection(
                     onClick = { showMaskEditor = !showMaskEditor },
                 )
 
+                var livePreviewJpeg by remember(cam.id) { mutableStateOf<ByteArray?>(null) }
                 if (showMaskEditor) {
-                    val previewJpeg = remember(cam.id, previewTick) {
-                        cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id)?.maskedJpegBytes
-                    }
+                    val previewJpeg = livePreviewJpeg
+                        ?: remember(cam.id, previewTick) {
+                            cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id)?.maskedJpegBytes
+                        }
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         key(cam.id) {
                             MiPrivacyMaskEditor(
@@ -425,16 +433,28 @@ fun MiCameraGovernanceSection(
                                 existingMasks = cam.privacyMasks,
                                 latestPreviewJpeg = previewJpeg,
                                 onRefreshPreview = {
-                                    previewTick += 1L
-                                    onToast(
-                                        if (cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id) != null) {
-                                            "已刷新最新画面"
+                                    scope.launch {
+                                        val fresh = runCatching {
+                                            com.miloco.app.HostRuntime.captureLiveCameraSnapshot(cam.id)
+                                        }.getOrNull()
+                                        if (fresh != null && fresh.isNotEmpty()) {
+                                            livePreviewJpeg = fresh
+                                            previewTick += 1L
+                                            onToast("已刷新最新画面（${fresh.size / 1024} KB）")
                                         } else {
-                                            "尚未收到该机位画面，请检查接入设置或镜头状态"
-                                        },
-                                    )
+                                            previewTick += 1L
+                                            onToast(
+                                                if (cameraHub?.pipeline?.ringBuffer?.latestForCamera(cam.id) != null) {
+                                                    "已刷新最新画面"
+                                                } else {
+                                                    "尚未收到该机位画面，请确认已开启授权且与摄像头在同一局域网"
+                                                },
+                                            )
+                                        }
+                                    }
                                 },
                                 onSaveMasks = { updatedMasks ->
+                                    livePreviewJpeg = null
                                     onSaveMasks(cam.id, updatedMasks)
                                     previewTick += 1L
                                 },
@@ -467,14 +487,14 @@ fun MiCameraGovernanceSection(
                             .padding(horizontal = 20.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        if (cam.id.startsWith("cam_miot_") && urlDraft.isBlank()) {
+                        if ((cam.id.startsWith("cam_miot_") || cam.linkedDeviceIds.isNotEmpty()) && urlDraft.isBlank()) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MiColors.CardSoft,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = "已同步该摄像头的在线与镜头休眠状态。如需获取画面，可填入 NAS、go2rtc 或 Home Assistant 提供的局域网 HTTP JPEG 快照地址。",
+                                    text = "已内置小米摄像头局域网直连（MISS + CS2）与本机硬件解码，开启上方「允许管家看画面」后即可直接抓拍与看图；如使用第三方相机也可在此填入局域网 HTTP 快照地址。",
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
                                     color = MiColors.TextSecondary,
@@ -537,27 +557,33 @@ fun MiCameraGovernanceSection(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            val canCapture = urlDraft.isNotBlank() ||
+                                cam.id == "cam_living" ||
+                                cam.id.startsWith("cam_miot_") ||
+                                cam.linkedDeviceIds.isNotEmpty()
                             OutlinedButton(
-                                enabled = !testingCapture && cameraHub != null && (urlDraft.isNotBlank() || cam.id == "cam_living"),
+                                enabled = !testingCapture && canCapture,
                                 shape = RoundedCornerShape(12.dp),
                                 onClick = {
-                                    val hub = cameraHub ?: return@OutlinedButton
                                     scope.launch {
                                         testingCapture = true
                                         val bytes = runCatching {
                                             if (urlDraft.isNotBlank()) {
-                                                hub.testDraftSnapshotUrl(cam.id, urlDraft)
+                                                cameraHub?.testDraftSnapshotUrl(cam.id, urlDraft)
                                             } else {
-                                                hub.captureMaskedSnapshot(cam.id)
+                                                com.miloco.app.HostRuntime.captureLiveCameraSnapshot(cam.id)
                                             }
                                         }.getOrNull()
+                                        if (bytes != null && bytes.isNotEmpty()) {
+                                            livePreviewJpeg = bytes
+                                        }
                                         previewTick += 1L
                                         testingCapture = false
                                         if (bytes != null && bytes.isNotEmpty()) {
                                             showMaskEditor = true
                                             onToast("测试抓拍成功（${bytes.size / 1024} KB）")
                                         } else {
-                                            onToast("未能收到有效画面，请检查地址或镜头状态")
+                                            onToast("未能收到有效画面，请确认已开启授权且与摄像头在同一局域网")
                                         }
                                     }
                                 },
@@ -613,11 +639,11 @@ fun MiCameraGovernanceSection(
                 )
                 MiInsetDivider(startIndent = 16.dp)
                 MiListRow(
-                    title = "使用这部手机的环境麦克风",
+                    title = "手机临时环境耳（桌面房间监听）",
                     subtitle = when {
                         perceptionPaused -> "感知休眠中，恢复感知后可开启"
-                        hostMicEnabled -> "16 kHz 易失内存收音中（不落盘，后台持续监听）"
-                        else -> "关闭 · 不采集本机麦克风声音"
+                        hostMicEnabled -> "「${hostMicRoomName.ifBlank { "当前房间" }}」静默监听中 · 仅内存不落盘 · 必要时走本房音箱"
+                        else -> "关闭 · 开启后把手机放桌面充当房间耳朵（家人聊天静默感知不插嘴）"
                     },
                     showChevron = false,
                     trailingContent = {

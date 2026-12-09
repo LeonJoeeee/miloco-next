@@ -235,6 +235,36 @@ class MilocoEngine private constructor(
     private val butlerSceneCooldownMs = 15_000L
 
     /**
+     * Kernel-level Shadow / Read-Only Observation Mode (`--observe-only`):
+     * guarantees 100% ZERO physical device actuation, ZERO scene triggers, and ZERO speaker TTS
+     * across ALL 4 driver execution paths (`executeDeviceCommand`, `approvePendingAction`,
+     * `speakViaRoomSpeakerDetailed`, `executeScene`) while recording intended actions for auditing.
+     */
+    data class ShadowInterceptedAction(
+        val tsMs: Long,
+        val kind: String,
+        val target: String,
+        val detail: String,
+        val roomId: String? = null,
+    )
+
+    @Volatile
+    private var readOnlyObservationMode: Boolean = false
+
+    @Volatile
+    private var onShadowIntercepted: ((ShadowInterceptedAction) -> Unit)? = null
+
+    fun setReadOnlyObservationMode(
+        enabled: Boolean,
+        onIntercepted: ((ShadowInterceptedAction) -> Unit)? = null,
+    ) {
+        readOnlyObservationMode = enabled
+        onShadowIntercepted = onIntercepted
+    }
+
+    fun isReadOnlyObservationMode(): Boolean = readOnlyObservationMode
+
+    /**
      * Strictly in-memory ring of recent 16kHz PCM16LE ambient audio segments keyed by `segmentId`.
      * Raw PCM audio is NEVER written to SQLite or disk; entries expire after 90 seconds or bounded capacity.
      */
@@ -823,32 +853,43 @@ class MilocoEngine private constructor(
             val butlerFrom = butlerSeq
             val prevGate = gateSeq
             val latestSeq = store.latestIngestSeq()
-            val unconsumed = if (latestSeq > butlerFrom) {
+            val unconsumedAll = if (latestSeq > butlerFrom) {
                 store.tailEventsInSeqRange(butlerFrom, upToSeqInclusive = latestSeq, limit = 500)
             } else {
                 emptyList()
             }
+
+            // FIFO ambient audio queue: process the EARLIEST live non-expired in-memory PCM segment first
+            // and cap `toSeq` at its seq if another live audio segment follows it, so back-to-back or
+            // multi-room utterances are NEVER skipped or overwritten!
+            val liveAudioMatches: List<Pair<PerceptEvent, InMemoryAudioEntry>> = if (perceptionPausedFlag) {
+                emptyList()
+            } else {
+                synchronized(inMemoryAudioOrder) {
+                    pruneExpiredAudioLocked(nowMs)
+                    unconsumedAll.mapNotNull { ev ->
+                        if (ev.modality != Modality.AUDIO) return@mapNotNull null
+                        val sid = ev.payload["audio_segment_id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                        val entry = inMemoryAudioById[sid] ?: return@mapNotNull null
+                        ev to entry
+                    }
+                }
+            }
+            val selectedAudioPair = liveAudioMatches.firstOrNull()
+            val hasLaterLiveAudio = liveAudioMatches.size > 1
+            val unconsumed = if (selectedAudioPair != null && hasLaterLiveAudio) {
+                val cutoffSeq = selectedAudioPair.first.ingestSeq
+                unconsumedAll.filter { it.ingestSeq <= cutoffSeq }
+            } else {
+                unconsumedAll
+            }
+
             val toSeq = unconsumed.lastOrNull()?.ingestSeq ?: butlerFrom
             val keyframeRefs = unconsumed.mapNotNull { it.mediaRef }.takeLast(3)
             val hasHardAlarm = unconsumed.any { it.salience == Salience.SAFETY_ALERT }
-
-            // Attach the latest non-expired volatile in-memory PCM segment (cleared immediately when perceptionPaused!)
-            val latestAudioEv = if (perceptionPausedFlag) {
-                null
-            } else {
-                unconsumed.lastOrNull { ev ->
-                    ev.modality == Modality.AUDIO && ev.payload["audio_segment_id"]?.jsonPrimitive?.contentOrNull != null
-                }
-            }
+            val latestAudioEv = selectedAudioPair?.first
             val segId = latestAudioEv?.payload?.get("audio_segment_id")?.jsonPrimitive?.contentOrNull
-            val audioEntry = if (segId != null) {
-                synchronized(inMemoryAudioOrder) {
-                    pruneExpiredAudioLocked(nowMs)
-                    inMemoryAudioById[segId]
-                }
-            } else {
-                null
-            }
+            val audioEntry = selectedAudioPair?.second
 
             val rendered = buildString {
                 append("当前家居模式: ").append(blackboard.houseMode.name)
@@ -892,6 +933,9 @@ class MilocoEngine private constructor(
         gateSeq = maxOf(gateSeq, toSeq)
         store.commitGateCursor(gateSeq, totalGateChecks)
         pendingUrgentSeqs.removeAll { it <= toSeq }
+        if (pendingUrgentSeqs.isNotEmpty() || pendingSafetySeqs.isNotEmpty()) {
+            wakeSignal.trySend(Unit)
+        }
     }
 
     /**
@@ -944,6 +988,7 @@ class MilocoEngine private constructor(
     suspend fun prepareButlerWakePacket(
         reason: WakeReason,
         nowMs: Long = System.currentTimeMillis(),
+        stopBeforePendingAmbientAudio: Boolean = false,
     ): FusedContextPacket = stateMutex.withLock {
         val butlerFrom = butlerSeq
         val targetMaxSeq = when (reason) {
@@ -954,7 +999,23 @@ class MilocoEngine private constructor(
         val requiredSpan = (targetMaxSeq - butlerFrom).coerceAtLeast(0L).toInt()
         val fetchLimit = maxOf(requiredSpan, 500)
 
-        val newEvents = store.eventsInSeqRange(butlerFrom, limit = fetchLimit)
+        val rawNewEvents = store.eventsInSeqRange(butlerFrom, limit = fetchLimit)
+        val newEvents = if (stopBeforePendingAmbientAudio && !perceptionPausedFlag) {
+            val firstPendingAudioSeq = synchronized(inMemoryAudioOrder) {
+                pruneExpiredAudioLocked(nowMs)
+                rawNewEvents.firstOrNull { ev ->
+                    ev.modality == Modality.AUDIO &&
+                        ev.payload["audio_segment_id"]?.jsonPrimitive?.contentOrNull?.let { inMemoryAudioById.containsKey(it) } == true
+                }?.ingestSeq
+            }
+            if (firstPendingAudioSeq != null) {
+                rawNewEvents.filter { it.ingestSeq < firstPendingAudioSeq }
+            } else {
+                rawNewEvents
+            }
+        } else {
+            rawNewEvents
+        }
         val toSeq = newEvents.lastOrNull()?.ingestSeq ?: butlerFrom
 
         val lookbackStart = store.seqBeforeTime(nowMs - config.lookbackWindowMs, butlerFrom)
@@ -1210,6 +1271,34 @@ class MilocoEngine private constructor(
                 )
             }
 
+            if (readOnlyObservationMode) {
+                if (command.actor is CommandActor.Butler) {
+                    for ((propToTrack, trackedActionId) in registeredProps) {
+                        overrides.rollbackFailedInFlightButlerAction(command.deviceId, propToTrack, trackedActionId)
+                    }
+                }
+                runCatching {
+                    onShadowIntercepted?.invoke(
+                        ShadowInterceptedAction(
+                            tsMs = nowMs,
+                            kind = "device_command",
+                            target = "${device.id}.${command.property}",
+                            detail = "name=${device.name} value=${command.value} actor=${command.actor} reason=${command.reason}",
+                            roomId = device.roomId,
+                        ),
+                    )
+                }
+                return@withLock CommandOutcome.Executed(
+                    com.miloco.core.domain.CommandReceipt(
+                        deviceId = command.deviceId,
+                        property = command.property,
+                        previousValue = device.properties[command.property],
+                        newValue = command.value,
+                        risk = risk,
+                        executedAtMs = nowMs,
+                    ),
+                )
+            }
             val rawReceipt = try {
                 driver.executeRaw(command, nowMs).copy(risk = risk)
             } catch (t: Throwable) {
@@ -1308,6 +1397,29 @@ class MilocoEngine private constructor(
                 humanApproved = true,
                 reason = approval.reason ?: "成年住户核身批准高危操作",
             )
+            if (readOnlyObservationMode) {
+                runCatching {
+                    onShadowIntercepted?.invoke(
+                        ShadowInterceptedAction(
+                            tsMs = nowMs,
+                            kind = "approved_device_command",
+                            target = "${cmd.deviceId}.${cmd.property}",
+                            detail = "name=${liveDevice.name} value=${cmd.value} approver=$approvingMemberId",
+                            roomId = liveDevice.roomId,
+                        ),
+                    )
+                }
+                return@withLock CommandOutcome.Executed(
+                    com.miloco.core.domain.CommandReceipt(
+                        deviceId = cmd.deviceId,
+                        property = cmd.property,
+                        previousValue = liveDevice.properties[cmd.property],
+                        newValue = cmd.value,
+                        risk = ActuationRisk.IRREVERSIBLE,
+                        executedAtMs = nowMs,
+                    ),
+                )
+            }
             val receipt = driver.executeRaw(cmd, nowMs).copy(risk = ActuationRisk.IRREVERSIBLE)
             blackboard.updateDevicePropertyAt(cmd.deviceId, cmd.property, cmd.value, nowMs)
             persistMockDevicesLocked()
@@ -1474,6 +1586,25 @@ class MilocoEngine private constructor(
         deviceId: String? = null,
         strictRoomMatch: Boolean = false,
     ): SpeakerSpeakResult {
+        if (readOnlyObservationMode) {
+            runCatching {
+                onShadowIntercepted?.invoke(
+                    ShadowInterceptedAction(
+                        tsMs = System.currentTimeMillis(),
+                        kind = "speaker_tts",
+                        target = roomId ?: deviceId ?: "auto",
+                        detail = text,
+                        roomId = roomId,
+                    ),
+                )
+            }
+            return SpeakerSpeakResult(
+                spoken = true,
+                actualRoomId = roomId,
+                speakerId = "shadow_muted_speaker",
+                speakerName = "[SHADOW_MUTED_SPEAKER]",
+            )
+        }
         val activeDriver = stateMutex.withLock {
             if (blackboard.hostRunState == HostRunState.HOME_HOST) driver else null
         } ?: return SpeakerSpeakResult(spoken = false)
@@ -1534,7 +1665,21 @@ class MilocoEngine private constructor(
             )
         }
 
-        driver.triggerScene(cleanId, nowMs)
+        if (readOnlyObservationMode) {
+            runCatching {
+                onShadowIntercepted?.invoke(
+                    ShadowInterceptedAction(
+                        tsMs = nowMs,
+                        kind = "scene_trigger",
+                        target = target.sceneId,
+                        detail = "name=${target.name} actor=$actor reason=$reason",
+                        roomId = target.roomId,
+                    ),
+                )
+            }
+        } else {
+            driver.triggerScene(cleanId, nowMs)
+        }
         if (actor is CommandActor.Butler) {
             lastButlerSceneTriggerAtMs[cleanId] = nowMs
         }

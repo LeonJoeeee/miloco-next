@@ -657,6 +657,8 @@ function renderFastQaTraceCard(tr) {
       ${renderFastQaProbBar('需上云 p_cloud', v.pNeedCloud, '#7c3aed')}
       ${visionBadges.length ? `<div class="fqa-hw-row">${visionBadges.join('')}</div>` : ''}
       <div class="eng-meta">prefill ${tr.prefillMs || 0}ms · FastQA ${tr.fastQaMs || 0}ms · decode ${tr.decodeMs || 0}ms${mtpText}</div>
+      ${tr.recordedNote ? `<div class="eng-code" style="margin-top:4px;border-left:3px solid var(--accent)">静默记忆原文：${esc(tr.recordedNote)}</div>` : ''}
+      ${tr.verifierSummary ? `<div class="eng-code" style="margin-top:4px;border-left:3px solid var(--danger)">安全复核详情：${esc(tr.verifierSummary)}</div>` : ''}
       ${tr.note ? `<div class="eng-meta">${esc(tr.note)}</div>` : ''}
     </div>
   `;
@@ -1485,7 +1487,17 @@ function renderEngineeringBody(forceRebuildEyes = false) {
         <div class="eng-meta">Prompt ${selEp.usage?.promptTokens || 0} (Cache ${cacheRate}%) · Completion ${selEp.usage?.completionTokens || 0} · Steps ${selEp.stepsUsed || 0}</div>
         ${selEp.decisionTrace ? renderFastQaTraceCard(selEp.decisionTrace) : ''}
         ${selEp.userPrompt ? `<div class="eng-code">输入：${esc(selEp.userPrompt)}</div>` : ''}
-        ${selEp.turnContextPreview ? `<details style="margin-top:6px"><summary class="eng-meta" style="cursor:pointer">本轮增量上下文预览（前 4000 字，${selEp.turnContextPreview.length} 字）</summary><div class="eng-code">${esc(selEp.turnContextPreview)}</div></details>` : ''}
+        ${selEp.contextBreakdown ? `
+          <details style="margin-top:6px">
+            <summary class="eng-meta" style="cursor:pointer">完整 Context 构成（${esc(selEp.contextBreakdown.inputChannel)} · 角色 ${esc(selEp.contextBreakdown.callerRole)} · 历史 ${selEp.contextBreakdown.historyTurnCount || 0} 轮 · 工具 ${(selEp.contextBreakdown.toolDeclarations || []).length} 个 · 约 ${selEp.contextBreakdown.estimatedPromptChars || 0} 字）</summary>
+            <details style="margin:6px 0 0 10px"><summary class="eng-meta" style="cursor:pointer">1. System Prompt & 房屋图谱（${(selEp.contextBreakdown.systemPrompt || '').length} 字）</summary><div class="eng-code">${esc(selEp.contextBreakdown.systemPrompt || '')}</div></details>
+            <details style="margin:6px 0 0 10px"><summary class="eng-meta" style="cursor:pointer">2. 挂载 Tools（${(selEp.contextBreakdown.toolDeclarations || []).length} 个）</summary><div class="eng-code">${esc((selEp.contextBreakdown.toolDeclarations || []).join(', '))}</div></details>
+            <details style="margin:6px 0 0 10px"><summary class="eng-meta" style="cursor:pointer">3. 家庭档案 / 家规 / 记忆 / 情景认知</summary><div class="eng-code">${esc(selEp.contextBreakdown.householdAndMemoryBlock || '（空）')}</div></details>
+            <details style="margin:6px 0 0 10px"><summary class="eng-meta" style="cursor:pointer">4. 历史会话与 KV-Cache 边界（${selEp.contextBreakdown.historyTurnCount || 0} 轮 · hash=${esc(selEp.contextBreakdown.kvPrefixHash || '-')}）</summary><div class="eng-code">${esc(selEp.contextBreakdown.historyPreview || '（无前序历史轮次）')}</div></details>
+            <details style="margin:6px 0 0 10px"><summary class="eng-meta" style="cursor:pointer">5. 本轮实时快照与输入增量</summary><div class="eng-code">${esc(selEp.contextBreakdown.currentTurnDelta || '')}</div></details>
+            ${(selEp.contextBreakdown.attachedMediaRefs || []).length ? `<div class="eng-code" style="margin:6px 0 0 10px">6. 实际送入媒体：${esc(selEp.contextBreakdown.attachedMediaRefs.join(', '))}</div>` : ''}
+          </details>
+        ` : (selEp.turnContextPreview ? `<details style="margin-top:6px"><summary class="eng-meta" style="cursor:pointer">本轮增量上下文预览（前 4000 字，${selEp.turnContextPreview.length} 字）</summary><div class="eng-code">${esc(selEp.turnContextPreview)}</div></details>` : '')}
       </div>
     `;
 

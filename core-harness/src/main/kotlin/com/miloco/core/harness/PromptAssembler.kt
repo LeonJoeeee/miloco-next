@@ -2,6 +2,7 @@ package com.miloco.core.harness
 
 import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
+import com.miloco.core.domain.ChatToolCall
 import com.miloco.core.domain.CooldownSummary
 import com.miloco.core.domain.DisturbanceSensitivity
 import com.miloco.core.domain.EpisodeRecord
@@ -32,6 +33,10 @@ data class AssembledPrompt(
     val currentTurnUserDelta: String,
     val persistedTurnUserDelta: String = currentTurnUserDelta,
     val messages: List<ChatMessage>,
+    val systemPromptText: String = "",
+    val householdAndMemorySummary: String = "",
+    val historyTurnCount: Int = 0,
+    val historyPreview: String = "",
 )
 
 /**
@@ -113,6 +118,7 @@ object PromptAssembler {
         householdProfile: HouseholdProfile? = null,
         scenes: List<HomeScene> = emptyList(),
         disturbanceSensitivity: DisturbanceSensitivity = DisturbanceSensitivity.BALANCED,
+        callerRole: MemberRole = MemberRole.ADMIN,
     ): Pair<String, String> {
         val constraints = memories
             .filter { it.tier == MemoryTier.OVERRIDE_CONSTRAINT }
@@ -134,7 +140,7 @@ object PromptAssembler {
             appendLine("1. 【知情识人、默默观察】：结合「情景认知板（Living Situation State）」、家庭成员/常客档案与参考照，记住谁在哪个房间、刚聊了什么计划、正在热饭/洗衣等家务；听到家人和朋友日常闲聊时，只用 update_situation_state 默默记下要点，绝不插嘴打断；认人拿不准时标记「未识别访客」，严禁将新坐到原位的人套用为之前的人。")
             appendLine("2. 【自主分寸发声准则（核心）】：绝不机械复读或啰嗦！")
             appendLine("   - 【静默执行（不调 ask_via_speaker）】：住户在当前房间让你做肉眼立即可见的事（如在书房说「管家关灯/开灯/拉窗帘」），直接 control_device 干脆办妥即可，不用再开音箱废话！")
-            appendLine("   - 【轻声简短回复（调 1 次 ask_via_speaker，<=25 字，播在住户当前房间）】：① 跨房间/视线外操作（如在书房让关主卧空调或客厅扫地机，办完回一句「主卧空调已经关好了」）；② 纯查询问答（天气/温度/谁在家/日程）；③ 设备离线、操作失败或需要审批；④ 确有人在家且未在近期主动关怀冷却列表里的饭点/吃药/厨电热好/贴心舒适提醒。")
+            appendLine("   - 【轻声简短回复（仅环境语音/主动唤醒时调 1 次 ask_via_speaker，<=25 字，播在住户当前房间；手机 App 文字对话直接用文字回答，除非住户明确要求音箱播报，绝不乱调 ask_via_speaker）】：① 跨房间/视线外操作（如在书房语音让关主卧空调，办完回一句「主卧空调已经关好了」）；② 环境语音纯查询问答（天气/温度/谁在家/日程）；③ 设备离线、操作失败或需要审批；④ 确有人在家且未在近期主动关怀冷却列表里的饭点/吃药/厨电热好/贴心舒适提醒。")
             appendLine("   - 【无人在家绝不空屋喊话】：当全屋处于 AWAY 或无人可确认在场时，到点提醒和日常关怀一律静默跳过，绝不对空房间播报；每轮非紧急最多只允许音箱发声 1 次。")
             appendLine("3. 【语音同音纠错与直令优先】：本地离线 ASR 偶有近音误字（例如在书房且书房灯开着时听到「管家关东」「管家关登」就是「关灯」，「开空条」就是「开空调」），结合当前房间设备状态自然理解并直接执行。红线禁令（taboos_and_lessons）与 30 分钟接管冷却红牌仅约束「无住户要求时的后台自主巡检」；只要是住户本人当前在聊天或语音里明确要求的开关灯/调空调，必须直接调用 control_device 执行，绝不搬出冷却期拒绝主人直令；SLEEP 睡眠模式下非紧急禁止主动调用 ask_via_speaker。")
             appendLine("4. 【厨电与日常家电常识】：微蒸烤一体箱、烤箱、电饭煲、烧水壶、空气炸锅运行中腔体温度上升（如 36→107°C）是住户正在正常加热食物，绝不是房间起火或环境升温！加热中静默 NO_OP 并用 update_situation_state 记一句「微蒸烤加热中」即可，严禁在加热过程中播报废话提醒；等状态进入 JUST_FINISHED 且住户在家时，才可轻声提醒一次「微蒸烤热好了」。常通电智能插座低功率待机（<10W）属正常待命，严禁为省电擅自断电。")
@@ -174,13 +180,21 @@ object PromptAssembler {
             }
             for (d in devicesSorted) {
                 // Static capabilities & property names ONLY — volatile live values stay in Layer 3 delta to preserve KV-Cache!
-                val wProps = if (d.writableProperties.isNotEmpty()) d.writableProperties else d.properties.keys
-                val renderedProps = wProps.sorted().joinToString(",") { p ->
-                    val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
-                    if (label != null) "$p($label)" else p
-                }
+                // Codex #30: NEVER mislabel read-only sensor properties as `writableProps`!
                 val modelSuffix = if (d.model.isNotBlank()) " model=${d.model}" else ""
-                appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId}$modelSuffix writableProps=[$renderedProps]")
+                if (d.writableProperties.isNotEmpty()) {
+                    val renderedProps = d.writableProperties.sorted().joinToString(",") { p ->
+                        val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
+                        if (label != null) "$p($label)" else p
+                    }
+                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId}$modelSuffix writableProps=[$renderedProps]")
+                } else {
+                    val renderedRo = d.properties.keys.sorted().joinToString(",") { p ->
+                        val label = d.propertyLabels[p]?.takeIf { it.isNotBlank() }
+                        if (label != null) "$p($label)" else p
+                    }
+                    appendLine("device ${d.id} [${d.category}] name=${d.name} room=${d.roomId}$modelSuffix readOnlyProps=[$renderedRo]")
+                }
             }
             val enabledScenes = scenes.filter { it.enabled }.sortedBy { it.sceneId }
             if (enabledScenes.isNotEmpty()) {
@@ -192,44 +206,51 @@ object PromptAssembler {
             }
             appendLine("</house_atlas>")
             appendLine()
-            appendLine("<family_profiles>")
-            for (m in membersSorted) {
-                appendLine("- ${m.id}: ${m.name} (role=${m.role})")
-            }
-            if (householdProfile != null && !householdProfile.isEffectivelyEmpty()) {
-                appendLine(householdProfile.renderMarkdownForPrompt())
-            }
-            appendLine("</family_profiles>")
-            appendLine()
-            appendLine("<pinned_directives>")
-            if (userTold.isEmpty()) {
-                appendLine("- (暂无住户显式置顶交代)")
-            } else {
-                for (u in userTold) {
-                    appendLine("- [${u.memoryId}] ${u.content}")
+            // Codex #3: Isolate adult family bio, emergency contacts, directives, and routines from CHILD / GUEST roles!
+            if (callerRole.canApproveIrreversible) {
+                appendLine("<family_profiles>")
+                for (m in membersSorted) {
+                    appendLine("- ${m.id}: ${m.name} (role=${m.role})")
                 }
-            }
-            appendLine("</pinned_directives>")
-            appendLine()
-            appendLine("<taboos_and_lessons>")
-            if (constraints.isEmpty()) {
-                appendLine("- (暂无人工接管红线禁令)")
-            } else {
-                for (c in constraints) {
-                    appendLine("- [${c.memoryId}] ${c.content}")
+                if (householdProfile != null && !householdProfile.isEffectivelyEmpty()) {
+                    appendLine(householdProfile.renderMarkdownForPrompt())
                 }
-            }
-            appendLine("</taboos_and_lessons>")
-            appendLine()
-            appendLine("<established_routines>")
-            if (confirmedHabits.isEmpty()) {
-                appendLine("- (暂无已确认日常默契)")
-            } else {
-                for (h in confirmedHabits) {
-                    appendLine("- [${h.memoryId}] ${h.content}")
+                appendLine("</family_profiles>")
+                appendLine()
+                appendLine("<pinned_directives>")
+                if (userTold.isEmpty()) {
+                    appendLine("- (暂无住户显式置顶交代)")
+                } else {
+                    for (u in userTold) {
+                        appendLine("- [${u.memoryId}] ${u.content}")
+                    }
                 }
+                appendLine("</pinned_directives>")
+                appendLine()
+                appendLine("<taboos_and_lessons>")
+                if (constraints.isEmpty()) {
+                    appendLine("- (暂无人工接管红线禁令)")
+                } else {
+                    for (c in constraints) {
+                        appendLine("- [${c.memoryId}] ${c.content}")
+                    }
+                }
+                appendLine("</taboos_and_lessons>")
+                appendLine()
+                appendLine("<established_routines>")
+                if (confirmedHabits.isEmpty()) {
+                    appendLine("- (暂无已确认日常默契)")
+                } else {
+                    for (h in confirmedHabits) {
+                        appendLine("- [${h.memoryId}] ${h.content}")
+                    }
+                }
+                appendLine("</established_routines>")
+            } else {
+                appendLine("<caller_boundary>")
+                appendLine("当前对话身份为 ${callerRole.name}（儿童或访客）：禁止透露家庭成年人隐私档案/紧急联系人/私密聊天记录，禁止查看摄像头画面或操作门锁安防。")
+                appendLine("</caller_boundary>")
             }
-            appendLine("</established_routines>")
         }.trim()
 
         val hash = MilocoStore.sha256Hex(sys).take(16)
@@ -257,17 +278,46 @@ object PromptAssembler {
         callerRole: MemberRole = MemberRole.ADMIN,
         persistedDirectUserRequest: String? = null,
     ): AssembledPrompt {
-        val (systemText, prefixHash) = buildSystemPrefix(world, memories, householdProfile, scenes, disturbanceSensitivity)
+        val (systemText, prefixHash) = buildSystemPrefix(
+            world = world,
+            memories = memories,
+            householdProfile = householdProfile,
+            scenes = scenes,
+            disturbanceSensitivity = disturbanceSensitivity,
+            callerRole = callerRole,
+        )
+        val householdZone = runCatching {
+            householdProfile?.locationTimezone?.trim()?.takeIf { it.isNotEmpty() }?.let { ZoneId.of(it) }
+        }.getOrNull() ?: ZoneId.of("Asia/Shanghai")
+        val zonedTsFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(householdZone)
         val out = ArrayList<ChatMessage>(priorSessionTurns.size * 2 + 6)
         out.add(ChatMessage(role = ChatRole.SYSTEM, content = systemText))
 
         // Layer 2: Handover Briefing & Layer 3a: Prior Append-Only Turns
         // Strictly adult-only (`ADMIN`/`MEMBER`) so passive adult conversations stored in shared session history
         // NEVER leak into `CHILD` or `GUEST` direct chats!
+        // Align replay pruning strictly with `SessionCompactor` (>24 turns) so turns 17..24 are NEVER dropped
+        // before compaction folds older turns into `HandoverBriefing`!
+        val replayTurns = if (callerRole.canApproveIrreversible) {
+            if (priorSessionTurns.size > 24) {
+                priorSessionTurns.filterNot { turn ->
+                    turn.toolExchanges.isEmpty() &&
+                        !turn.userDeltaText.contains("住户直接对话请求") &&
+                        (turn.assistantSummaryText.contains("保持静默") ||
+                            turn.assistantSummaryText.contains("未操作设备") ||
+                            turn.assistantSummaryText.contains("暂无需介入") ||
+                            turn.assistantSummaryText.contains("未调整设备"))
+                }.takeLast(24)
+            } else {
+                priorSessionTurns
+            }
+        } else {
+            emptyList()
+        }
         if (callerRole.canApproveIrreversible) {
             if (handoverBriefing != null) {
                 val briefingText = buildString {
-                    appendLine("【交接班滚动简报 (更新于 ${tsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))})】")
+                    appendLine("【交接班滚动简报 (更新于 ${zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))})】")
                     appendLine("未闭环跨时段状态:")
                     appendLine(handoverBriefing.unclosedStatesSummary)
                     appendLine("前序关键时间脉络:")
@@ -277,16 +327,42 @@ object PromptAssembler {
                 out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接力交接班简报中的全部未闭环状态与前序时间脉络。"))
             }
 
-            for (turn in priorSessionTurns) {
+            for (turn in replayTurns) {
                 out.add(ChatMessage(role = ChatRole.USER, content = turn.userDeltaText))
+                if (turn.toolExchanges.isNotEmpty()) {
+                    out.add(
+                        ChatMessage(
+                            role = ChatRole.ASSISTANT,
+                            content = "",
+                            toolCalls = turn.toolExchanges.map { ex ->
+                                ChatToolCall(
+                                    id = ex.callId,
+                                    name = ex.toolName,
+                                    argumentsJson = ex.argumentsJson,
+                                )
+                            },
+                        ),
+                    )
+                    for (ex in turn.toolExchanges) {
+                        out.add(
+                            ChatMessage(
+                                role = ChatRole.TOOL,
+                                content = ex.resultSummary,
+                                toolCallId = ex.callId,
+                                toolName = ex.toolName,
+                            ),
+                        )
+                    }
+                }
                 out.add(ChatMessage(role = ChatRole.ASSISTANT, content = turn.assistantSummaryText))
             }
         }
 
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
+        val fullTimeLabel = ChineseCalendarHelper.formatDateTimeWithLunar(nowMs, householdZone)
         val currentDelta = buildString {
-            appendLine("【新增家庭事件增量 @ ${tsFormatter.format(Instant.ofEpochMilli(nowMs))} | 模式=${world.houseMode}】")
+            appendLine("【新增家庭事件增量 @ $fullTimeLabel | 模式=${world.houseMode}】")
             if (!isDirectChat && activeCooldowns.isNotEmpty()) {
                 appendLine("当前 30m 接管冷却红牌（后台自主巡检严禁触碰）:")
                 activeCooldowns.forEach { cd ->
@@ -332,7 +408,7 @@ object PromptAssembler {
                 if (linesToShow.isNotEmpty()) {
                     appendLine("本次新增事件 (${packet.butlerFromSeq}..${packet.toSeq}):")
                     linesToShow.forEach { tl ->
-                        appendLine("- [${tsFormatter.format(Instant.ofEpochMilli(tl.eventTimeMs))}] ${tl.text}")
+                        appendLine("- [${zonedTsFormatter.format(Instant.ofEpochMilli(tl.eventTimeMs))}] ${tl.text}")
                     }
                 }
             }
@@ -439,7 +515,7 @@ object PromptAssembler {
         // Slimmed persistent turn text for Layer-3a `session_turns`: omits bulky transient whole-home snapshots
         // and 48h/14d weather tables so repeated turns NEVER snowball or bust Prefix KV-Cache!
         val persistedDelta = buildString {
-            appendLine("【家庭事件增量 @ ${tsFormatter.format(Instant.ofEpochMilli(nowMs))} | 模式=${world.houseMode}】")
+            appendLine("【家庭事件增量 @ ${zonedTsFormatter.format(Instant.ofEpochMilli(nowMs))} | 模式=${world.houseMode}】")
             if (resumedWatchEpisode != null) {
                 appendLine("命中挂起追踪任务 (${resumedWatchEpisode.episodeId}): ${resumedWatchEpisode.goal ?: "跨分钟复查"}")
             }
@@ -456,7 +532,7 @@ object PromptAssembler {
                 if (newLines.isNotEmpty()) {
                     appendLine("新增事件 (${packet.butlerFromSeq}..${packet.toSeq}):")
                     newLines.takeLast(if (isDirectChat) 4 else 8).forEach { tl ->
-                        appendLine("- [${tsFormatter.format(Instant.ofEpochMilli(tl.eventTimeMs))}] ${tl.text}")
+                        appendLine("- [${zonedTsFormatter.format(Instant.ofEpochMilli(tl.eventTimeMs))}] ${tl.text}")
                     }
                 }
             }
@@ -471,11 +547,37 @@ object PromptAssembler {
         }.trim()
 
         out.add(ChatMessage(role = ChatRole.USER, content = currentDelta))
+        val familyStart = systemText.indexOf("<family_profiles>")
+        val staticFamilyAndMem = if (familyStart >= 0) systemText.substring(familyStart).trim() else ""
+        val liveSitBlock = livingSituation
+            ?.renderForPrompt(nowMs, includePrivateConversations = callerRole.canApproveIrreversible)
+            .orEmpty()
+        val householdAndMemCombined = buildString {
+            if (staticFamilyAndMem.isNotBlank()) appendLine(staticFamilyAndMem)
+            if (liveSitBlock.isNotBlank()) {
+                appendLine()
+                appendLine(liveSitBlock)
+            }
+        }.trim()
+        val effectiveHistoryTurns = replayTurns
+        val historyPreviewStr = buildString {
+            if (callerRole.canApproveIrreversible && handoverBriefing != null) {
+                appendLine("[交接班简报] ${handoverBriefing.unclosedStatesSummary.take(400)}")
+            }
+            for (t in effectiveHistoryTurns.takeLast(8)) {
+                appendLine("U#${t.turnSeq}: ${t.userDeltaText.lines().lastOrNull { it.isNotBlank() }?.take(120) ?: t.userDeltaText.take(120)}")
+                appendLine("A#${t.turnSeq}: ${t.assistantSummaryText.take(160)}")
+            }
+        }.trim()
         return AssembledPrompt(
             systemPrefixHash = prefixHash,
             currentTurnUserDelta = currentDelta,
             persistedTurnUserDelta = persistedDelta,
             messages = out,
+            systemPromptText = systemText,
+            householdAndMemorySummary = householdAndMemCombined,
+            historyTurnCount = effectiveHistoryTurns.size,
+            historyPreview = historyPreviewStr,
         )
     }
 }
@@ -501,12 +603,13 @@ object SessionCompactor {
     ): HandoverBriefing? {
         val turns = store.listSessionTurns()
         val totalTokens = turns.sumOf { it.estimatedTokens }
-        if (totalTokens <= maxLiveSessionTokens || turns.size < 2) {
+        if (turns.size < 2 || (totalTokens <= maxLiveSessionTokens && turns.size <= 24)) {
             return null
         }
 
-        // Compact the older half while keeping the newest half verbatim in the Append-Only stream!
-        val splitCount = (turns.size / 2).coerceAtLeast(1)
+        // Compact older turns down to a lean <= 12-turn live tail (preventing legacy 100+ turn DB bloat
+        // from diluting tool-calling accuracy or ballooning on-device prefill beyond 12K tokens).
+        val splitCount = maxOf(turns.size / 2, turns.size - 12).coerceIn(1, turns.size - 1)
         val toCompact = turns.take(splitCount)
         val cutoffSeq = toCompact.last().turnSeq
         val prevBriefing = store.getHandoverBriefing()

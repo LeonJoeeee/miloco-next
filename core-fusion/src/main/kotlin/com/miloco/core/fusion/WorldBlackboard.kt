@@ -456,8 +456,19 @@ class WorldBlackboard private constructor(
             Modality.IOT_STATE -> applyIotState(event)
             Modality.IOT_TELEMETRY -> applyTelemetry(event, alerts)
             Modality.VISION -> applyVision(event)
-            Modality.AUDIO, Modality.USER_COMMAND -> {
-                event.roomId?.let { boostOccupancy(it, 0.85f, "音频/交互活动", event.eventTimeMs, null) }
+            Modality.USER_COMMAND -> {
+                event.roomId?.let { boostOccupancy(it, 0.85f, "主动交互活动", event.eventTimeMs, null) }
+            }
+            Modality.AUDIO -> {
+                // Raw unclassified ambient acoustic segments (or transient impact impulses) may be
+                // chair scrapes, slams, or TV noise — only boost confirmed occupancy once speech is
+                // verified (transcript present or non-raw-PCM verified voice event).
+                val isRawPcm = (event.payload["in_memory_pcm16k"] as? JsonPrimitive)?.booleanOrNullCompat() == true
+                val isTransient = (event.payload["is_transient_impulse"] as? JsonPrimitive)?.booleanOrNullCompat() == true
+                val hasTranscript = !event.payload["transcript"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+                if (!isTransient && (!isRawPcm || hasTranscript)) {
+                    event.roomId?.let { boostOccupancy(it, 0.85f, "音频人声活动", event.eventTimeMs, null) }
+                }
             }
             Modality.HUMAN_OVERRIDE -> {
                 val devId = event.payload["deviceId"]?.jsonPrimitive?.contentOrNull
@@ -639,6 +650,9 @@ class WorldBlackboard private constructor(
                     phase = nextPhase,
                     powerW = value,
                     updatedAtMs = tsMs,
+                    temperatureC = prevApp?.temperatureC,
+                    targetTempC = prevApp?.targetTempC,
+                    deviceName = prevApp?.deviceName ?: devices[deviceId]?.name ?: deviceId,
                 )
                 if (nextPhase == AppliancePhase.JUST_FINISHED) {
                     return "家电 $deviceId 功率由高负载回落至 ${"%.1f".format(value)}W，疑似刚刚运行完成"

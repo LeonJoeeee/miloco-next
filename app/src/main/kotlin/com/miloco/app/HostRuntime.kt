@@ -56,6 +56,7 @@ import com.miloco.core.inference.ShadowGateSummary
 import com.miloco.core.inference.SupervisorIsolatedInferenceClient
 import com.miloco.core.inference.VerifiedModelPackStatus
 import com.miloco.core.media.AndroidMaskedCameraHub
+import com.miloco.core.media.AndroidMediaCodecKeyframeDecoder
 import com.miloco.core.server.CompanionPairingCredentials
 import com.miloco.core.server.EncryptedHomeSnapshotV2
 import com.miloco.core.server.HostSecurityManager
@@ -63,6 +64,7 @@ import com.miloco.core.server.McpTokenRegistry
 import com.miloco.core.server.MilocoHttpServer
 import com.miloco.core.server.MilocoPinnedCompanionClient
 import com.miloco.core.server.MiotBridgeManager
+import com.miloco.core.server.MiotMissCameraHub
 import com.miloco.core.storage.MaskedKeyframeDiskCache
 import com.miloco.core.storage.MilocoStore
 import java.io.File
@@ -157,6 +159,9 @@ object HostRuntime {
     private const val KEY_THEME_MODE = "app_theme_mode"
     private const val KEY_CACHED_REAL_ACCOUNT = "cached_has_real_account_v1"
     private const val KEY_CACHED_HOME_NAME = "cached_home_name_v1"
+    private const val KEY_HOST_MIC_ENABLED = "host_mic_enabled_v1"
+    private const val KEY_HOST_MIC_ROOM_ID = "host_mic_room_id_v1"
+    private const val KEY_ENGINEERING_CHAT_MODE = "engineering_chat_mode_v1"
     private const val KV_LAN_CAMERA_URLS = "lan_camera_snapshot_urls"
 
     private lateinit var appContext: Context
@@ -170,12 +175,15 @@ object HostRuntime {
     private var miotBridge: MiotBridgeManager? = null
     private var securityManager: HostSecurityManager? = null
     private var cameraHub: AndroidMaskedCameraHub? = null
+    private var miotCameraHub: MiotMissCameraHub? = null
+    private var hybridCameraSource: com.miloco.core.domain.CameraSource? = null
     private var keyframeDiskCache: MaskedKeyframeDiskCache? = null
     private var speechTranscriber: SpeechTranscriber? = null
     private var isolatedInferenceClient: SupervisorIsolatedInferenceClient? = null
     private var httpServer: MilocoHttpServer? = null
     private var schedulerJob: Job? = null
     private var networkCameraSamplerJob: Job? = null
+    private var miotCameraSyncJob: Job? = null
     private var butlerProgressForwardJob: Job? = null
     private var bootLiveSyncJob: Job? = null
 
@@ -263,34 +271,155 @@ object HostRuntime {
 
     fun recentDecisionTraces(limit: Int = 20): List<DecisionTrace> =
         harness?.recentFastQaTraces(limit).orEmpty()
+
+    enum class HostMicRuntimeState {
+        STOPPED,
+        STARTING,
+        RECORDING,
+        FAILED,
+    }
+
+    data class HostMicStatus(
+        val state: HostMicRuntimeState = HostMicRuntimeState.STOPPED,
+        val roomId: String = "living_room",
+        val errorMessage: String? = null,
+    )
+
     private val _hostMicEnabledFlow = MutableStateFlow(false)
     val hostMicEnabledFlow: StateFlow<Boolean> = _hostMicEnabledFlow.asStateFlow()
+    private val _hostMicRoomIdFlow = MutableStateFlow("living_room")
+    val hostMicRoomIdFlow: StateFlow<String> = _hostMicRoomIdFlow.asStateFlow()
+    private val _hostMicStatusFlow = MutableStateFlow(HostMicStatus())
+    val hostMicStatusFlow: StateFlow<HostMicStatus> = _hostMicStatusFlow.asStateFlow()
+    private val _engineeringChatModeFlow = MutableStateFlow(false)
+    val engineeringChatModeFlow: StateFlow<Boolean> = _engineeringChatModeFlow.asStateFlow()
     private var hostMicLoopJob: Job? = null
 
     fun isHostMicEnabled(): Boolean = _hostMicEnabledFlow.value
 
-    fun setHostMicEnabled(enabled: Boolean, roomId: String = "living_room") {
+    fun currentHostMicRoomId(): String = _hostMicRoomIdFlow.value
+
+    @Volatile
+    private var cachedHostMicRoomLabel: String = "客厅"
+
+    fun currentHostMicRoomLabel(): String = cachedHostMicRoomLabel.ifBlank { _hostMicRoomIdFlow.value }
+
+    fun setEngineeringChatMode(enabled: Boolean) {
+        _engineeringChatModeFlow.value = enabled
+        if (::appContext.isInitialized) {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ENGINEERING_CHAT_MODE, enabled)
+                .apply()
+        }
+    }
+
+    fun setHostMicRoomId(roomId: String, roomLabel: String? = null) {
+        val clean = roomId.trim().ifEmpty { return }
+        _hostMicRoomIdFlow.value = clean
+        cachedHostMicRoomLabel = roomLabel?.trim()?.takeIf { it.isNotEmpty() } ?: clean
+        _hostMicStatusFlow.value = _hostMicStatusFlow.value.copy(roomId = clean)
+        if (::appContext.isInitialized) {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_HOST_MIC_ROOM_ID, clean)
+                .apply()
+        }
+        if (_hostMicEnabledFlow.value) {
+            setHostMicEnabled(true, clean)
+        }
+    }
+
+    fun setHostMicEnabled(enabled: Boolean, roomId: String? = null) {
+        val effectiveRoom = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: _hostMicRoomIdFlow.value
+        _hostMicRoomIdFlow.value = effectiveRoom
         _hostMicEnabledFlow.value = enabled
         val ctx = if (::appContext.isInitialized) appContext else return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HOST_MIC_ENABLED, enabled)
+            .putString(KEY_HOST_MIC_ROOM_ID, effectiveRoom)
+            .apply()
         HostForegroundService.requestRefreshForegroundTypes(ctx)
         hostMicLoopJob?.cancel()
         hostMicLoopJob = null
         // Always flush buffered PCM across mic session boundaries so stale audio never leaks into a later session!
         hostAcousticGate.reset()
-        if (enabled) {
-            val hub = cameraHub ?: return
-            val eng = engine ?: return
-            hostMicLoopJob = hub.launchHostAcousticGateLoop(
-                scope = runtimeScope,
-                context = ctx,
-                acousticGate = hostAcousticGate,
-                sourceId = "android_host_mic",
-                roomId = roomId,
-                enabledProvider = { _hostMicEnabledFlow.value },
-                onAcousticSegment = { rId, srcId, seg ->
-                    eng.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
-                },
+        if (!enabled) {
+            _hostMicStatusFlow.value = HostMicStatus(
+                state = HostMicRuntimeState.STOPPED,
+                roomId = effectiveRoom,
+                errorMessage = null,
             )
+            return
+        }
+        val hub = cameraHub
+        val eng = engine
+        if (hub == null || eng == null) {
+            _hostMicStatusFlow.value = HostMicStatus(
+                state = HostMicRuntimeState.STARTING,
+                roomId = effectiveRoom,
+                errorMessage = null,
+            )
+            return
+        }
+        _hostMicStatusFlow.value = HostMicStatus(
+            state = HostMicRuntimeState.STARTING,
+            roomId = effectiveRoom,
+            errorMessage = null,
+        )
+        hostMicLoopJob = hub.launchHostAcousticGateLoop(
+            scope = runtimeScope,
+            context = ctx,
+            acousticGate = hostAcousticGate,
+            sourceId = "android_host_mic",
+            roomId = effectiveRoom,
+            enabledProvider = { _hostMicEnabledFlow.value },
+            onRecorderStateChanged = { recording, errMsg ->
+                _hostMicStatusFlow.value = when {
+                    !_hostMicEnabledFlow.value -> HostMicStatus(
+                        state = HostMicRuntimeState.STOPPED,
+                        roomId = effectiveRoom,
+                        errorMessage = null,
+                    )
+                    recording -> HostMicStatus(
+                        state = HostMicRuntimeState.RECORDING,
+                        roomId = effectiveRoom,
+                        errorMessage = null,
+                    )
+                    !errMsg.isNullOrBlank() -> HostMicStatus(
+                        state = HostMicRuntimeState.FAILED,
+                        roomId = effectiveRoom,
+                        errorMessage = errMsg,
+                    )
+                    else -> HostMicStatus(
+                        state = HostMicRuntimeState.STARTING,
+                        roomId = effectiveRoom,
+                        errorMessage = null,
+                    )
+                }
+            },
+            onAcousticSegment = { rId, srcId, seg ->
+                miotCameraHub?.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
+                eng.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+            },
+        )
+    }
+
+    suspend fun captureLiveCameraSnapshot(cameraId: String): ByteArray? =
+        hybridCameraSource?.captureMaskedSnapshot(cameraId)
+            ?: miotCameraHub?.captureMaskedSnapshot(cameraId)
+            ?: cameraHub?.captureMaskedSnapshot(cameraId)
+
+    fun cameraLiveStatusLabel(cameraId: String): String? =
+        miotCameraHub?.liveStatusLabel(cameraId)
+
+    fun isMiotCameraFresh(cameraId: String): Boolean =
+        miotCameraHub?.hasFreshFrame(cameraId) == true
+
+    fun triggerCameraStreamSyncAsync() {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { miotCameraHub?.syncStreamsWithTopology() }
         }
     }
 
@@ -339,6 +468,12 @@ object HostRuntime {
         _themeModeFlow.value = savedThemeMode()
         _hasCachedRealAccountFlow.value = prefs.getBoolean(KEY_CACHED_REAL_ACCOUNT, false)
         _cachedHomeNameFlow.value = prefs.getString(KEY_CACHED_HOME_NAME, null)?.takeIf { it.isNotBlank() }
+        _hostMicRoomIdFlow.value = prefs.getString(KEY_HOST_MIC_ROOM_ID, "living_room")?.takeIf { it.isNotBlank() } ?: "living_room"
+        _engineeringChatModeFlow.value = prefs.getBoolean(KEY_ENGINEERING_CHAT_MODE, false)
+        val savedMicOn = prefs.getBoolean(KEY_HOST_MIC_ENABLED, false)
+        val hasMicPerm = ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        _hostMicEnabledFlow.value = savedMicOn && hasMicPerm
 
         val nsd = MilocoNsdCoordinator(appContext)
         nsdCoordinator = nsd
@@ -1325,24 +1460,58 @@ object HostRuntime {
                 cameraShutterClosedProvider = { camId -> createdEngine.isCameraShutterClosed(camId) },
                 onSignificantFrameEvent = { ev -> createdEngine.ingestEvent(ev) },
             )
+            val createdMiotCameraHub = MiotMissCameraHub(
+                engine = createdEngine,
+                miotBridge = createdBridge,
+                decoder = AndroidMediaCodecKeyframeDecoder(),
+                keyframeCache = createdKeyframeCache,
+            )
+            val createdHybridCameraSource = object : com.miloco.core.domain.CameraSource {
+                override val sourceName: String = "android-hybrid-miss-and-local-camera"
+                override suspend fun captureMaskedSnapshot(cameraId: String): ByteArray? {
+                    if (!createdCameraHub.listRegisteredSnapshotUrls()[cameraId].isNullOrBlank()) {
+                        createdCameraHub.captureMaskedSnapshot(cameraId)?.let { return it }
+                    }
+                    val spec = createdEngine.latestTopologySnapshot().cameras.firstOrNull { it.id == cameraId }
+                    if (spec != null && createdMiotCameraHub.isMiotCameraSpec(spec)) {
+                        createdMiotCameraHub.captureMaskedSnapshot(cameraId)?.let { return it }
+                    }
+                    return createdCameraHub.captureMaskedSnapshot(cameraId)
+                }
+
+                override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? {
+                    if (!createdCameraHub.listRegisteredSnapshotUrls()[cameraId].isNullOrBlank()) {
+                        createdCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)?.let { return it }
+                    }
+                    val spec = createdEngine.latestTopologySnapshot().cameras.firstOrNull { it.id == cameraId }
+                    if (spec != null && createdMiotCameraHub.isMiotCameraSpec(spec)) {
+                        createdMiotCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)?.let { return it }
+                    }
+                    return createdCameraHub.captureMaskedRoiSnapshot(cameraId, roiRect)
+                }
+            }
+            val memberRefDir = File(appContext.filesDir, "member_refs").apply { mkdirs() }
             // Restore persisted LAN camera snapshot URLs so AI-setting restarts and reboots never drop camera feeds!
             val savedCamUrls = runCatching { openedStore.getKv<Map<String, String>>(KV_LAN_CAMERA_URLS) }.getOrNull().orEmpty()
             for ((camId, url) in savedCamUrls) {
                 createdCameraHub.registerSnapshotUrl(camId, url)
             }
-            // Purge BOTH RAM ring buffer AND 50MB disk LRU immediately whenever privacy masks change or snapshot imports!
+            // Purge BOTH RAM ring buffer, MISS decoded cache, AND 50MB disk LRU immediately whenever privacy masks change!
             createdEngine.registerPrivacyMasksListener { camId, _ ->
                 if (camId == MilocoEngine.ALL_CAMERAS_MASK_RESET) {
                     createdCameraHub.onAllPrivacyMasksReset()
+                    createdMiotCameraHub.onAllPrivacyMasksReset()
                     createdKeyframeCache.purgeAll()
                 } else {
                     createdCameraHub.onPrivacyMasksChanged(camId)
+                    createdMiotCameraHub.onPrivacyMasksChanged(camId)
                     createdKeyframeCache.purgeCamera(camId)
                 }
             }
-            // Stop LAN polling, purge disk frames, and remove persisted LAN URL whenever a camera is removed (UI or HTTP)!
+            // Stop LAN polling, MISS P2P worker, purge disk frames, and remove persisted LAN URL whenever a camera is removed!
             createdEngine.registerCameraRemovedListener { camId ->
                 createdCameraHub.onCameraRemoved(camId)
+                createdMiotCameraHub.onCameraRemoved(camId)
                 createdKeyframeCache.purgeCamera(camId)
                 runtimeScope.launch {
                     runCatching {
@@ -1351,6 +1520,11 @@ object HostRuntime {
                             openedStore.setKv(KV_LAN_CAMERA_URLS, existing)
                         }
                     }
+                }
+            }
+            createdEngine.registerPerceptionPausedListener {
+                runtimeScope.launch(Dispatchers.IO) {
+                    runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
                 }
             }
 
@@ -1402,7 +1576,11 @@ object HostRuntime {
                         runCatching { appContext.startService(buildWorkerIntent()) }
                         delay(220L)
                     },
-                    unconfiguredChatFallback = ScriptedButlerBackend(),
+                    unconfiguredChatFallback = if (_demoSandboxEnabledFlow.value) {
+                        ScriptedButlerBackend()
+                    } else {
+                        com.miloco.core.harness.HonestUnconfiguredBackend()
+                    },
                     thermalStageProvider = { createdEngine.currentThermalStage() },
                 )
                 createdIsolatedClient = client
@@ -1436,17 +1614,28 @@ object HostRuntime {
             } else {
                 null
             }
+            val localVisionHelperRouter = createdFastQaRouter ?: createdIsolatedClient?.let { client ->
+                FastQaDecisionRouter(
+                    IsolatedFastQaExecutor(
+                        client = client,
+                        thermalStageProvider = { createdEngine.currentThermalStage() },
+                    ),
+                )
+            }
             val createdRiskRouter = com.miloco.core.harness.RiskRouter(
                 store = createdEngine.store,
                 verifierBackendProvider = { (llmBackend as? ResilientLlmRouter) },
-                channels = com.miloco.core.harness.RiskRouter.defaultOfflineAndPushChannels(),
+                channels = listOf(
+                    buildAndroidHostSirenChannel(),
+                    buildMiotSpeakerAlertChannel(createdEngine),
+                ),
             )
             val createdHarness = ButlerHarness(
                 engine = createdEngine,
                 llmBackend = llmBackend,
                 riskRouter = createdRiskRouter,
                 visionDescriber = visionDescriber,
-                cameraSource = createdCameraHub,
+                cameraSource = createdHybridCameraSource,
                 frameBytesLookup = { ref ->
                     createdCameraHub.pipeline.ringBuffer.findFrameBytesByRef(ref)
                         ?: createdKeyframeCache.readMaskedKeyframe(ref.cameraId, ref.frameId)
@@ -1468,15 +1657,21 @@ object HostRuntime {
                     }
                     res
                 },
+                memberPhotoLookup = { memberId ->
+                    val f = File(memberRefDir, "$memberId.jpg")
+                    if (f.isFile) runCatching { f.readBytes() }.getOrNull() else null
+                },
                 homeScopeIdProvider = {
                     createdBridge.status().selectedXiaomiHomeId?.trim()?.takeIf { it.isNotEmpty() }
                 },
                 defaultReasoningEffortProvider = { _reasoningEffortFlow.value },
+                hasActiveClientsProvider = { _inForegroundFlow.value },
                 fastQaRouter = createdFastQaRouter,
+                localVisionDescriber = localVisionHelperRouter?.let { r ->
+                    { jpg, label, q -> r.describeLocalImage(maskedJpegBytes = jpg, cameraLabel = label, userQuestion = q) }
+                },
                 echoGuardProvider = { hostAcousticGate.echoGuard },
             )
-            createdHarness.riskRouter.addOrReplaceChannel(buildAndroidHostSirenChannel())
-            createdHarness.riskRouter.addOrReplaceChannel(buildMiotSpeakerAlertChannel(createdEngine))
             butlerProgressForwardJob?.cancel()
             butlerProgressForwardJob = runtimeScope.launch {
                 createdHarness.liveProgressFlow.collect { prog ->
@@ -1523,6 +1718,55 @@ object HostRuntime {
                 frameEvictedCheck = { camId, frameId ->
                     createdKeyframeCache.wasEvictedByQuota(camId, frameId)
                 },
+                cameraLiveStatusProvider = { createdMiotCameraHub.listCameraStatuses() },
+                cameraAccessUpdater = { camId, enabled, audio ->
+                    createdMiotCameraHub.updateCameraAccess(camId, enabled, audio)
+                },
+                cameraLiveSnapshotProvider = { camId -> createdHybridCameraSource.captureMaskedSnapshot(camId) },
+                memberPhotoReader = { memberId ->
+                    val f = File(memberRefDir, "$memberId.jpg")
+                    if (f.isFile) runCatching { f.readBytes() }.getOrNull() else null
+                },
+                memberPhotoWriter = { memberId, bytes ->
+                    val decoded = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        ?: error("无法解码参考人像，请上传有效的 JPG/PNG/WebP 图片")
+                    val scaled = try {
+                        val maxSide = maxOf(decoded.width, decoded.height)
+                        val target = if (maxSide > 384) {
+                            val scale = 384.0 / maxSide.toDouble()
+                            android.graphics.Bitmap.createScaledBitmap(
+                                decoded,
+                                maxOf(1, (decoded.width * scale).toInt()),
+                                maxOf(1, (decoded.height * scale).toInt()),
+                                true,
+                            )
+                        } else {
+                            decoded
+                        }
+                        try {
+                            val baos = java.io.ByteArrayOutputStream()
+                            target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, baos)
+                            baos.toByteArray()
+                        } finally {
+                            if (target !== decoded) target.recycle()
+                        }
+                    } finally {
+                        decoded.recycle()
+                    }
+                    File(memberRefDir, "$memberId.jpg").writeBytes(scaled)
+                    "ref_${memberId}_${System.currentTimeMillis()}"
+                },
+                memberPhotoDeleter = { memberId ->
+                    val f = File(memberRefDir, "$memberId.jpg")
+                    if (f.isFile) f.delete() else false
+                },
+                speakerTestHandler = { roomId, deviceId, text ->
+                    val res = createdEngine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, deviceId = deviceId)
+                    if (res.spoken) {
+                        hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = res.actualRoomId ?: roomId, openFollowUpWindow = false)
+                    }
+                    res
+                },
                 onTlsIdentityReloadRequested = {
                     runtimeScope.launch {
                         stopHostEngine()
@@ -1531,6 +1775,7 @@ object HostRuntime {
                 },
                 sharedAcousticGate = hostAcousticGate,
                 ambientAudioSegmentHandler = { rId, srcId, seg ->
+                    createdMiotCameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
                     createdEngine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
                 },
                 host = "127.0.0.1",
@@ -1568,18 +1813,40 @@ object HostRuntime {
                 },
             )
 
+            // One-time v4 privacy migration (parity with desktop MilocoServerMain): reset legacy v3 auto-discovered
+            // `cam_miot_*` cameras (`enabled=true && audioMuted=true`) to explicit opt-in (`enabled=false`) before
+            // starting Android MISS+CS2 streams so upgraded databases never auto-stream unapproved rooms.
+            if (runCatching { openedStore.getKv<Boolean>("v4_camera_optin_migrated") }.getOrNull() != true) {
+                for (cam in createdEngine.worldSummary().topology.cameras) {
+                    if (cam.id.startsWith("cam_miot_") && cam.enabled && cam.audioMuted) {
+                        runCatching { createdEngine.upsertCameraSpec(cam.copy(enabled = false)) }
+                    }
+                }
+                runCatching { openedStore.setKv("v4_camera_optin_migrated", true) }
+            }
+
             val netCamJob = createdCameraHub.launchNetworkCameraSampler(runtimeScope)
+            val missSyncJob = runtimeScope.launch(Dispatchers.IO) {
+                runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                while (true) {
+                    delay(15_000L)
+                    runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                }
+            }
             store = openedStore
             engine = createdEngine
             harness = createdHarness
             miotBridge = createdBridge
             securityManager = createdSecurity
             cameraHub = createdCameraHub
+            miotCameraHub = createdMiotCameraHub
+            hybridCameraSource = createdHybridCameraSource
             keyframeDiskCache = createdKeyframeCache
             speechTranscriber = createdAsr
             isolatedInferenceClient = createdIsolatedClient
             httpServer = server
             networkCameraSamplerJob = netCamJob
+            miotCameraSyncJob = missSyncJob
             schedulerJob = sched
             _startupErrorFlow.value = null
             _mcpAdminTokenFlow.value = persistedMcpToken
@@ -1588,20 +1855,26 @@ object HostRuntime {
             _miotBridgeFlow.value = createdBridge
             _securityManagerFlow.value = createdSecurity
             _cameraHubFlow.value = createdCameraHub
-            // Re-attach host ambient microphone loop to the fresh engine/cameraHub if user had enabled it before restart!
+            // Ensure persisted host mic room still exists; if no explicit room was saved yet and current room has no
+            // online speaker, default cleanly to a room that has an online speaker so replies actually play!
+            val prefsForMic = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedRoom = prefsForMic.getString(KEY_HOST_MIC_ROOM_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+            val knownRoomIds = world.topology.rooms.map { it.id }.toSet()
+            val curMicRoom = _hostMicRoomIdFlow.value
+            val effectiveStartRoom = if (savedRoom == null || curMicRoom !in knownRoomIds) {
+                val onlineSpeakerRoom = world.rooms.firstOrNull { room ->
+                    room.devices.any { it.category == com.miloco.core.domain.DeviceCategory.SPEAKER && it.online }
+                }?.roomId
+                onlineSpeakerRoom ?: world.topology.rooms.firstOrNull()?.id ?: curMicRoom
+            } else {
+                curMicRoom
+            }
+            _hostMicRoomIdFlow.value = effectiveStartRoom
+            _hostMicStatusFlow.value = _hostMicStatusFlow.value.copy(roomId = effectiveStartRoom)
+            cachedHostMicRoomLabel = world.topology.roomName(effectiveStartRoom).ifBlank { effectiveStartRoom }
+            // Re-attach host ambient microphone loop to the fresh engine/cameraHub using persisted room binding!
             if (_hostMicEnabledFlow.value) {
-                hostMicLoopJob?.cancel()
-                hostMicLoopJob = createdCameraHub.launchHostAcousticGateLoop(
-                    scope = runtimeScope,
-                    context = appContext,
-                    acousticGate = hostAcousticGate,
-                    sourceId = "android_host_mic",
-                    roomId = "living_room",
-                    enabledProvider = { _hostMicEnabledFlow.value },
-                    onAcousticSegment = { rId, srcId, seg ->
-                        createdEngine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
-                    },
-                )
+                setHostMicEnabled(true, _hostMicRoomIdFlow.value)
             }
             // Immediately emit locally cached weather (<1ms) so cold start renders weather with zero wait!
             _weatherFlow.value = runCatching {
@@ -1617,6 +1890,7 @@ object HostRuntime {
                     _bootSyncingCloudFlow.value = true
                     try {
                         createdBridge.syncActiveDriverLive()
+                        runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
                         val updatedSt = runCatching { createdBridge.status() }.getOrNull()
                         if (updatedSt != null) {
                             val homeLabel = updatedSt.availableXiaomiHomes
@@ -1729,7 +2003,12 @@ object HostRuntime {
         } else {
             // Respect the explicit `cloudFallbackToLocal` toggle even when cloud gateway key is not configured yet!
             val fallbackBackend = if (cloudFallbackToLocal) localOfflineFallback else null
-            Triple(fallbackBackend ?: ScriptedButlerBackend(), null, null)
+            val defaultUnconfigured = if (_demoSandboxEnabledFlow.value) {
+                ScriptedButlerBackend()
+            } else {
+                com.miloco.core.harness.HonestUnconfiguredBackend()
+            }
+            Triple(fallbackBackend ?: defaultUnconfigured, null, null)
         }
     }
 
@@ -1765,24 +2044,23 @@ object HostRuntime {
             val isEmergency = severity.contains("EMERGENCY", ignoreCase = true) ||
                 severity.contains("CRITICAL", ignoreCase = true) ||
                 severity.contains("ALARM", ignoreCase = true)
-            runCatching {
-                val mgr = appContext.getSystemService(NotificationManager::class.java)
-                if (mgr != null) {
-                    val chId = if (isEmergency) "miloco_emergency_siren" else "miloco_butler_important"
-                    val chName = if (isEmergency) "Miloco 紧急安防声光警报" else "Miloco 家庭管家重要提醒"
-                    mgr.createNotificationChannel(
-                        AndroidNotificationChannel(chId, chName, NotificationManager.IMPORTANCE_HIGH),
-                    )
-                    val prefix = if (isEmergency) "【紧急警报】" else "【管家提醒】"
-                    val notif = Notification.Builder(appContext, chId)
-                        .setSmallIcon(if (isEmergency) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
-                        .setContentTitle("$prefix$title")
-                        .setContentText(body)
-                        .setAutoCancel(true)
-                        .build()
-                    mgr.notify((System.currentTimeMillis() % 100_000).toInt() + 5000, notif)
-                }
-                if (isEmergency) {
+            val mgr = appContext.getSystemService(NotificationManager::class.java)
+                ?: error("Android NotificationManager 不可用，无法送达本机提醒")
+            val chId = if (isEmergency) "miloco_emergency_siren" else "miloco_butler_important"
+            val chName = if (isEmergency) "Miloco 紧急安防声光警报" else "Miloco 家庭管家重要提醒"
+            mgr.createNotificationChannel(
+                AndroidNotificationChannel(chId, chName, NotificationManager.IMPORTANCE_HIGH),
+            )
+            val prefix = if (isEmergency) "【紧急警报】" else "【管家提醒】"
+            val notif = Notification.Builder(appContext, chId)
+                .setSmallIcon(if (isEmergency) android.R.drawable.ic_dialog_alert else android.R.drawable.ic_dialog_info)
+                .setContentTitle("$prefix$title")
+                .setContentText(body)
+                .setAutoCancel(true)
+                .build()
+            mgr.notify((System.currentTimeMillis() % 100_000).toInt() + 5000, notif)
+            if (isEmergency) {
+                runCatching {
                     val tone = ToneGenerator(AudioManager.STREAM_ALARM, 100)
                     tone.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1_500)
                 }
@@ -1801,6 +2079,8 @@ object HostRuntime {
         hostAcousticGate.reset()
         networkCameraSamplerJob?.cancel()
         networkCameraSamplerJob = null
+        miotCameraSyncJob?.cancel()
+        miotCameraSyncJob = null
         schedulerJob?.cancel()
         schedulerJob = null
         butlerProgressForwardJob?.cancel()
@@ -1818,6 +2098,9 @@ object HostRuntime {
         _miotBridgeFlow.value = null
         securityManager = null
         _securityManagerFlow.value = null
+        runCatching { miotCameraHub?.close() }
+        miotCameraHub = null
+        hybridCameraSource = null
         runCatching { cameraHub?.close() }
         cameraHub = null
         _cameraHubFlow.value = null

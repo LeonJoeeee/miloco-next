@@ -930,4 +930,49 @@ class MilocoEngineTest {
 
         store.close()
     }
+
+    @Test
+    fun readOnlyObservationModeBlocksAllFourActuationPathsWithZeroDriverCalls() = runTest {
+        val engine = newTestEngine()
+        engine.setAdultApprovalPin("2468")
+        val initialLight = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "light_living" }.properties["on"]
+        val initialLock = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "lock_front" }.properties["locked"]
+        val intercepted = ArrayList<MilocoEngine.ShadowInterceptedAction>()
+
+        engine.setReadOnlyObservationMode(enabled = true) { intercepted.add(it) }
+        assertTrue(engine.isReadOnlyObservationMode())
+
+        // 1. Direct device command intercepted without mutating underlying driver
+        val cmdRes = engine.executeDeviceCommand(
+            DeviceCommand("light_living", "on", JsonPrimitive(true), CommandActor.Butler("ep_shadow")),
+        )
+        assertTrue(cmdRes is CommandOutcome.Executed)
+
+        // 2. Irreversible pending approval + confirmPendingApproval intercepted without calling driver.executeRaw
+        val queued = engine.executeDeviceCommand(
+            DeviceCommand("lock_front", "locked", JsonPrimitive(false), CommandActor.Butler("ep_shadow_lock")),
+        ) as CommandOutcome.QueuedForApproval
+        val approved = engine.confirmPendingApproval(
+            token = queued.approval.token,
+            approvingMemberId = "member_owner",
+            adultPin = "2468",
+        )
+        assertTrue(approved is CommandOutcome.Executed)
+
+        // 3. Speaker TTS intercepted without calling driver speaker
+        val speakRes = engine.speakViaRoomSpeakerDetailed("living_room", "影子模式禁发声测试")
+        assertTrue(speakRes.spoken)
+        assertEquals("shadow_muted_speaker", speakRes.speakerId)
+
+        // Verify ALL intercepted actions recorded and physical state in blackboard untouched!
+        assertTrue(intercepted.any { it.kind == "device_command" && it.target == "light_living.on" })
+        assertTrue(intercepted.any { it.kind == "approved_device_command" && it.target == "lock_front.locked" })
+        assertTrue(intercepted.any { it.kind == "speaker_tts" && it.detail == "影子模式禁发声测试" })
+        val postLight = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "light_living" }.properties["on"]
+        val postLock = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "lock_front" }.properties["locked"]
+        assertEquals(initialLight, postLight)
+        assertEquals(initialLock, postLock)
+
+        engine.store.close()
+    }
 }

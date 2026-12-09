@@ -75,8 +75,9 @@ class HostForegroundService : Service() {
         val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val wantMic = micGranted && HostRuntime.isHostMicEnabled()
+        val roomLabel = HostRuntime.currentHostMicRoomLabel()
         val statusText = if (wantMic) {
-            "家庭管家主机运行中 · 宿主声学门控监听已开启"
+            "家庭管家主机运行中 · 临时环境耳（$roomLabel）静默感知中"
         } else {
             "家庭管家主机运行中 · 正在同步全屋多维信号"
         }

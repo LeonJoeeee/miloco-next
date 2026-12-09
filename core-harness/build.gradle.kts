@@ -30,16 +30,20 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
+    maxHeapSize = "4g"
     val hostJniDir = file("${rootProject.projectDir}/build/host-jni")
     systemProperty("java.library.path", hostJniDir.absolutePath)
     systemProperty("miloco.host.jni.dir", hostJniDir.absolutePath)
-    System.getProperty("miloco.test.model.dir")?.takeIf { it.isNotBlank() }?.let {
-        systemProperty("miloco.test.model.dir", it)
-    }
-    System.getProperty("miloco.test.samples.dir")?.takeIf { it.isNotBlank() }?.let {
-        systemProperty("miloco.test.samples.dir", it)
-    }
-    System.getProperty("miloco.test.accel")?.takeIf { it.isNotBlank() }?.let {
-        systemProperty("miloco.test.accel", it)
+    listOf(
+        "miloco.test.model.dir",
+        "miloco.test.samples.dir",
+        "miloco.test.accel",
+        "miloco.e2e100.enabled",
+        "miloco.e2e100.study.jpeg",
+        "miloco.e2e100.report.dir",
+    ).forEach { prop ->
+        System.getProperty(prop)?.takeIf { it.isNotBlank() }?.let {
+            systemProperty(prop, it)
+        }
     }
 }

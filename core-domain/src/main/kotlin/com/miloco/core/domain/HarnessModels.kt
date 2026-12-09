@@ -222,6 +222,10 @@ data class DecisionTrace(
     val cacheEpochId: Long = 0L,
     val cloudAudioMode: String? = null,
     val note: String = "",
+    /** Full text written during `SILENT_MEMORIZE` so residents can audit every silent memory. */
+    val recordedNote: String? = null,
+    /** Original acoustic/visual excerpt & independent verifier outcome for `SEMANTIC_DANGER_VERIFY`. */
+    val verifierSummary: String? = null,
 )
 
 @Serializable
@@ -415,6 +419,27 @@ data class WatchTriggerFilter(
     val keyword: String? = null,
 )
 
+/**
+ * Structured breakdown of EVERY component fed into a Butler LLM turn, persisted on `EpisodeRecord`
+ * so Engineering Mode in the Android App & Web Console can inspect the exact prompt composition.
+ */
+@Serializable
+data class TurnContextBreakdown(
+    val systemPrompt: String = "",
+    val toolDeclarations: List<String> = emptyList(),
+    val householdAndMemoryBlock: String = "",
+    val historyTurnCount: Int = 0,
+    val historyPreview: String = "",
+    val currentTurnDelta: String = "",
+    val attachedMediaRefs: List<String> = emptyList(),
+    val callerRole: String = "ADMIN",
+    val inputChannel: String = "TEXT_CHAT",
+    val thinkingEnabled: Boolean = true,
+    val reasoningEffort: String = "medium",
+    val kvPrefixHash: String = "",
+    val estimatedPromptChars: Int = 0,
+)
+
 @Serializable
 data class EpisodeRecord(
     val episodeId: String,
@@ -441,6 +466,8 @@ data class EpisodeRecord(
     val reasoningEffortUsed: String? = null,
     /** Bounded snapshot of the live context/delta fed into this turn for Engineering Detail inspection. */
     val turnContextPreview: String? = null,
+    /** Full structured Context breakdown for Dual-Mode Engineering Inspection. */
+    val contextBreakdown: TurnContextBreakdown? = null,
     /** Full per-step Harness execution trace (LLM timing, thinking trace, tool inputs/outputs/durations). */
     val stepTraces: List<HarnessStepTrace> = emptyList(),
     /** Sanitized zero-PII FastQA decision vector, route verdict, and stage timings (v6 unified Gemma 4 hub). */
@@ -493,6 +520,14 @@ data class NotificationDelegationState(
 )
 
 @Serializable
+data class SessionToolExchange(
+    val callId: String,
+    val toolName: String,
+    val argumentsJson: String,
+    val resultSummary: String,
+)
+
+@Serializable
 data class SessionTurnEntry(
     val turnSeq: Long = 0L,
     val episodeId: String,
@@ -500,6 +535,7 @@ data class SessionTurnEntry(
     val estimatedTokens: Int,
     val userDeltaText: String,
     val assistantSummaryText: String,
+    val toolExchanges: List<SessionToolExchange> = emptyList(),
 )
 
 @Serializable

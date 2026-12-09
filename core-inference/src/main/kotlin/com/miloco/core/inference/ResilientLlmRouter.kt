@@ -536,14 +536,20 @@ class ResilientLlmRouter(
                 allowTextStateEgress = reqPol.allowTextStateEgress && livePol.allowTextStateEgress,
                 allowKeyframeEgress = reqPol.allowKeyframeEgress && livePol.allowKeyframeEgress,
                 allowAudioAsrEgress = reqPol.allowAudioAsrEgress && livePol.allowAudioAsrEgress,
+                allowPublicReadOnlyTools = reqPol.allowPublicReadOnlyTools && livePol.allowPublicReadOnlyTools,
             )
         }
+
+        val hasAudioAttachment = request.messages.any { it.audio != null }
+        val hasImageAttachment = request.messages.any { it.images.isNotEmpty() }
+        fun localFallbackSupports(fb: InferenceBackend): Boolean =
+            (!hasAudioAttachment || fb.supportsAudio) && (!hasImageAttachment || fb.supportsVision)
 
         val initialPolicy = effectiveEgressPolicy()
         val isEmergencyVerifier = request.profile == InferenceCallProfile.EMERGENCY_VERIFIER
         if (initialPolicy.zeroEgress || !initialPolicy.allowTextStateEgress) {
             if (!isEmergencyVerifier) {
-                localFallbackBackend?.let { return it.complete(request) }
+                localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
             }
             throw MilocoException.PrivacyGateRejected(
                 "当前 EgressPolicy 禁止远端文本状态外发 (zeroEgress=${initialPolicy.zeroEgress})",
@@ -561,7 +567,7 @@ class ResilientLlmRouter(
         if (!isEmergencyVerifier) {
             val curHealth = healthRef.get()
             if (curHealth.state == LlmHealthState.RECOVERABLE_BACKOFF && curHealth.retryAfterMs > startedAtMs) {
-                if (localFallbackBackend != null) {
+                if (localFallbackBackend != null && localFallbackSupports(localFallbackBackend)) {
                     return localFallbackBackend.complete(request)
                 }
                 if (curHealth.consecutiveFailures >= 2) {
@@ -577,8 +583,6 @@ class ResilientLlmRouter(
         val activeModels = allModels.filter { (quotaCooldownUntilMs[it] ?: 0L) <= now }
             .ifEmpty { allModels }
 
-        val hasAudioAttachment = request.messages.any { it.audio != null }
-        val hasImageAttachment = request.messages.any { it.images.isNotEmpty() }
         var lastError: Throwable? = null
         var anyFallback = activeModels.first() != cfg.primaryModel
 
@@ -586,8 +590,8 @@ class ResilientLlmRouter(
             if (modelIdx > 0) anyFallback = true
             val attemptPolicy = effectiveEgressPolicy()
             if (attemptPolicy.zeroEgress || !attemptPolicy.allowTextStateEgress) {
-                if (!isEmergencyVerifier && !hasAudioAttachment && !hasImageAttachment) {
-                    localFallbackBackend?.let { return it.complete(request) }
+                if (!isEmergencyVerifier) {
+                    localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
                 }
                 throw MilocoException.PrivacyGateRejected("外发策略在重试期间已收紧，中止远端请求")
             }
@@ -610,8 +614,8 @@ class ResilientLlmRouter(
                     (hasImageAttachment && !liveNow.canSendKeyframes) ||
                     (hasAudioAttachment && !liveNow.canSendAudioAsr)
                 ) {
-                    if (!isEmergencyVerifier && !hasAudioAttachment && !hasImageAttachment) {
-                        localFallbackBackend?.let { return it.complete(request) }
+                    if (!isEmergencyVerifier) {
+                        localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
                     }
                     throw MilocoException.PrivacyGateRejected("外发策略在退避期间已撤销，中止远端重试")
                 }

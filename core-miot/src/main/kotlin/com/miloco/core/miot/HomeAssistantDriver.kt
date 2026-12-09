@@ -244,7 +244,7 @@ class HomeAssistantDriver(
                 continue
             }
             val oldVal = prevProps?.get(propName)
-            val isTelemetry = propName in setOf("temperature", "humidity", "co2", "power_w")
+            val isTelemetry = propName in setOf("temperature", "appliance_temp", "humidity", "co2", "power_w")
             out.add(
                 PerceptEventInput(
                     eventTimeMs = nowMs,
@@ -449,8 +449,26 @@ class HomeAssistantDriver(
                 val num = state.toDoubleOrNull() ?: return null
                 when (devClass) {
                     "temperature" -> {
-                        props["temperature"] = JsonPrimitive(num)
-                        DeviceCategory.CLIMATE_SENSOR
+                        val unitRaw = attrs["unit_of_measurement"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val tempC = if (unitRaw.equals("°F", ignoreCase = true) || unitRaw.equals("F", ignoreCase = true)) {
+                            ((num - 32.0) * 5.0 / 9.0)
+                        } else {
+                            num
+                        }
+                        val roundedTempC = (tempC * 10.0).roundToInt() / 10.0
+                        val lowerMeta = "$entityId $friendlyName".lowercase()
+                        val isKitchenOrHeatingAppliance = listOf(
+                            "oven", "kettle", "stove", "cooker", "water_heater", "boiler",
+                            "air_fryer", "steamer", "microwave", "rice_cooker",
+                            "烤箱", "微蒸烤", "烧水壶", "热水器", "电饭煲", "蒸箱", "空气炸锅", "燃气灶",
+                        ).any { it in lowerMeta }
+                        if (isKitchenOrHeatingAppliance) {
+                            props["appliance_temp"] = JsonPrimitive(roundedTempC)
+                            DeviceCategory.KITCHEN_APPLIANCE
+                        } else {
+                            props["temperature"] = JsonPrimitive(roundedTempC)
+                            DeviceCategory.CLIMATE_SENSOR
+                        }
                     }
                     "humidity" -> {
                         props["humidity"] = JsonPrimitive(num)

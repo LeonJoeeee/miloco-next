@@ -207,9 +207,11 @@ class AndroidMaskedCameraHub(
         sourceId: String = "android_host_mic",
         roomId: String = "living_room",
         enabledProvider: () -> Boolean = { true },
+        onRecorderStateChanged: ((recording: Boolean, errorMessage: String?) -> Unit)? = null,
         onAcousticSegment: suspend (roomId: String, sourceId: String, segment: AcousticSegment) -> Unit,
     ): Job? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            onRecorderStateChanged?.invoke(false, "未授予麦克风权限")
             return null
         }
         val sampleRate = 16_000
@@ -218,7 +220,10 @@ class AndroidMaskedCameraHub(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        if (minBuf <= 0) return null
+        if (minBuf <= 0) {
+            onRecorderStateChanged?.invoke(false, "本机音频采集参数不可用")
+            return null
+        }
 
         return scope.launch(Dispatchers.IO) {
             val recorder = runCatching {
@@ -229,10 +234,10 @@ class AndroidMaskedCameraHub(
                     AudioFormat.ENCODING_PCM_16BIT,
                     maxOf(minBuf * 2, 6_400),
                 )
-            }.getOrNull() ?: return@launch
-
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { recorder.release() }
+            }.getOrNull()
+            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { recorder?.release() }
+                onRecorderStateChanged?.invoke(false, "AudioRecord 初始化失败或麦克风被占用")
                 return@launch
             }
 
@@ -246,14 +251,20 @@ class AndroidMaskedCameraHub(
                         if (isRecording) {
                             runCatching { recorder.stop() }
                             isRecording = false
+                            onRecorderStateChanged?.invoke(false, null)
                         }
                         acousticGate.reset()
                         delay(1_000L)
                         continue
                     }
                     if (!isRecording) {
-                        runCatching { recorder.startRecording() }.onSuccess { isRecording = true }
-                        if (!isRecording) {
+                        val started = runCatching { recorder.startRecording() }.isSuccess &&
+                            recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                        if (started) {
+                            isRecording = true
+                            onRecorderStateChanged?.invoke(true, null)
+                        } else {
+                            onRecorderStateChanged?.invoke(false, "麦克风未能进入录音态，正在重试")
                             delay(1_000L)
                             continue
                         }
@@ -269,6 +280,7 @@ class AndroidMaskedCameraHub(
                         nowMs = System.currentTimeMillis(),
                         perceptionPaused = false,
                         thermalStage = stage,
+                        roomId = roomId,
                     )
                     for (seg in segments) {
                         runCatching { onAcousticSegment(roomId, sourceId, seg) }
@@ -277,6 +289,7 @@ class AndroidMaskedCameraHub(
             } finally {
                 if (isRecording) runCatching { recorder.stop() }
                 runCatching { recorder.release() }
+                onRecorderStateChanged?.invoke(false, null)
             }
         }
     }
@@ -333,7 +346,9 @@ class AndroidMaskedCameraHub(
             val fresh = fetchAndMaskHttpSnapshot(cameraId, spec, url)
             if (fresh != null) return fresh
         }
-        return pipeline.ringBuffer.latestForCamera(cameraId)?.maskedJpegBytes
+        val latest = pipeline.ringBuffer.latestForCamera(cameraId) ?: return null
+        val ageMs = System.currentTimeMillis() - latest.mediaRef.capturedAtMs
+        return if (ageMs in 0L..MAX_RING_BUFFER_FRESHNESS_MS) latest.maskedJpegBytes else null
     }
 
     override suspend fun captureMaskedRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
@@ -445,6 +460,8 @@ class AndroidMaskedCameraHub(
         topologyProvider().cameras.firstOrNull { it.id == cameraId }
 
     companion object {
+        private const val MAX_RING_BUFFER_FRESHNESS_MS = 20_000L
+
         fun encodeArgbToJpeg(argbPixels: IntArray, width: Int, height: Int, quality: Int = 82): ByteArray {
             val bmp = Bitmap.createBitmap(argbPixels, width, height, Bitmap.Config.ARGB_8888)
             return try {

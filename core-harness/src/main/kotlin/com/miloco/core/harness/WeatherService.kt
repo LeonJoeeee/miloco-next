@@ -277,7 +277,7 @@ class WeatherService(
         if (!forceRefresh && cacheFresh) {
             return matchingCached
         }
-        if (egressPolicy.zeroEgress) {
+        if (!egressPolicy.canUsePublicReadOnlyTools) {
             return matchingCached
         }
 
@@ -469,6 +469,13 @@ class WeatherService(
             listOf("澳门", "macau") to ResolvedGeoLocation("澳门", "", 22.1987, 113.5439),
             listOf("台北", "taipei") to ResolvedGeoLocation("台北", "", 25.0330, 121.5654),
             listOf("香港", "hong kong") to ResolvedGeoLocation("香港", "", 22.3193, 114.1694),
+            listOf("丽江", "lijiang") to ResolvedGeoLocation("丽江", "", 26.8721, 100.2299),
+            listOf("拉萨", "lhasa") to ResolvedGeoLocation("拉萨", "", 29.6500, 91.1000),
+            listOf("桂林", "guilin") to ResolvedGeoLocation("桂林", "", 25.2736, 110.2900),
+            listOf("大理", "dali") to ResolvedGeoLocation("大理", "", 25.6065, 100.2676),
+            listOf("东京", "tokyo") to ResolvedGeoLocation("东京", "", 35.6762, 139.6503, "Asia/Tokyo"),
+            listOf("新加坡", "singapore") to ResolvedGeoLocation("新加坡", "", 1.3521, 103.8198, "Asia/Singapore"),
+            listOf("曼谷", "bangkok") to ResolvedGeoLocation("曼谷", "", 13.7563, 100.5018, "Asia/Bangkok"),
         )
 
         private val CITY_EXTRACT_REGEX = Regex("""(?:[\u4e00-\u9fa5]{2,5}(?:省|自治区))?([\u4e00-\u9fa5]{2,5}市)([\u4e00-\u9fa5]{1,5}(?:区|县|镇))?""")

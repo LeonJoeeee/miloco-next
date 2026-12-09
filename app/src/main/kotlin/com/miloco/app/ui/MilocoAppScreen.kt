@@ -258,6 +258,9 @@ fun MilocoAppRoot(
         var showEngineeringSheet by remember { mutableStateOf(false) }
         var engineeringInitialTab by remember { mutableStateOf(EngineeringInspectorTab.TRACES) }
         val hostMicEnabled by HostRuntime.hostMicEnabledFlow.collectAsState()
+        val hostMicRoomId by HostRuntime.hostMicRoomIdFlow.collectAsState()
+        val hostMicStatus by HostRuntime.hostMicStatusFlow.collectAsState()
+        val engineeringChatMode by HostRuntime.engineeringChatModeFlow.collectAsState()
         var proposals by remember { mutableStateOf<List<MiHomeRuleProposal>>(emptyList()) }
         var handoverBriefing by remember { mutableStateOf<HandoverBriefing?>(null) }
         var householdProfile by remember { mutableStateOf(HouseholdProfile()) }
@@ -1678,25 +1681,44 @@ fun MilocoAppRoot(
                 episodes = episodes,
                 recentEvents = recentEvents,
                 cameraStatusProvider = { camId ->
-                    val hub = HostRuntime.cameraHubFlow.value ?: cameraHub
-                    val spec = world?.topology?.cameras?.firstOrNull { it.id == camId }
-                    if (hub == null || spec == null) {
-                        null
+                    val missLabel = HostRuntime.cameraLiveStatusLabel(camId)
+                    if (!missLabel.isNullOrBlank()) {
+                        missLabel
+                    } else if (HostRuntime.isMiotCameraFresh(camId)) {
+                        "画面正常"
                     } else {
-                        when (hub.cameraHealthState(camId, spec)) {
-                            com.miloco.core.domain.CameraHealthState.ONLINE -> "画面正常"
-                            com.miloco.core.domain.CameraHealthState.SHUTTER_SLEEP -> "镜头休眠"
-                            com.miloco.core.domain.CameraHealthState.OFFLINE_OR_IDLE -> {
-                                val hasUrl = !hub.listRegisteredSnapshotUrls()[camId].isNullOrBlank()
-                                if (hasUrl || camId == "cam_living") "暂无画面" else "未接画面"
+                        val hub = HostRuntime.cameraHubFlow.value ?: cameraHub
+                        val spec = world?.topology?.cameras?.firstOrNull { it.id == camId }
+                        if (hub == null || spec == null) {
+                            null
+                        } else {
+                            when (hub.cameraHealthState(camId, spec)) {
+                                com.miloco.core.domain.CameraHealthState.ONLINE -> "画面正常"
+                                com.miloco.core.domain.CameraHealthState.SHUTTER_SLEEP -> "镜头休眠"
+                                com.miloco.core.domain.CameraHealthState.OFFLINE_OR_IDLE -> {
+                                    val hasUrl = !hub.listRegisteredSnapshotUrls()[camId].isNullOrBlank()
+                                    val isMiotCam = spec.id.startsWith("cam_miot_") || spec.linkedDeviceIds.isNotEmpty()
+                                    when {
+                                        isMiotCam -> "米家直连待命"
+                                        hasUrl || camId == "cam_living" -> "暂无画面"
+                                        else -> "未接画面"
+                                    }
+                                }
                             }
                         }
                     }
                 },
                 hostMicEnabled = hostMicEnabled,
+                hostMicRoomId = hostMicRoomId,
+                hostMicStatus = hostMicStatus,
                 perceptionPaused = overview?.perceptionPaused == true,
                 acousticMeterProvider = { HostRuntime.hostAcousticGate.meterSnapshot() },
                 onToggleHostMic = ::toggleHostMic,
+                onSelectHostMicRoom = { rId ->
+                    val label = world?.topology?.roomName(rId) ?: rId
+                    HostRuntime.setHostMicRoomId(rId, label)
+                    toast("已将手机临时环境耳绑定到「$label」")
+                },
                 onOpenAiSettings = {
                     showEngineeringSheet = false
                     selectedTab = MiNavTab.MINE
@@ -1964,6 +1986,28 @@ fun MilocoAppRoot(
                                     mineSubPage = MineSubPage.CAMERAS
                                 },
                                 hostMicEnabled = hostMicEnabled,
+                                hostMicRoomId = hostMicRoomId,
+                                hostMicRoomName = world?.topology?.roomName(hostMicRoomId) ?: hostMicRoomId,
+                                hostMicStatus = hostMicStatus,
+                                perceptionPaused = overview?.perceptionPaused == true,
+                                availableRoomsForEar = world?.topology?.rooms.orEmpty().map { r ->
+                                    val hasSpeaker = world?.rooms
+                                        ?.firstOrNull { it.roomId == r.id }
+                                        ?.devices
+                                        ?.any { it.category == com.miloco.core.domain.DeviceCategory.SPEAKER && it.online } == true
+                                    Triple(r.id, r.name, hasSpeaker)
+                                },
+                                onToggleHostMic = ::toggleHostMic,
+                                onSelectHostMicRoom = { rId ->
+                                    HostRuntime.setHostMicRoomId(rId)
+                                    val label = world?.topology?.roomName(rId) ?: rId
+                                    toast("已将手机临时环境耳绑定到「$label」")
+                                },
+                                engineeringMode = engineeringChatMode,
+                                onToggleEngineeringMode = { enabled ->
+                                    HostRuntime.setEngineeringChatMode(enabled)
+                                    toast(if (enabled) "已切换到工程模式（显示每轮完整上下文与决策链路）" else "已切换到普通对话模式")
+                                },
                                 liveProgress = butlerLiveProgress,
                                 nowTickMs = nowTickMs,
                                 urgentAlertSlot = if (!hasUrgentBanner) null else {
@@ -2515,6 +2559,7 @@ fun MilocoAppRoot(
                                                 cameraHub = HostRuntime.cameraHubFlow.value ?: cameraHub,
                                                 localSensorsEnabled = localSensorsEnabled,
                                                 hostMicEnabled = hostMicEnabled,
+                                                hostMicRoomName = world?.topology?.roomName(hostMicRoomId) ?: hostMicRoomId,
                                                 perceptionPaused = overview?.perceptionPaused == true,
                                                 allowKeyframeEgress = world?.egressPolicy?.allowKeyframeEgress == true,
                                                 zeroEgress = world?.egressPolicy?.zeroEgress == true,
@@ -2559,7 +2604,11 @@ fun MilocoAppRoot(
                                                     val eng = HostRuntime.engineFlow.value ?: engine ?: return@MiCameraGovernanceSection
                                                     scope.launch {
                                                         runCatching { eng.upsertCameraSpec(spec) }
-                                                            .onSuccess { refreshSnapshot(); toast("已保存机位「${spec.name}」配置") }
+                                                            .onSuccess {
+                                                                HostRuntime.triggerCameraStreamSyncAsync()
+                                                                refreshSnapshot()
+                                                                toast("已保存机位「${spec.name}」配置")
+                                                            }
                                                             .onFailure { toast(it.message ?: "保存机位失败") }
                                                     }
                                                 },

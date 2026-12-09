@@ -15,8 +15,8 @@ android {
         applicationId = "com.miloco.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "6.0.1"
+        versionCode = 16
+        versionName = "6.1.0"
 
         ndk {
             // Focused on Redmi K90 Pro Max (Snapdragon 8 Elite Gen 5) & flagship arm64-v8a Xiaomi/Redmi devices

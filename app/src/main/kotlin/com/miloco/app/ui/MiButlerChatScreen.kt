@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.miloco.app.HostRuntime
 import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.LiveButlerProgress
@@ -106,6 +108,7 @@ fun friendlyModelDisplayLabel(rawModel: String?): String {
  * 3. Flat tonal pill composer with 48dp circular Brand ArrowUp send action — NO ambiguous continuous ambient mic button
  *    (ambient room listening is explicitly managed inside Engineering Workbench -> 音频 with persistent Switch state).
  */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun MiButlerChatScreen(
     episodes: List<EpisodeRecord>,
@@ -121,11 +124,21 @@ fun MiButlerChatScreen(
     onOpenEngineeringSheet: (EngineeringInspectorTab) -> Unit,
     onOpenCameraSettings: () -> Unit = {},
     hostMicEnabled: Boolean = false,
+    hostMicRoomId: String = "living_room",
+    hostMicRoomName: String = "客厅",
+    hostMicStatus: HostRuntime.HostMicStatus = HostRuntime.HostMicStatus(),
+    perceptionPaused: Boolean = false,
+    availableRoomsForEar: List<Triple<String, String, Boolean>> = emptyList(), // (roomId, roomName, hasOnlineSpeaker)
+    onToggleHostMic: (Boolean) -> Unit = {},
+    onSelectHostMicRoom: (String) -> Unit = {},
+    engineeringMode: Boolean = false,
+    onToggleEngineeringMode: (Boolean) -> Unit = {},
     liveProgress: LiveButlerProgress? = null,
     nowTickMs: Long = System.currentTimeMillis(),
     urgentAlertSlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    var showRoomEarSheet by remember { mutableStateOf(false) }
     val chatEpisodes = remember(episodes) {
         episodes.filter { !it.userPrompt.isNullOrBlank() }.sortedBy { it.createdAtMs }
     }
@@ -161,29 +174,232 @@ fun MiButlerChatScreen(
             .fillMaxSize()
             .background(canvasSurface),
     ) {
-        // 1. Minimal 56dp Top Bar
+        // 1. Minimal 56dp Top Bar with Dual Mode switch ("普通 ⇄ 工程") + Room Ear status pill + Workbench icon
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp)
-                .padding(start = 20.dp, end = 4.dp),
+                .padding(start = 18.dp, end = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "管家",
-                fontSize = 22.sp,
-                lineHeight = 28.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MiColors.TextPrimary,
-            )
-            MiIconActionButton(
-                glyph = MiIconGlyph.TERMINAL,
-                contentDescription = "打开工程台",
-                tint = MiColors.TextPrimary,
-                badgeDotColor = if (hostMicEnabled) MiColors.Brand else null,
-                onClick = { onOpenEngineeringSheet(EngineeringInspectorTab.TRACES) },
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "管家",
+                    fontSize = 21.sp,
+                    lineHeight = 26.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiColors.TextPrimary,
+                )
+                // Persistent Dual Mode Switch: 普通模式 ⇄ 工程模式
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MiColors.CardSoft,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (!engineeringMode) MiColors.CardWhite else androidx.compose.ui.graphics.Color.Transparent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onToggleEngineeringMode(false) },
+                        ) {
+                            Text(
+                                text = "普通",
+                                fontSize = 12.sp,
+                                fontWeight = if (!engineeringMode) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (!engineeringMode) MiColors.TextPrimary else MiColors.TextMuted,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (engineeringMode) MiColors.BrandSoft else androidx.compose.ui.graphics.Color.Transparent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onToggleEngineeringMode(true) },
+                        ) {
+                            Text(
+                                text = "工程",
+                                fontSize = 12.sp,
+                                fontWeight = if (engineeringMode) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (engineeringMode) MiColors.Brand else MiColors.TextMuted,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                // Prominent 1-tap Temporary Room Ear ("临时环境耳") Pill
+                val earDotColor = when {
+                    perceptionPaused -> MiColors.TextMuted
+                    !hostMicEnabled -> MiColors.TextMuted
+                    hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED -> MiColors.Danger
+                    hostMicStatus.state == HostRuntime.HostMicRuntimeState.STARTING -> MiColors.Warn
+                    else -> MiColors.Brand
+                }
+                val earLabel = when {
+                    perceptionPaused -> "休眠"
+                    !hostMicEnabled -> "环境耳"
+                    hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED -> "收音异常"
+                    else -> "耳·${hostMicRoomName.take(4)}"
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (hostMicEnabled && !perceptionPaused) MiColors.BrandSoft else MiColors.CardSoft,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { showRoomEarSheet = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(earDotColor),
+                        )
+                        Text(
+                            text = earLabel,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (hostMicEnabled && !perceptionPaused) MiColors.Brand else MiColors.TextSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                MiIconActionButton(
+                    glyph = MiIconGlyph.TERMINAL,
+                    contentDescription = "打开工程台",
+                    tint = MiColors.TextPrimary,
+                    badgeDotColor = if (hostMicEnabled) MiColors.Brand else null,
+                    onClick = { onOpenEngineeringSheet(EngineeringInspectorTab.TRACES) },
+                )
+            }
+        }
+        if (showRoomEarSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { showRoomEarSheet = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MiColors.CardWhite,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "手机临时环境耳",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiColors.TextPrimary,
+                            )
+                            Text(
+                                text = when {
+                                    perceptionPaused -> "当前处于感知休眠，恢复感知后可开启监听"
+                                    !hostMicEnabled -> "未开启 · 开启后把手机放桌面，作为管家的临时房间耳朵"
+                                    hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED ->
+                                        "录音失败：${hostMicStatus.errorMessage ?: "请检查麦克风权限"}"
+                                    hostMicStatus.state == HostRuntime.HostMicRuntimeState.STARTING ->
+                                        "正在启动「$hostMicRoomName」环境监听…"
+                                    else -> "正在「$hostMicRoomName」静默监听 · 仅内存不落盘"
+                                },
+                                fontSize = 13.sp,
+                                color = if (hostMicEnabled && hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED) MiColors.Danger else MiColors.TextSecondary,
+                            )
+                        }
+                        MiSwitch(
+                            checked = hostMicEnabled && !perceptionPaused,
+                            enabled = !perceptionPaused,
+                            onCheckedChange = onToggleHostMic,
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MiColors.CardSoft,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "工作方式：平时家人聊天时管家保持静默、只做背景理解和静默记忆，不会随意插嘴；只有明确叫管家、追问或出现安全险情时，才通过当前房间的在线小爱音箱回应。",
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = MiColors.TextSecondary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+
+                    if (availableRoomsForEar.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "这部手机现在放在哪个房间？",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiColors.TextPrimary,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                availableRoomsForEar.forEach { (rId, rName, hasSpeaker) ->
+                                    val selected = rId == hostMicRoomId
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (selected) MiColors.BrandSoft else MiColors.CardSoft,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { onSelectHostMicRoom(rId) },
+                                    ) {
+                                        Text(
+                                            text = if (hasSpeaker) "$rName · 音箱在线" else rName,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) MiColors.Brand else MiColors.TextPrimary,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                showRoomEarSheet = false
+                                onOpenEngineeringSheet(EngineeringInspectorTab.EARS)
+                            },
+                        ) {
+                            Text("查看实时音量与听觉流", color = MiColors.Brand, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
         }
         if (showTopDivider) {
             HorizontalDivider(thickness = 0.6.dp, color = MiColors.Hairline)
@@ -276,6 +492,9 @@ fun MiButlerChatScreen(
                         episode = ep,
                         onOpenCameraSettings = onOpenCameraSettings,
                     )
+                    if (engineeringMode) {
+                        InlineEngineeringContextCard(episode = ep)
+                    }
                 }
             }
 
@@ -429,6 +648,239 @@ fun MiButlerChatScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineEngineeringContextCard(episode: EpisodeRecord) {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    var expanded by remember(episode.episodeId) { mutableStateOf(false) }
+    var activeSection by remember(episode.episodeId) { mutableStateOf<String?>(null) }
+    var copiedFeedback by remember(episode.episodeId) { mutableStateOf(false) }
+    val cb = episode.contextBreakdown
+    val cachePct = if (episode.usage.promptTokens > 0) {
+        (episode.usage.cachedPromptTokens * 100) / episode.usage.promptTokens
+    } else 0
+    val thinkLabel = when {
+        cb != null -> if (cb.thinkingEnabled) "think=${cb.reasoningEffort}" else "think=off"
+        !episode.reasoningEffortUsed.isNullOrBlank() -> "effort=${episode.reasoningEffortUsed}"
+        else -> "auto"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MiColors.CardSoft,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "工程透视 · ${friendlyModelDisplayLabel(episode.modelUsed)} · $thinkLabel",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiColors.Brand,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "in=${episode.usage.promptTokens} (KV命中 $cachePct%) · out=${episode.usage.completionTokens} · ${episode.stepsUsed}步 · ${episode.latencyMs ?: 0}ms",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiColors.TextSecondary,
+                    )
+                }
+                MiVectorIcon(
+                    glyph = if (expanded) MiIconGlyph.CHEVRON_UP else MiIconGlyph.CHEVRON_DOWN,
+                    tint = MiColors.TextMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(thickness = 0.6.dp, color = MiColors.Hairline)
+
+                // System-1 Decision Trace (if any)
+                episode.decisionTrace?.let { tr ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MiColors.CardWhite,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "System-1 Decisions · ${tr.route.name} · prefill=${tr.prefillMs}ms · FastQA=${tr.fastQaMs}ms",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                color = MiColors.Brand,
+                            )
+                            Text(
+                                text = "p_react=${"%.2f".format(tr.vector.pNeedReact)} · p_danger=${"%.2f".format(tr.vector.pDanger)} · p_mem=${"%.2f".format(tr.vector.pMemorize)} · p_cloud=${"%.2f".format(tr.vector.pNeedCloud)}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MiColors.TextSecondary,
+                            )
+                            tr.recordedNote?.takeIf { it.isNotBlank() }?.let { note ->
+                                Text("静默记忆原文：$note", fontSize = 12.sp, color = MiColors.TextPrimary)
+                            }
+                            tr.verifierSummary?.takeIf { it.isNotBlank() }?.let { vs ->
+                                Text("安全核验详情：$vs", fontSize = 12.sp, color = MiColors.Danger)
+                            }
+                            if (tr.note.isNotBlank()) {
+                                Text(tr.note, fontSize = 11.sp, color = MiColors.TextMuted)
+                            }
+                        }
+                    }
+                }
+
+                // Structured Context Breakdown Sections
+                if (cb != null) {
+                    val sections = listOf(
+                        "sys" to ("1. System Prompt & 房屋图谱 (${cb.systemPrompt.length}字)" to cb.systemPrompt),
+                        "tools" to ("2. 挂载 Tools (${cb.toolDeclarations.size}个)" to cb.toolDeclarations.joinToString(", ")),
+                        "mem" to ("3. 家庭档案 / 家规 / 记忆 / 情景认知" to cb.householdAndMemoryBlock.ifBlank { "（空）" }),
+                        "hist" to ("4. 历史会话与 KV 边界 (${cb.historyTurnCount}轮 · hash=${cb.kvPrefixHash})" to cb.historyPreview.ifBlank { "（无历史轮次）" }),
+                        "delta" to ("5. 本轮实时快照与输入增量 (${cb.inputChannel} / ${cb.callerRole})" to cb.currentTurnDelta),
+                        "media" to ("6. 实际送入媒体清单 (${cb.attachedMediaRefs.size})" to if (cb.attachedMediaRefs.isEmpty()) "（纯文本，无图片/音频）" else cb.attachedMediaRefs.joinToString("\n")),
+                    )
+                    sections.forEach { (key, titleAndBody) ->
+                        val (title, bodyText) = titleAndBody
+                        val open = activeSection == key
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MiColors.CardWhite,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { activeSection = if (open) null else key },
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = title,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MiColors.TextPrimary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (open) "收起" else "展开",
+                                        fontSize = 11.sp,
+                                        color = MiColors.Brand,
+                                    )
+                                }
+                                if (open) {
+                                    Text(
+                                        text = bodyText,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MiColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (!episode.turnContextPreview.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MiColors.CardWhite,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "本轮上下文预览：\n${episode.turnContextPreview}",
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MiColors.TextSecondary,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
+                // System-2 Per-step Reasoning & Tool Calls
+                if (episode.stepTraces.isNotEmpty()) {
+                    episode.stepTraces.forEach { st ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MiColors.CardWhite,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "Step ${st.stepIndex} · ${st.llmLatencyMs}ms · ${st.finishReason} · in=${st.promptTokens}(cache=${st.cachedPromptTokens}) out=${st.completionTokens}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiColors.TextPrimary,
+                                )
+                                st.reasoningContent?.takeIf { it.isNotBlank() }?.let { thought ->
+                                    Text(
+                                        text = "思考链：$thought",
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        color = MiColors.TextSecondary,
+                                    )
+                                }
+                                st.toolCalls.forEach { tc ->
+                                    Text(
+                                        text = "${if (tc.succeeded) "OK" else "ERR"} ${tc.toolName}(${tc.argumentsJson.take(180)}) -> ${tc.resultText.take(220)} [${tc.durationMs}ms]",
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (tc.succeeded) MiColors.Brand else MiColors.Danger,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(
+                        onClick = {
+                            val fullJson = runCatching {
+                                tracePrettyJson.encodeToString(EpisodeRecord.serializer(), episode)
+                            }.getOrElse { episode.toString() }
+                            clipboard.setText(AnnotatedString(fullJson))
+                            copiedFeedback = true
+                        },
+                    ) {
+                        Text(
+                            text = if (copiedFeedback) "已复制完整 Context JSON" else "复制本轮完整 Context JSON",
+                            fontSize = 12.sp,
+                            color = MiColors.Brand,
+                        )
                     }
                 }
             }

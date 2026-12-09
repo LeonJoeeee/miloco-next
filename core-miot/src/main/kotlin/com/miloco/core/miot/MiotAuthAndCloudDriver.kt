@@ -729,17 +729,40 @@ class MiotHomeDriver(
                 val itemCode = failedItem["code"]?.jsonPrimitive?.intOrNull ?: -1
                 error(MiotErrorCodes.formatError(itemCode, "米家多键开关执行失败 (${dev.name})"))
             }
-            val anyAsyncAccepted = resArr.any { (it.jsonObject["code"]?.jsonPrimitive?.intOrNull ?: 0) == 1 }
-            val codeByCoord = resArr.associate { el ->
+            if (resArr.size < multiGangWritable.size) {
+                error("米家多键开关返回确认数量不足 (${dev.name}: ${resArr.size}/${multiGangWritable.size})")
+            }
+            val hasExplicitCoords = resArr.all { el ->
                 val obj = el.jsonObject
-                (obj["siid"]?.jsonPrimitive?.intOrNull to obj["piid"]?.jsonPrimitive?.intOrNull) to
-                    (obj["code"]?.jsonPrimitive?.intOrNull ?: 0)
+                obj["siid"]?.jsonPrimitive?.intOrNull != null && obj["piid"]?.jsonPrimitive?.intOrNull != null
+            }
+            val codeByCoord = if (hasExplicitCoords) {
+                resArr.associate { el ->
+                    val obj = el.jsonObject
+                    (obj["siid"]!!.jsonPrimitive.intOrNull to obj["piid"]!!.jsonPrimitive.intOrNull) to
+                        (obj["code"]?.jsonPrimitive?.intOrNull ?: -1)
+                }
+            } else {
+                multiGangWritable.mapIndexed { idx, (_, b) ->
+                    (b.siid to b.piid) to (resArr[idx].jsonObject["code"]?.jsonPrimitive?.intOrNull ?: -1)
+                }.toMap()
+            }
+            // Codex #25: Verify EVERY requested gang explicitly returned a success code!
+            val missingOrFailedGangs = multiGangWritable.filter { (_, b) ->
+                val c = codeByCoord[b.siid to b.piid]
+                c == null || !MiotErrorCodes.isWriteSuccessCode(c)
+            }
+            if (missingOrFailedGangs.isNotEmpty()) {
+                val detail = missingOrFailedGangs.joinToString(", ") { (k, b) ->
+                    "$k(siid=${b.siid},piid=${b.piid},code=${codeByCoord[b.siid to b.piid] ?: "missing"})"
+                }
+                error("米家多键开关部分键位未返回成功确认 (${dev.name}): $detail")
             }
             val prev = dev.lastProps["on"]
             val nextProps = LinkedHashMap(dev.lastProps)
             for ((k, b) in multiGangWritable) {
                 nextProps[k] = command.value
-                val itemCode = codeByCoord[b.siid to b.piid] ?: if (anyAsyncAccepted) 1 else 0
+                val itemCode = codeByCoord[b.siid to b.piid] ?: 0
                 val graceMs = if (itemCode == 1) ASYNC_WRITE_SETTLE_GRACE_MS else 3_000L
                 asyncPendingWrites[dev.did to k] = AsyncPendingWrite(command.value, nowMs + graceMs)
             }
@@ -1630,14 +1653,24 @@ class MiotHomeDriver(
         val query = roomId?.trim().orEmpty()
         val matched = (if (!deviceId.isNullOrBlank()) onlineSpeakers.firstOrNull { it.did == deviceId.trim() } else null)
             ?: (if (query.isNotEmpty()) {
-                onlineSpeakers.firstOrNull { it.roomId.equals(query, ignoreCase = true) }
+                val exactMatch = onlineSpeakers.firstOrNull { it.roomId.equals(query, ignoreCase = true) }
                     ?: onlineSpeakers.firstOrNull { spk ->
                         val disp = discoveredRoomNames[spk.roomId].orEmpty()
-                        disp.isNotEmpty() && (disp.equals(query, ignoreCase = true) || disp.contains(query, ignoreCase = true) || query.contains(disp, ignoreCase = true))
+                        disp.isNotEmpty() && disp.equals(query, ignoreCase = true)
                     }
-                    ?: onlineSpeakers.firstOrNull { spk ->
-                        spk.name.contains(query, ignoreCase = true)
-                    }
+                if (strictRoomMatch) {
+                    // Strict room isolation: NEVER allow substring cross-room bleed (e.g. "卧" matching "主卧"/"次卧")!
+                    exactMatch
+                } else {
+                    exactMatch
+                        ?: onlineSpeakers.firstOrNull { spk ->
+                            val disp = discoveredRoomNames[spk.roomId].orEmpty()
+                            disp.isNotEmpty() && (disp.contains(query, ignoreCase = true) || query.contains(disp, ignoreCase = true))
+                        }
+                        ?: onlineSpeakers.firstOrNull { spk ->
+                            spk.name.contains(query, ignoreCase = true)
+                        }
+                }
             } else {
                 null
             })

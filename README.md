@@ -39,16 +39,19 @@
 | **决策流水线** | 规则/任务引擎 + 云端 Omni 感知 | **零模型声学门控 → 单次 Prefill 通用 `FastQA` 概率路由 → 本地共享 KV 快反 / 独立强复核 / 云端 System-2** |
 | **交互与可解释性** | 管理仪表盘 + 外部聊天窗口“养成” | **1:1 米家风格四栏一体 App**，默认极简对话 + 一键切 5 标签工程台（直看送模脱敏原图、FastQA 概率条与纠偏闭环） |
 | **隐私与安全底线** | 逐机位摄像头开关、云端 Token 记账 | 摄像头默认全关、像素入缓存前 16:9 涂黑、**感知休眠真正停麦熄绿点**且保留 0ms 烟感/燃气硬安防、门锁 Fail-Closed 成年审批 |
-| **坦诚边界（2.0 领先处）** | 已打通官方本地中枢网关 mTLS 直控、属性推送与官方生态/宠物识别 | 洁净室独立实现，当前通过 MIoT 云端自适应快轮询（4s/15s）+ HA 局域网双驱动；Android 内嵌 `MISS+CS2` 硬解留作下一阶段 |
+| **坦诚边界（2.0 领先处）** | 已打通官方本地中枢网关 mTLS 直控、属性推送与官方生态/宠物识别 | 洁净室独立实现，当前通过 MIoT 云端自适应快轮询（4s/15s）+ HA 局域网双驱动；**v6.1.0 已在 Android 端原生跑通小米 `MISS+CS2` + 硬件 `MediaCodec` 抽帧与本地 `mmproj` 视觉查验** |
 
 ---
 
 ## 三、架构与 Feature 升级 + 关键减法摘要
 
-### 核心升级
+### 核心升级（含 v6.1.0 重磅更新）
+- **四端统一小米摄像头拉流与端侧 `mmproj` 视觉闭环**：Linux（`FFmpeg`）与 Android（硬件 `MediaCodec` H.265/H.264 关键帧解码）共用同一套纯 Kotlin RFC 7748/8439 `MISS + CS2` 相机枢纽（`MiotMissCameraHub`）；纯本地零 AI 出网模式下自动走本地 `Gemma 4 E4B + mmproj` 完成实时画面识图与语义看护。
+- **手机变身「房间临时环境耳」**：把手机放在任意房间桌面即可作为管家的临时耳朵（一键绑定房间），默认静默感知多人闲聊不插嘴、自动静默记忆（`SILENT_MEMORIZE` -> 30 天 FTS5 记忆）、需要回复时精准走该房间在线小爱音箱播报（房间级 `EchoGuard` 防自回声 + 睡眠免打扰硬拦截 + 感知休眠即刻撤回）。
+- **「普通模式 ⇄ 工程模式」双模式交互与完整上下文透出**：对话顶栏一键切换；工程模式下每条对话原地展开完整 `TurnContextBreakdown`（系统提示词、工具声明、家庭记忆、历史轮次、当轮事件增量、实际送模视觉帧、System-1 Decisions 概率向量、`SILENT_MEMORIZE` 原文与 `SEMANTIC_DANGER_VERIFY` 复核详情）。
+- **天气 / 公开只读联网查询与离线中国农历**：新增 `search_public_info`（离线 2020–2035 中国农历/二十四节气/法定节假日 + 公开只读汇率/百科）与 `/mcp` 只读 `get_weather`；隐私边界独立可控（`allowPublicReadOnlyTools` 控制公开只读工具是否允许向 Open-Meteo / 百度百科 / 维基百科发送简短公开查询词；彻底断网环境下 `zeroEgress` 仍保持离线农历/节假日与端侧多模态推理全功能可用）。
+- **多轮工具历史零失真回放与自动驾驶「影子模式」底座**：`SessionTurnEntry` 持久化紧凑真实工具调用轨迹（彻底根治多轮控家纯文本模仿幻觉）；新增 `:server-host --observe-only --local-only --audit-dir=<dir>` 内核级零操控影子采集模式，按 `miloco_shadow_trajectory_v1` JSONL 落盘，为「收集 → 强教师复判 → 本地模型蒸馏微调」数据飞轮铺好底座。
 - **三端统一原生引擎与独立进程隔离**：Android 端推理常驻独立 `:inference` 进程（同 UID + 随机 IPC Token），崩溃自愈且绝不阻塞主控与物理安防快轨。
-- **五感全通洁净室底座**：Linux 宿主纯 Kotlin 实现 RFC 7748/8439 `MISS + CS2` 眼耳直连（零闭源 `.so`）；自适应 4s/15s 设备属性快轮询；厨电（`KITCHEN_APPLIANCE`）腔体温度独立状态机防污染室温与误报；自动从米家住宅坐标同步 48h 逐时 + 14 天气象。
-- **真人管家分寸感与闭环工具链**：同房可见动作静默办妥、跨房/问答才单房单音箱轻回 1 句（含睡眠免打扰与空屋延后提醒）；3 分钟对话自动建档；滑窗比例语义看护（`SemanticWatchRule`）；巡检一键「教管家改正」与零 PII 脱敏飞轮导出。
 
 ### 刻意做掉的减法（Subtract）
 1. **去掉外部 Agent 插件寄生壳**：脱离 OpenClaw / Hermes 强依赖，避免上下文污染与安装链路割裂。
@@ -67,7 +70,7 @@
 |---|---|---|
 | **Android 真机**（Redmi K90 Pro Max · 16GB RAM · 骁龙 8 至尊版五代 Hexagon HTP0 NPU） | `gemma-4-E4B-it-Q4_0` + `mmproj-Q8_0 (audio+vision)` + `mtp-Q4_0`，`n_ctx=131072, kv=q8_0, swa_full=false, n_seq=2` | **8.3 秒冷启完成全量加载**，剩余 `MemAvailable ≈ 2.04 GB`；MTP 接受率 ~70.6%（~28 tok/s），双进程零崩溃、零 ANR |
 | **Linux GPU 宿主**（NVIDIA RTX 3090 CUDA） | 同套 `Gemma 4 E4B` 三件套 + `128K` `Q8_0` KV + 共享 KV MTP | 共享 KV 回滚零漂移（`delta = 0.0`）；穿插两次 FastQA 后 Prefix KV 命中 `1190/1253` & `1220/1273`（增量 prefill 15–23ms）；MTP 143.9–155.7 tok/s |
-| **端侧多轮 Harness 实测**（RTX 3090 · 真实 `Gemma 4 E4B` · 7 轮连续交互） | 同套 `Gemma 4 E4B` 三件套 + `zeroEgress=true` + 本地 `mmproj` 视觉 | 7/7 全绿：跨轮上下文记忆、单字「？」紧接追问、无画面摄像头如实回报、纯本地 `mmproj` 实看画面与真实 `control_device` 控灯全部一次通过，Prefix KV 命中率 **94%–95%** |
+| **端侧 100 样本日常家庭 E2E 实测**（RTX 3090 · 真实 `Gemma 4 E4B + mmproj + MTP`） | 10 大日常家庭场景（天气/历法/联网/单控/多键批量/传感/真摄像头视觉/临时环境耳/定时看护/多轮记忆/安全红线 RBAC） | **100 / 100 全部通过（0 失败）**；131K 上下文 Prefix KV 命中率 **94%–98%**，带 MTP 生成速度 **150–250 tok/s** |
 | **离线仿真场景矩阵（`:eval`）** | 8 大核心居家/安防/纠偏/隐私与 20 条门控样本仿真基准 | 8/8 场景与门控基准通过：高危召回 `1.0`、难反例误报 `0.0`、身份融合与人工覆盖检测 `1.0`、校准门控过滤率 `90%` |
 
 ---
@@ -75,7 +78,7 @@
 ## 五、快速试用
 
 ### 方式 1：直接下载体验 Android APK（最推荐，开箱即用）
-1. 前往本仓库 **[Releases](https://github.com/LeonJoeeee/miloco-next/releases)** 页面下载最新的 `miloco-next-v6.0.1-arm64-v8a.apk` 安装到 Android 10+（推荐骁龙 8 系 16GB 旗舰机或闲置机）。
+1. 前往本仓库 **[Releases](https://github.com/LeonJoeeee/miloco-next/releases)** 页面下载最新的 `miloco-next-v6.1.0-arm64-v8a.apk` 安装到 Android 10+（推荐骁龙 8 系 16GB 旗舰机或闲置机）。
 2. 打开 App，选择「作为家庭主机」，无需命令行即可：
    - **纯本地试用（零 API Key）**：在「我的 → AI 引擎与模型」开启纯本地模式并导入/下载 `Gemma 4 E4B` GGUF 三件套（主模型 + `mmproj` + `mtp`），体验端侧 128K + FastQA 离线推理；
    - **接真实米家体验**：在「我的」扫码登录小米账号自动拉取全屋设备与房间，体验 1:1 米家控制、对话建档、48h/14d 气象、工程透视台与隐私休眠；

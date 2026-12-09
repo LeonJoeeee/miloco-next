@@ -2,6 +2,8 @@ package com.miloco.host
 
 import com.miloco.core.domain.PrivacyMask
 import com.miloco.core.miot.AnnexBKeyframeBundle
+import com.miloco.core.miot.CameraKeyframeDecoder
+import com.miloco.core.miot.CameraOpusStreamDecoder
 import com.miloco.core.miot.MissMediaPacket
 import com.miloco.core.miot.OggOpusMuxer
 import java.io.ByteArrayOutputStream
@@ -18,18 +20,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class FfmpegCameraDecoder(
     private val ffmpegBinary: String = findFfmpegBinary(),
-) {
+) : CameraKeyframeDecoder {
     /**
      * Decodes a self-contained Annex-B keyframe bundle (`[VPS+SPS+PPS+IRAP]` or `[SPS+PPS+IDR]`) into a
      * JPEG image. Applies any configured `PrivacyMask` rectangles strictly BEFORE ROI crop or scaling so
      * masked regions stay 100% solid black in every output!
      */
-    fun decodeKeyframeToJpeg(
+    override fun decodeKeyframeToJpeg(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask> = emptyList(),
-        roiRect: List<Float>? = null,
-        maxWidth: Int = 1280,
-        jpegQuality: Int = 5,
+        privacyMasks: List<PrivacyMask>,
+        roiRect: List<Float>?,
+        maxWidth: Int,
+        jpegQuality: Int,
     ): ByteArray? {
         val inputFormat = when (bundle.codecId) {
             MissMediaPacket.CODEC_H265 -> "hevc"
@@ -104,9 +106,9 @@ class FfmpegCameraDecoder(
      * Decodes a 16×16 grayscale luma grid (256 bytes, with privacy masks painted black first) for ultra-low-CPU
      * proactive visual scene-change detection (zero LLM tokens while room is static).
      */
-    fun decodeLumaGrid16x16(
+    override fun decodeLumaGrid16x16(
         bundle: AnnexBKeyframeBundle,
-        privacyMasks: List<PrivacyMask> = emptyList(),
+        privacyMasks: List<PrivacyMask>,
     ): ByteArray? {
         val inputFormat = when (bundle.codecId) {
             MissMediaPacket.CODEC_H265 -> "hevc"
@@ -203,9 +205,9 @@ class FfmpegCameraDecoder(
      * Opens a persistent low-latency OggOpus -> 16kHz Mono PCM16 streaming decoder backed by a single
      * `ffmpeg` process with drained stderr and deterministic cleanup.
      */
-    fun openOpusStreamDecoder(
-        channels: Int = 1,
-        inputSampleRate: Int = 16_000,
+    override fun openOpusStreamDecoder(
+        channels: Int,
+        inputSampleRate: Int,
         onPcm16kChunk: (ByteArray) -> Unit,
     ): OpusStreamDecoder = OpusStreamDecoder(
         ffmpegBinary = ffmpegBinary,
@@ -266,7 +268,7 @@ class OpusStreamDecoder(
     channels: Int,
     inputSampleRate: Int,
     private val onPcm16kChunk: (ByteArray) -> Unit,
-) : Closeable {
+) : CameraOpusStreamDecoder {
     private val closed = AtomicBoolean(false)
     private val muxer = OggOpusMuxer(channels = channels, inputSampleRate = inputSampleRate)
     private val process: Process
@@ -334,7 +336,7 @@ class OpusStreamDecoder(
     }
 
     @Synchronized
-    fun feedOpusPacket(opusPacket: ByteArray, durationMs: Int = 40) {
+    override fun feedOpusPacket(opusPacket: ByteArray, durationMs: Int) {
         if (closed.get() || !process.isAlive) return
         runCatching {
             stdin.write(muxer.buildAudioPage(opusPacket, durationMs = durationMs))
@@ -344,7 +346,7 @@ class OpusStreamDecoder(
         }
     }
 
-    fun isAlive(): Boolean = !closed.get() && process.isAlive
+    override fun isAlive(): Boolean = !closed.get() && process.isAlive
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return

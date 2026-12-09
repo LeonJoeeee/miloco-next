@@ -79,10 +79,13 @@ data class EgressPolicy(
     val allowTextStateEgress: Boolean = true,
     val allowKeyframeEgress: Boolean = false,
     val allowAudioAsrEgress: Boolean = false,
+    /** Decouples public read-only internet tools (weather, encyclopedia, FX) from private home data egress. */
+    val allowPublicReadOnlyTools: Boolean = true,
 ) {
     val canSendText: Boolean get() = !zeroEgress && allowTextStateEgress
     val canSendKeyframes: Boolean get() = !zeroEgress && allowTextStateEgress && allowKeyframeEgress
     val canSendAudioAsr: Boolean get() = !zeroEgress && allowAudioAsrEgress
+    val canUsePublicReadOnlyTools: Boolean get() = !zeroEgress && allowPublicReadOnlyTools
 }
 
 @Serializable

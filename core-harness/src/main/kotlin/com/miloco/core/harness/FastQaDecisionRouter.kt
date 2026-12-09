@@ -184,6 +184,7 @@ data class FastQaRoutingOutcome(
     val effectiveImages: List<ByteArray>,
     val pulledOnDemandFrame: ByteArray? = null,
     val inferenceFailed: Boolean = false,
+    val audioDroppedUnsupported: Boolean = false,
 )
 
 /**
@@ -331,6 +332,29 @@ class FastQaDecisionRouter(
         val boundedRefs = if (canUseVision) input.memberReferences.take(MAX_MEMBER_REFERENCES) else emptyList()
         var currentImages = if (canUseVision) input.imageJpegs else emptyList()
         val effectiveAudio = if (canUseAudio && hasAudio) input.audioPcm16k else null
+        if (hasAudio && !canUseAudio && currentImages.isEmpty() && !input.isDirectUser) {
+            val trace = DecisionTrace(
+                traceId = traceId,
+                timestampMs = nowMs,
+                roomId = input.roomId,
+                sourceChannel = input.sourceChannel,
+                accelerator = hw?.activeAccelerator.orEmpty(),
+                route = DecisionRoute.SILENT_NO_OP,
+                vector = DecisionVector(pNeedReact = 0f, pNeedCloud = 0f),
+                mediaCount = 0,
+                hasAudio = false,
+                hasVision = false,
+                note = "本地音频多模态投影未就绪 (mtmdAudioReady=false)，跳过音频评估以保留现场原声",
+            )
+            recordTrace(trace)
+            return FastQaRoutingOutcome(
+                trace = trace,
+                evaluation = null,
+                effectiveImages = emptyList(),
+                inferenceFailed = true,
+                audioDroppedUnsupported = true,
+            )
+        }
 
         var allImages = if (currentImages.isNotEmpty()) {
             currentImages + boundedRefs.map { it.third }
@@ -514,7 +538,7 @@ class FastQaDecisionRouter(
     )
 
     companion object {
-        private const val MAX_RECENT_TRACES = 64
+        private const val MAX_RECENT_TRACES = 256
         const val MAX_MEMBER_REFERENCES = 4
 
         const val THRESHOLD_NEED_REACT = 0.45f
@@ -601,7 +625,7 @@ class FastQaDecisionRouter(
                 add(
                     FastQaQuestionSpec(
                         id = "people_count",
-                        prompt = "第一张房间监控画面中目前能看到几个人？只答 0、1、2 或 3+。",
+                        prompt = "只数第一张房间监控画面中真实出现的人体（空电脑椅、座椅靠背、衣物或屏幕里的人不算人），目前能看到几个人？只答 0、1、2 或 3+。",
                         options = listOf("0", "1", "2", "3+"),
                     ),
                 )

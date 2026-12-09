@@ -220,7 +220,7 @@ class SemanticWatchEvaluator(
             while (state.samples.isNotEmpty() && windowMs > 0L && (nowMs - state.samples.first().timestampMs) > windowMs) {
                 state.samples.removeFirst()
             }
-            while (state.samples.size > 64) {
+            while (state.samples.size > 512) {
                 state.samples.removeFirst()
             }
 

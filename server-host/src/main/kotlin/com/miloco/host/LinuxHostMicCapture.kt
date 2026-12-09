@@ -62,6 +62,7 @@ class LinuxHostMicCapture(
                         nowMs = System.currentTimeMillis(),
                         perceptionPaused = perceptionPausedProvider(),
                         thermalStage = thermalStageProvider(),
+                        roomId = roomId,
                     )
                     for (seg in segments) {
                         runCatching { onAcousticSegment(roomId, sourceId, seg) }

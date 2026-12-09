@@ -150,6 +150,8 @@ object AnonymizedEpisodeExporter {
                 triggerEvents = windowEvents,
                 decisionTrace = ep.decisionTrace?.copy(
                     note = scrub(ep.decisionTrace!!.note),
+                    recordedNote = ep.decisionTrace!!.recordedNote?.let { "<REDACTED_SILENT_NOTE chars=${it.length}>" },
+                    verifierSummary = ep.decisionTrace!!.verifierSummary?.let { "<REDACTED_VERIFIER_SUMMARY chars=${it.length}>" },
                     vector = ep.decisionTrace!!.vector.copy(
                         // Anonymize member IDs in exported flywheel vectors too!
                         memberPresentProbs = ep.decisionTrace!!.vector.memberPresentProbs.entries

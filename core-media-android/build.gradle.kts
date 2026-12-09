@@ -28,6 +28,7 @@ kotlin {
 
 dependencies {
     api(project(":core-domain"))
+    api(project(":core-miot"))
     implementation(project(":core-fusion"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)

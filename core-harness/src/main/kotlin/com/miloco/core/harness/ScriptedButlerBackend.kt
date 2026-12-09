@@ -115,3 +115,22 @@ class ScriptedButlerBackend : InferenceBackend {
             usage = TokenUsage(promptTokens = 680, cachedPromptTokens = 510, completionTokens = 44, totalTokens = 724),
         )
 }
+
+/**
+ * Honest fail-safe backend used on real hosts when NEITHER a local GGUF model NOR a cloud gateway API key
+ * is configured (Codex #16): NEVER pretends to actuate devices or run scripted demo rules on a real home!
+ */
+class HonestUnconfiguredBackend : InferenceBackend {
+    override val backendName: String = "unconfigured-llm"
+    override val supportsVision: Boolean = false
+
+    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+        val msg = "当前尚未加载本地推理模型（如 Gemma 4 E4B），也未配置云端大模型网关，因此暂无法理解指令或控制设备。请先在「我的 -> 推理与模型设置」中下载/加载本地模型，或配置云端 API 网关。"
+        return ChatCompletionResponse(
+            modelUsed = backendName,
+            content = msg,
+            finishReason = "stop",
+            usage = TokenUsage(),
+        )
+    }
+}

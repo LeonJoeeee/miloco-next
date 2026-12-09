@@ -32,7 +32,9 @@ import com.miloco.core.domain.PerceptEventInput
 import com.miloco.core.domain.Salience
 import com.miloco.core.domain.ScheduledReminder
 import com.miloco.core.domain.SemanticWatchRule
+import com.miloco.core.domain.SessionToolExchange
 import com.miloco.core.domain.SessionTurnEntry
+import kotlinx.serialization.builtins.ListSerializer
 import com.miloco.core.domain.SpatialTopology
 import com.miloco.core.domain.StorageMaintenanceReport
 import com.miloco.core.domain.TokenBillingSummary
@@ -389,10 +391,25 @@ class MilocoStore private constructor(
                 created_at_ms INTEGER NOT NULL,
                 est_tokens INTEGER NOT NULL,
                 user_delta_text TEXT NOT NULL,
-                assistant_summary_text TEXT NOT NULL
+                assistant_summary_text TEXT NOT NULL,
+                tool_exchanges_json TEXT
             );
             """.trimIndent(),
         )
+        run {
+            var hasToolCol = false
+            connection.prepare("PRAGMA table_info(session_turns)").use { stmt ->
+                while (stmt.step()) {
+                    if (stmt.getText(1) == "tool_exchanges_json") {
+                        hasToolCol = true
+                        break
+                    }
+                }
+            }
+            if (!hasToolCol) {
+                connection.execSQL("ALTER TABLE session_turns ADD COLUMN tool_exchanges_json TEXT;")
+            }
+        }
         connection.execSQL(
             """
             CREATE TABLE IF NOT EXISTS kv_state (
@@ -1132,13 +1149,19 @@ class MilocoStore private constructor(
         estimatedTokens: Int,
         userDeltaText: String,
         assistantSummaryText: String,
+        toolExchanges: List<SessionToolExchange> = emptyList(),
     ): SessionTurnEntry = dbMutex.withLock {
         var seq = 0L
+        val toolJson = if (toolExchanges.isNotEmpty()) {
+            json.encodeToString(ListSerializer(SessionToolExchange.serializer()), toolExchanges)
+        } else {
+            null
+        }
         inTransaction {
             connection.prepare(
                 """
-                INSERT INTO session_turns (episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO session_turns (episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text, tool_exchanges_json)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, episodeId)
@@ -1146,6 +1169,7 @@ class MilocoStore private constructor(
                 stmt.bindLong(3, estimatedTokens.toLong())
                 stmt.bindText(4, userDeltaText)
                 stmt.bindText(5, assistantSummaryText)
+                if (toolJson != null) stmt.bindText(6, toolJson) else stmt.bindNull(6)
                 stmt.step()
             }
             connection.prepare("SELECT last_insert_rowid()").use { stmt ->
@@ -1160,19 +1184,26 @@ class MilocoStore private constructor(
             estimatedTokens = estimatedTokens,
             userDeltaText = userDeltaText,
             assistantSummaryText = assistantSummaryText,
+            toolExchanges = toolExchanges,
         )
     }
 
     suspend fun listSessionTurns(): List<SessionTurnEntry> = dbMutex.withLock {
         connection.prepare(
             """
-            SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text
+            SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text, tool_exchanges_json
             FROM session_turns
             ORDER BY turn_seq ASC
             """.trimIndent(),
         ).use { stmt ->
             val out = ArrayList<SessionTurnEntry>()
             while (stmt.step()) {
+                val rawToolJson = if (stmt.isNull(6)) null else stmt.getText(6)
+                val decodedTools = rawToolJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching {
+                        json.decodeFromString(ListSerializer(SessionToolExchange.serializer()), raw)
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
                 out.add(
                     SessionTurnEntry(
                         turnSeq = stmt.getLong(0),
@@ -1181,6 +1212,7 @@ class MilocoStore private constructor(
                         estimatedTokens = stmt.getLong(3).toInt(),
                         userDeltaText = stmt.getText(4),
                         assistantSummaryText = stmt.getText(5),
+                        toolExchanges = decodedTools,
                     ),
                 )
             }

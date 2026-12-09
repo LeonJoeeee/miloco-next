@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.miloco.app.HostRuntime
 import com.miloco.core.domain.AppliancePhase
 import com.miloco.core.domain.DecisionRoute
 import com.miloco.core.domain.DecisionTrace
@@ -178,6 +181,7 @@ private fun resolveRoomDisplayName(roomId: String?, world: WorldSummaryView?): S
  * - Honest accelerator/model reporting, clean rounded progress bars without M3 stop dots,
  *   resolved human room names, date-aware timestamps, and 2-line aligned expandable episode rows.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MiEngineeringInspectorSheet(
     initialTab: EngineeringInspectorTab = EngineeringInspectorTab.TRACES,
@@ -191,9 +195,12 @@ fun MiEngineeringInspectorSheet(
     recentEvents: List<PerceptEvent>,
     cameraStatusProvider: ((String) -> String?)? = null,
     hostMicEnabled: Boolean,
+    hostMicRoomId: String = "living_room",
+    hostMicStatus: HostRuntime.HostMicStatus = HostRuntime.HostMicStatus(),
     perceptionPaused: Boolean,
     acousticMeterProvider: () -> AcousticMeterSnapshot,
     onToggleHostMic: (Boolean) -> Unit,
+    onSelectHostMicRoom: (String) -> Unit = {},
     onOpenAiSettings: () -> Unit,
     onOpenCameraGovernance: () -> Unit,
     onRefreshNow: () -> Unit,
@@ -528,6 +535,23 @@ fun MiEngineeringInspectorSheet(
                                                                 Text("输入：${ep.userPrompt}", fontSize = 12.sp, color = MiColors.TextPrimary)
                                                             }
                                                             Text("输出：${ep.auditSummary}", fontSize = 12.sp, lineHeight = 18.sp, color = MiColors.TextSecondary)
+                                                            ep.contextBreakdown?.let { cb ->
+                                                                HorizontalDivider(thickness = 0.6.dp, color = MiColors.Hairline)
+                                                                Text(
+                                                                    "Context 构成 · ${cb.inputChannel} / ${cb.callerRole} · think=${if (cb.thinkingEnabled) cb.reasoningEffort else "off"} · 历史 ${cb.historyTurnCount} 轮 · 工具 ${cb.toolDeclarations.size} 个",
+                                                                    fontSize = 11.sp,
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    color = MiColors.Brand,
+                                                                )
+                                                                if (cb.attachedMediaRefs.isNotEmpty()) {
+                                                                    Text(
+                                                                        "实际媒体：${cb.attachedMediaRefs.joinToString("，")}",
+                                                                        fontSize = 11.sp,
+                                                                        fontFamily = FontFamily.Monospace,
+                                                                        color = MiColors.TextSecondary,
+                                                                    )
+                                                                }
+                                                            }
                                                             ep.stepTraces.forEach { st ->
                                                                 Surface(
                                                                     shape = RoundedCornerShape(10.dp),
@@ -835,8 +859,16 @@ fun MiEngineeringInspectorSheet(
 
                     EngineeringInspectorTab.EARS -> {
                         item(key = "ears_mic") {
+                            val rooms = world?.topology?.rooms.orEmpty()
+                            val boundRoomName = world?.topology?.roomName(hostMicRoomId) ?: hostMicRoomId
+                            val boundRoomSpeakers = world?.rooms
+                                ?.firstOrNull { it.roomId == hostMicRoomId }
+                                ?.devices
+                                ?.filter { it.category == com.miloco.core.domain.DeviceCategory.SPEAKER }
+                                .orEmpty()
+                            val boundRoomHasOnlineSpeaker = boundRoomSpeakers.any { it.online }
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                MiSectionLabel("本机环境收音")
+                                MiSectionLabel("手机临时环境耳（桌面房间监听）")
                                 MiGroupCard(shape = RoundedCornerShape(16.dp)) {
                                     Column(
                                         modifier = Modifier.padding(16.dp),
@@ -848,15 +880,19 @@ fun MiEngineeringInspectorSheet(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text("开启手机本机环境收音", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = MiColors.TextPrimary)
+                                                Text("开启手机临时环境耳", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = MiColors.TextPrimary)
                                                 Text(
                                                     text = when {
                                                         perceptionPaused -> "感知休眠中，恢复感知后可用"
-                                                        hostMicEnabled -> "16 kHz 易失内存收音中（不落盘）"
-                                                        else -> "已关闭"
+                                                        !hostMicEnabled -> "已关闭 · 家人聊天静默感知，叫管家或险情才走本房小爱音箱回应"
+                                                        hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED ->
+                                                            "录音异常：${hostMicStatus.errorMessage ?: "无法初始化麦克风"}"
+                                                        hostMicStatus.state == HostRuntime.HostMicRuntimeState.STARTING ->
+                                                            "正在初始化「$boundRoomName」16 kHz 易失内存监听…"
+                                                        else -> "「$boundRoomName」静默监听中 · 仅内存不落盘 · 必要时走本房音箱"
                                                     },
                                                     fontSize = 13.sp,
-                                                    color = MiColors.TextSecondary,
+                                                    color = if (hostMicEnabled && hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED) MiColors.Danger else MiColors.TextSecondary,
                                                 )
                                             }
                                             MiSwitch(
@@ -866,7 +902,46 @@ fun MiEngineeringInspectorSheet(
                                             )
                                         }
 
-                                        val listening = hostMicEnabled && !perceptionPaused
+                                        if (rooms.isNotEmpty()) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(
+                                                    text = "绑定监听房间（当前：$boundRoomName" +
+                                                        if (boundRoomHasOnlineSpeaker) " · 本房小爱音箱在线）" else " · 提示：本房暂无在线音箱）",
+                                                    fontSize = 12.sp,
+                                                    color = if (boundRoomHasOnlineSpeaker) MiColors.TextSecondary else MiColors.Warn,
+                                                )
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    rooms.forEach { r ->
+                                                        val selected = r.id == hostMicRoomId
+                                                        val hasSpeaker = world?.rooms
+                                                            ?.firstOrNull { it.roomId == r.id }
+                                                            ?.devices
+                                                            ?.any { it.category == com.miloco.core.domain.DeviceCategory.SPEAKER && it.online } == true
+                                                        Surface(
+                                                            shape = RoundedCornerShape(10.dp),
+                                                            color = if (selected) MiColors.BrandSoft else MiColors.CardSoft,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable { onSelectHostMicRoom(r.id) },
+                                                        ) {
+                                                            Text(
+                                                                text = if (hasSpeaker) "${r.name} · 音箱" else r.name,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                                color = if (selected) MiColors.Brand else MiColors.TextPrimary,
+                                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        val listening = hostMicEnabled && !perceptionPaused &&
+                                            hostMicStatus.state != HostRuntime.HostMicRuntimeState.FAILED
                                         val normProgress = (((liveMeter.dbfs + 72.0) / 72.0).toFloat()).coerceIn(0f, 1f)
                                         CleanBarMeter(
                                             fraction = if (listening) normProgress else 0f,
@@ -880,17 +955,24 @@ fun MiEngineeringInspectorSheet(
                                             Text(
                                                 text = if (listening) {
                                                     val stateText = when {
+                                                        hostMicStatus.state == HostRuntime.HostMicRuntimeState.STARTING -> "启动中"
                                                         liveMeter.mutedByEchoGuard -> "回声保护静音"
                                                         liveMeter.active -> "检出声音"
                                                         else -> "静默监听"
                                                     }
                                                     "${"%.1f".format(liveMeter.dbfs)} dBFS · $stateText"
+                                                } else if (hostMicEnabled && hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED) {
+                                                    "录音失败（请检查麦克风权限或系统占用）"
                                                 } else {
                                                     "未采集（—）"
                                                 },
                                                 fontSize = 12.sp,
                                                 fontFamily = FontFamily.Monospace,
-                                                color = if (listening) MiColors.Brand else MiColors.TextMuted,
+                                                color = when {
+                                                    hostMicEnabled && hostMicStatus.state == HostRuntime.HostMicRuntimeState.FAILED -> MiColors.Danger
+                                                    listening -> MiColors.Brand
+                                                    else -> MiColors.TextMuted
+                                                },
                                             )
                                             Text(
                                                 text = if (listening) {
@@ -1141,14 +1223,19 @@ fun FastQaTraceCard(
     val vec = trace.vector
     val dangerHigh = vec.pDanger >= 0.50f
     val roomLabel = roomDisplayName?.takeIf { it.isNotBlank() } ?: trace.roomId ?: "全屋"
-    var expanded by remember(trace.traceId) { mutableStateOf(routeAlert || dangerHigh || !isSilentRoute) }
+    val hasAuditPayload = !trace.recordedNote.isNullOrBlank() || !trace.verifierSummary.isNullOrBlank()
+    var expanded by remember(trace.traceId) { mutableStateOf(routeAlert || dangerHigh || !isSilentRoute || hasAuditPayload) }
 
     val primarySummary = when (trace.route) {
-        DecisionRoute.SILENT_MEMORIZE -> "记忆概率 ${"%.2f".format(vec.pMemorize)} · 本轮未控制设备"
+        DecisionRoute.SILENT_MEMORIZE -> {
+            val rec = trace.recordedNote?.takeIf { it.isNotBlank() }
+            if (rec != null) "已静默记下：「$rec」" else "记忆概率 ${"%.2f".format(vec.pMemorize)} · 本轮未控制设备"
+        }
         DecisionRoute.SILENT_NO_OP -> "无需响应 · 本轮未控制设备"
         DecisionRoute.HARD_SAFETY_FAST_TRACK -> "触发物理安全直通"
         DecisionRoute.SEMANTIC_DANGER_VERIFY, DecisionRoute.SEMANTIC_DANGER_CHECK ->
-            "风险概率 ${"%.2f".format(vec.pDanger)} · 进入核验"
+            trace.verifierSummary?.takeIf { it.isNotBlank() }
+                ?: "风险概率 ${"%.2f".format(vec.pDanger)} · 进入核验"
         DecisionRoute.LOCAL_SHARED_KV -> "响应概率 ${"%.2f".format(vec.pNeedReact)} · 本机处理"
         else -> "上云概率 ${"%.2f".format(vec.pNeedCloud)} · 云端处理"
     }
@@ -1246,6 +1333,36 @@ fun FastQaTraceCard(
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             color = MiColors.TextMuted,
+                        )
+                    }
+                }
+                trace.recordedNote?.takeIf { it.isNotBlank() }?.let { rec ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MiColors.BrandSoft,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "静默记录原文：$rec",
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = MiColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+                trace.verifierSummary?.takeIf { it.isNotBlank() }?.let { vs ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MiColors.DangerSoft,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "安全复核详情：$vs",
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = MiColors.Danger,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                         )
                     }
                 }

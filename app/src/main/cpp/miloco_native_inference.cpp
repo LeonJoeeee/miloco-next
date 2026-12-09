@@ -2649,6 +2649,10 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteFromCa
     int max_gen = std::max(1, std::min(512, static_cast<int>(jMaxTokens)));
     GenerationOutcome res = run_greedy_generation_locked(gen_start_pos, max_gen, jUseMtp == JNI_TRUE);
     g_state.cached_valid = false;
+    if (!res.kv_consistent) {
+        clear_seq0_only_locked();
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"kv_decode_failed\"}");
+    }
 
     char fbuf[32], tbuf[32];
     snprintf(fbuf, sizeof(fbuf), "%.5f", res.first_token_logit);
@@ -2762,7 +2766,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     if (!tokenize_string(vocab, prompt, true, true, toks) || toks.empty()) return nullptr;
 
     const int32_t max_ctx = static_cast<int32_t>(llama_n_ctx(g_state.ctx));
-    const int32_t max_gen = (max_ctx >= 16384) ? 512 : 320;
+    const int32_t max_gen = (max_ctx >= 16384) ? 1280 : 512;
     const int32_t max_prompt = std::max<int32_t>(256, max_ctx - max_gen - 8);
     bool was_truncated = false;
     if (static_cast<int32_t>(toks.size()) > max_prompt) {

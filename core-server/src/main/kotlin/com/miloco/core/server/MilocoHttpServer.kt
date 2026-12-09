@@ -760,6 +760,8 @@ fun Application.configureMilocoModule(
                     ep.copy(
                         stepTraces = emptyList(),
                         turnContextPreview = null,
+                        contextBreakdown = null,
+                        decisionTrace = null,
                         evidenceFrameRefs = emptyList(),
                     )
                 }
@@ -1594,7 +1596,7 @@ fun Application.configureMilocoModule(
             } else {
                 val localGate = AdaptiveAcousticGate(echoGuard = sharedAcousticGate.echoGuard)
                 val out = ArrayList<AcousticSegment>()
-                out.addAll(localGate.feedPcm16k(pcm16, nowMs = nowMs))
+                out.addAll(localGate.feedPcm16k(pcm16, nowMs = nowMs, roomId = roomId))
                 localGate.flush(nowMs = nowMs + 1_000L)?.let { out.add(it) }
                 out
             }
@@ -1602,16 +1604,19 @@ fun Application.configureMilocoModule(
             val runSync = call.request.queryParameters["sync"]?.equals("true", ignoreCase = true) == true
             var lastIngestedSeq: Long? = null
             val syncTrace = if (runSync && harness.isFastQaAvailable()) {
-                harness.withFastQaLock {
-                    for (seg in segments) {
-                        if (ambientAudioSegmentHandler != null) {
-                            ambientAudioSegmentHandler.invoke(roomId, sourceId, seg)
-                        } else {
-                            lastIngestedSeq = engine.ingestAmbientAudioSegment(roomId, sourceId, seg, nowMs)?.ingestSeq
+                harness.ingestAndProcessFastQaCycle(
+                    ingestBlock = {
+                        for (seg in segments) {
+                            if (ambientAudioSegmentHandler != null) {
+                                ambientAudioSegmentHandler.invoke(roomId, sourceId, seg)
+                            } else {
+                                lastIngestedSeq = engine.ingestAmbientAudioSegment(roomId, sourceId, seg, nowMs)?.ingestSeq
+                            }
                         }
-                    }
-                    harness.processFastQaCycleUnlocked(roomIdHint = roomId, nowMs = nowMs)
-                }
+                    },
+                    roomIdHint = roomId,
+                    nowMs = nowMs,
+                )
             } else {
                 for (seg in segments) {
                     if (ambientAudioSegmentHandler != null) {
@@ -1672,6 +1677,7 @@ fun Application.configureMilocoModule(
                                 nowMs = nowMs,
                                 perceptionPaused = engine.isPerceptionPaused(),
                                 thermalStage = engine.currentThermalStage(),
+                                roomId = roomId,
                             )
                             for (seg in segments) {
                                 if (ambientAudioSegmentHandler != null) {
