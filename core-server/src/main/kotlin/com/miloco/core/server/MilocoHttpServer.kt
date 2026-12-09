@@ -438,8 +438,9 @@ fun Application.configureMilocoModule(
             engine.worldSummary().roster.members.firstOrNull { it.role == MemberRole.ADMIN }?.id ?: "member_owner"
         }
 
+        val sessionAudioRead = method == HttpMethod.Get && normalizedPath.startsWith("/api/audio/")
         val principal = securityManager.authenticateBearerHeader(effectiveAuthHdr)
-            ?: if (!requireApiBearerAuth && !passcodeRequired && authHdr.isNullOrBlank()) {
+            ?: if (!requireApiBearerAuth && !passcodeRequired && !sessionAudioRead && authHdr.isNullOrBlank()) {
                 AuthenticatedPrincipal(
                     sessionId = "loopback_unauth_compat",
                     memberId = defaultAdminMemberId(),
@@ -1085,6 +1086,16 @@ fun Application.configureMilocoModule(
             } finally {
                 securityManager.unregisterWebSocketCloser(principal.sessionId, streamCloser)
                 mjpegStreamSemaphore.release()
+            }
+        }
+
+        get("/api/audio/{audioId}") {
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            val wav = harness.audioCache.readAudioWav(call.parameters["audioId"].orEmpty())
+            if (wav == null) {
+                call.respond(HttpStatusCode.NotFound)
+            } else {
+                call.respondBytes(wav, ContentType("audio", "wav"))
             }
         }
 
@@ -1820,7 +1831,7 @@ private fun isRouteAllowedForRole(path: String, method: HttpMethod, role: Member
         path.startsWith("/api/cameras/") ||
         path == "/api/settings/ai" ||
         path == "/api/decisions/recent" ||
-        path == "/api/audio/transcribe" ||
+        path.startsWith("/api/audio/") ||
         path == "/ws/audio-in" ||
         path == "/api/profile" ||
         path.startsWith("/api/profile/") ||

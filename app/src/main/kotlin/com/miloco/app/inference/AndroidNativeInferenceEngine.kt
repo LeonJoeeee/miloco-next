@@ -6,6 +6,7 @@ import com.miloco.core.inference.FastQaEvaluationResult
 import com.miloco.core.inference.FastQaQuestionSpec
 import com.miloco.core.inference.NativeAcceleratorPreference
 import com.miloco.core.inference.NativeHardwareProfile
+import com.miloco.core.inference.OrderedMediaItem
 import com.miloco.core.inference.NativeInferenceEngineHook
 import com.miloco.core.inference.UnifiedNativeInferenceEngine
 import com.miloco.core.inference.VerifiedModelPackStatus
@@ -90,6 +91,15 @@ class AndroidNativeInferenceEngine(
         audioPcm16k = audioPcm16k,
         thermalStage = thermalStage,
     )
+
+    override fun completeLocalMultimodalOrdered(
+        prompt: String,
+        mediaItems: List<OrderedMediaItem>,
+        pinPrefixUtf8Bytes: Int,
+        thermalStage: ThermalStage,
+    ): String? = delegate.completeLocalMultimodalOrdered(prompt, mediaItems, pinPrefixUtf8Bytes, thermalStage)
+
+    override fun clearChatKvCache() = delegate.clearChatKvCache()
 
     override fun close() = delegate.close()
 }

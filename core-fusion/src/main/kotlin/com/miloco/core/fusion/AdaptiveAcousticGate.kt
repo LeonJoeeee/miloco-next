@@ -468,7 +468,7 @@ class AdaptiveAcousticGate(
  * Shared cross-platform speaker self-echo guard & 20-second per-room follow-up conversation window.
  * Suppresses host mic capture while the Butler speaks over a room speaker so Miloco never answers itself.
  */
-class HostSpeakerEchoGuard {
+class HostSpeakerEchoGuard(private val clockMs: () -> Long = System::currentTimeMillis) {
     private data class FollowUpWindow(
         val startMs: Long,
         val untilMs: Long,
@@ -478,6 +478,40 @@ class HostSpeakerEchoGuard {
     private var globalMuteUntilMs: Long = 0L
 
     private val muteUntilByRoom = ConcurrentHashMap<String, Long>()
+    // Separate deadlines let one player stop early while TTS or another player is still audible.
+    private val playbackDeadlines = mutableMapOf<PlaybackMute, Long>()
+
+    inner class PlaybackMute internal constructor(internal val roomId: String?) {
+        private var finished = false
+
+        fun extendFor(durationMs: Long) = synchronized(playbackDeadlines) {
+            if (!finished) {
+                val deadline = playbackDeadline(clockMs(), durationMs)
+                playbackDeadlines[this] = maxOf(playbackDeadlines[this] ?: deadline, deadline)
+            }
+        }
+
+        fun finishWithTail(tailMs: Long = PLAYBACK_TAIL_MS) = synchronized(playbackDeadlines) {
+            if (!finished) {
+                finished = true
+                playbackDeadlines[this] = playbackDeadline(clockMs(), tailMs)
+            }
+        }
+    }
+
+    /** Cover the clip and the acoustic tail after its last sample. */
+    fun muteForPlaybackMs(durationMs: Long, roomId: String? = null): PlaybackMute = synchronized(playbackDeadlines) {
+        val now = clockMs()
+        playbackDeadlines.values.removeAll { it <= now }
+        PlaybackMute(roomId?.trim()?.takeIf { it.isNotEmpty() }).also {
+            playbackDeadlines[it] = playbackDeadline(playbackDeadline(now, durationMs), PLAYBACK_TAIL_MS)
+        }
+    }
+
+    private fun playbackDeadline(now: Long, durationMs: Long): Long {
+        val duration = durationMs.coerceAtLeast(0)
+        return if (now > Long.MAX_VALUE - duration) Long.MAX_VALUE else now + duration
+    }
 
     @Volatile
     private var lastSpokenText: String = ""
@@ -488,7 +522,7 @@ class HostSpeakerEchoGuard {
         text: String,
         roomId: String? = null,
         openFollowUpWindow: Boolean = true,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = clockMs(),
     ) {
         val clean = text.trim()
         val estimatedDurationMs = (1_600L + (clean.length.coerceAtMost(80) * 195L)).coerceIn(2_400L, 12_000L)
@@ -508,7 +542,17 @@ class HostSpeakerEchoGuard {
         }
     }
 
-    fun isMutedNow(nowMs: Long = System.currentTimeMillis(), roomId: String? = null): Boolean {
+    fun isMutedNow(nowMs: Long = clockMs(), roomId: String? = null): Boolean {
+        if (isMutedByTts(nowMs, roomId)) return true
+        val cleanRoom = roomId?.trim()?.takeIf { it.isNotEmpty() }
+        return synchronized(playbackDeadlines) {
+            playbackDeadlines.any { (mute, until) ->
+                nowMs < until && (cleanRoom == null || mute.roomId == null || mute.roomId == cleanRoom)
+            }
+        }
+    }
+
+    fun isMutedByTts(nowMs: Long = clockMs(), roomId: String? = null): Boolean {
         if (nowMs < globalMuteUntilMs) return true
         val cleanRoom = roomId?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanRoom != null) {
@@ -519,7 +563,7 @@ class HostSpeakerEchoGuard {
         return muteUntilByRoom.values.any { nowMs < it }
     }
 
-    fun isInFollowUpWindow(roomId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun isInFollowUpWindow(roomId: String?, nowMs: Long = clockMs()): Boolean {
         if (roomId.isNullOrBlank()) return false
         val win = followUpByRoom[roomId] ?: return false
         return nowMs in (win.startMs - 1_500L)..win.untilMs
@@ -541,6 +585,7 @@ class HostSpeakerEchoGuard {
     fun lastSpokenSummary(): String = lastSpokenText
 
     companion object {
+        const val PLAYBACK_TAIL_MS: Long = 600L
         const val FOLLOW_UP_WINDOW_MS: Long = 20_000L
     }
 }

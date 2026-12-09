@@ -2,6 +2,7 @@ package com.miloco.core.inference
 
 import com.miloco.core.domain.ChatCompletionRequest
 import com.miloco.core.domain.ChatCompletionResponse
+import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
 import com.miloco.core.domain.ChatToolCall
 import com.miloco.core.domain.GateDecision
@@ -21,6 +22,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -159,6 +162,11 @@ data class NativeHardwareProfile(
     val lastChatPromptTokens: Int? = null,
     val lastChatCachedTokens: Int? = null,
     val lastChatPrefillMs: Long? = null,
+    val lastChatPrefixAudio: Int = 0,
+    val lastChatReusedMedia: Int = 0,
+    val chatPinnedAudio: Int = 0,
+    val chatPinnedThink: Boolean = false,
+    val chatSeq0IsChat: Boolean = false,
 )
 
 /**
@@ -573,7 +581,33 @@ enum class IsolatedOpKind {
     COMPLETE_FROM_CACHED_CONTEXT,
     TRANSCRIBE_OFFLINE_PCM16K,
     COMPLETE_LOCAL_CHAT,
+    COMPLETE_LOCAL_CHAT_ORDERED,
+    CLEAR_CHAT_KV,
 }
+
+/** Types are shared with the native mtmd bridge. Bytes for audio are mono PCM16LE at 16 kHz. */
+data class OrderedMediaItem(val type: Int, val bytes: ByteArray, val sha256: String) {
+    companion object {
+        const val IMAGE = 0
+        const val AUDIO = 1
+
+        fun fromBytes(type: Int, bytes: ByteArray): OrderedMediaItem {
+            require(type == IMAGE || type == AUDIO)
+            require(bytes.isNotEmpty() && (type != AUDIO || bytes.size % 2 == 0))
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            return OrderedMediaItem(type, bytes, digest.joinToString("") { "%02x".format(it) })
+        }
+    }
+}
+
+data class FormattedOrderedMultimodalPrompt(
+    val formattedPrompt: String,
+    val mediaItems: List<OrderedMediaItem>,
+    val pinPrefixUtf8Bytes: Int,
+)
+
+@Serializable
+data class IsolatedMediaItem(val type: Int, val bytesBase64: String, val sha256: String)
 
 @Serializable
 data class IsolatedInferenceRequest(
@@ -594,6 +628,8 @@ data class IsolatedInferenceRequest(
     val thermalStage: ThermalStage = ThermalStage.NORMAL,
     val acceleratorPreference: NativeAcceleratorPreference = NativeAcceleratorPreference.AUTO_BEST,
     val preferredLocalPackId: String? = null,
+    val mediaItems: List<IsolatedMediaItem> = emptyList(),
+    val pinPrefixUtf8Bytes: Int = -1,
 )
 
 @Serializable
@@ -681,6 +717,14 @@ interface NativeInferenceEngineHook : Closeable {
     } else {
         null
     }
+    fun completeLocalMultimodalOrdered(
+        prompt: String,
+        mediaItems: List<OrderedMediaItem>,
+        pinPrefixUtf8Bytes: Int,
+        thermalStage: ThermalStage = ThermalStage.NORMAL,
+    ): String? = null
+
+    fun clearChatKvCache() = Unit
     override fun close() = Unit
 }
 
@@ -727,7 +771,10 @@ class InferenceWorkerDispatcher(
 
         val verifiedPacks = modelPackManager.listVerifiedPacks()
         val verifiedIds = verifiedPacks.map { it.packId }
-        val resp = when (req.op) {
+        val op = if (req.op == IsolatedOpKind.COMPLETE_LOCAL_CHAT &&
+            (req.mediaItems.isNotEmpty() || req.pinPrefixUtf8Bytes >= 0)
+        ) IsolatedOpKind.COMPLETE_LOCAL_CHAT_ORDERED else req.op
+        val resp = when (op) {
             IsolatedOpKind.PING -> IsolatedInferenceResponse(
                 ok = true,
                 workerTag = workerTag,
@@ -872,6 +919,43 @@ class InferenceWorkerDispatcher(
                         hardwareProfile = nativeHook?.hardwareProfile(),
                     )
                 }
+            }
+
+            IsolatedOpKind.CLEAR_CHAT_KV -> {
+                val cleared = try {
+                    nativeHook?.clearChatKvCache()
+                    true
+                } catch (_: UnsatisfiedLinkError) {
+                    false
+                }
+                IsolatedInferenceResponse(
+                    ok = cleared, workerTag = workerTag, hardwareProfile = nativeHook?.hardwareProfile(),
+                    errorCode = if (cleared) null else "CLEAR_CHAT_KV_UNAVAILABLE",
+                )
+            }
+
+            IsolatedOpKind.COMPLETE_LOCAL_CHAT_ORDERED -> {
+                val items = try {
+                    req.mediaItems.map { item ->
+                        val decoded = OrderedMediaItem.fromBytes(item.type, Base64.getDecoder().decode(item.bytesBase64))
+                        require(decoded.sha256 == item.sha256)
+                        decoded
+                    }
+                } catch (_: IllegalArgumentException) {
+                    return encode(IsolatedInferenceResponse(false, workerTag, errorCode = "MULTIMODAL_PAYLOAD_INVALID"))
+                }
+                val reply = if (req.thermalStage != ThermalStage.CRITICAL) {
+                    nativeHook?.completeLocalMultimodalOrdered(
+                        req.chatUserPrompt.orEmpty(), items, req.pinPrefixUtf8Bytes, req.thermalStage,
+                    )
+                } else null
+                IsolatedInferenceResponse(
+                    ok = reply != null,
+                    workerTag = workerTag,
+                    localChatReply = reply,
+                    errorCode = if (reply == null) "MULTIMODAL_COMPLETION_FAILED" else null,
+                    hardwareProfile = nativeHook?.hardwareProfile(),
+                )
             }
 
             IsolatedOpKind.COMPLETE_LOCAL_CHAT -> {
@@ -1184,6 +1268,45 @@ class SupervisorIsolatedInferenceClient(
         return if (resp != null && resp.ok) resp.transcript.orEmpty() else ""
     }
 
+    suspend fun clearChatKvCache() {
+        val response = callWorkerWithAutoHeal(IsolatedInferenceRequest(ipcAuthToken, IsolatedOpKind.CLEAR_CHAT_KV))
+        if (response?.ok != true) throw IOException("Isolated worker could not clear the chat KV cache")
+    }
+
+    override suspend fun resetSessionKvCache() = clearChatKvCache()
+
+    suspend fun completeLocalMultimodalOrdered(
+        prompt: String,
+        mediaItems: List<OrderedMediaItem>,
+        pinPrefixUtf8Bytes: Int,
+        thermalStage: ThermalStage = thermalStageProvider(),
+    ): String? = requestOrderedCompletion(
+        FormattedOrderedMultimodalPrompt(prompt, mediaItems, pinPrefixUtf8Bytes), thermalStage,
+    ).localChatReply
+
+    private suspend fun requestOrderedCompletion(
+        ordered: FormattedOrderedMultimodalPrompt,
+        thermalStage: ThermalStage,
+    ): IsolatedInferenceResponse {
+        val encoder = Base64.getEncoder()
+        val response = callWorkerWithAutoHeal(
+            IsolatedInferenceRequest(
+                authToken = ipcAuthToken,
+                op = IsolatedOpKind.COMPLETE_LOCAL_CHAT_ORDERED,
+                chatUserPrompt = ordered.formattedPrompt,
+                mediaItems = ordered.mediaItems.map { item ->
+                    IsolatedMediaItem(item.type, encoder.encodeToString(item.bytes), item.sha256)
+                },
+                pinPrefixUtf8Bytes = ordered.pinPrefixUtf8Bytes,
+                thermalStage = thermalStage,
+            ),
+        )
+        if (response?.ok != true) {
+            throw IOException(response?.errorMessage ?: "Local multimodal inference worker failed or timed out (${response?.errorCode ?: "IPC_NULL"})")
+        }
+        return response
+    }
+
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
         if (request.profile == InferenceCallProfile.EMERGENCY_VERIFIER) {
             // Fail-safe safety invariant: a local text-only GGUF or scripted fallback MUST NEVER independently
@@ -1226,23 +1349,18 @@ class SupervisorIsolatedInferenceClient(
             maxContextTokens = activeContextTokens,
             allowVisionMedia = canVision,
             allowAudioMedia = canAudio,
+            hasMmproj = canVision || canAudio || !hwBefore?.loadedMmprojModelFile.isNullOrBlank(),
         )
         val formattedPrompt = formatted.prompt
-        val hasMedia = formatted.imageJpegs.isNotEmpty() || formatted.audioPcm16k != null
-        val encoder = Base64.getEncoder()
-        val resp = callWorkerWithAutoHeal(
+        val ordered = formatted.ordered
+        val resp = if (ordered != null) requestOrderedCompletion(ordered, curThermal) else callWorkerWithAutoHeal(
             IsolatedInferenceRequest(
                 authToken = ipcAuthToken,
                 op = IsolatedOpKind.COMPLETE_LOCAL_CHAT,
                 chatUserPrompt = formattedPrompt,
-                imageJpegsBase64 = formatted.imageJpegs.map { encoder.encodeToString(it) },
-                pcm16LeBase64 = formatted.audioPcm16k?.takeIf { it.size >= 2 }?.let { encoder.encodeToString(it) },
                 thermalStage = curThermal,
             ),
         )
-        if (hasMedia && (resp == null || !resp.ok)) {
-            throw IOException(resp?.errorMessage ?: "Local multimodal inference worker failed or timed out (${resp?.errorCode ?: "IPC_NULL"})")
-        }
         if (resp != null && !resp.ok && resp.errorCode?.startsWith("MULTIMODAL_") == true) {
             throw IOException(resp.errorMessage ?: "Local multimodal inference failed (${resp.errorCode})")
         }
@@ -1279,7 +1397,10 @@ class SupervisorIsolatedInferenceClient(
                 rawOutput = normalizedText,
             )
         } else if (unconfiguredChatFallback != null) {
-            unconfiguredChatFallback.complete(request)
+            val fallbackRequest = if (!unconfiguredChatFallback.isLocalOnDevice && !request.egressPolicy.canSendAudioAsr) {
+                request.copy(messages = request.messages.map { if (it.audio != null) it.copy(audio = null) else it })
+            } else request
+            unconfiguredChatFallback.complete(fallbackRequest)
         } else {
             ChatCompletionResponse(
                 modelUsed = "$backendName(safe-noop)",
@@ -1384,6 +1505,8 @@ class SupervisorIsolatedInferenceClient(
         }
 
     companion object {
+        // Java regex character classes match code points. Valid surrogate pairs are outside this range.
+        private val UNPAIRED_SURROGATE = Regex("[\uD800-\uDFFF]")
         private val localToolCallCounter = AtomicInteger(0)
         private val THINK_BLOCK_REGEX = Regex("(?s)<think>.*?</think>")
         private val UNCLOSED_THINK_REGEX = Regex("(?s)<think>.*$")
@@ -1400,7 +1523,15 @@ class SupervisorIsolatedInferenceClient(
             val prompt: String,
             val imageJpegs: List<ByteArray> = emptyList(),
             val audioPcm16k: ByteArray? = null,
-        )
+            val ordered: FormattedOrderedMultimodalPrompt? = null,
+        ) {
+            fun complete(engine: NativeInferenceEngineHook, stage: ThermalStage): String? =
+                when {
+                    ordered != null -> engine.completeLocalMultimodalOrdered(prompt, ordered.mediaItems, ordered.pinPrefixUtf8Bytes, stage)
+                    imageJpegs.isNotEmpty() || audioPcm16k != null -> engine.completeLocalMultimodal(prompt, imageJpegs, audioPcm16k, stage)
+                    else -> engine.completeLocal(prompt, stage)
+                }
+        }
 
         fun isGemma4ModelFile(modelFileName: String?): Boolean {
             val lower = modelFileName.orEmpty().lowercase()
@@ -1410,36 +1541,45 @@ class SupervisorIsolatedInferenceClient(
         fun decodeAudioAttachmentToPcm16k(audio: com.miloco.core.domain.ChatAudioAttachment): ByteArray? {
             val raw = runCatching { Base64.getDecoder().decode(audio.base64Data) }.getOrNull() ?: return null
             if (raw.size < 2) return null
-            val isRiffWav = raw.size >= 12 &&
-                raw[0] == 'R'.code.toByte() && raw[1] == 'I'.code.toByte() &&
-                raw[2] == 'F'.code.toByte() && raw[3] == 'F'.code.toByte() &&
-                raw[8] == 'W'.code.toByte() && raw[9] == 'A'.code.toByte() &&
-                raw[10] == 'V'.code.toByte() && raw[11] == 'E'.code.toByte()
-            if (!isRiffWav) {
-                return if (audio.format.equals("pcm16k", ignoreCase = true) || audio.format.equals("pcm", ignoreCase = true)) {
-                    raw.takeIf { it.size >= 2 }
-                } else {
-                    null
-                }
+            fun tag(at: Int) = String(raw, at, 4, Charsets.US_ASCII)
+            if (raw.size < 12 || tag(0) != "RIFF" || tag(8) != "WAVE") {
+                return raw.takeIf { audio.format.lowercase() in setOf("pcm16", "pcm16k", "pcm") && it.size % 2 == 0 }
             }
-            var idx = 12
-            while (idx + 8 <= raw.size) {
-                val tag = String(raw, idx, 4, Charsets.US_ASCII)
-                val sz = (raw[idx + 4].toInt() and 0xFF) or
-                    ((raw[idx + 5].toInt() and 0xFF) shl 8) or
-                    ((raw[idx + 6].toInt() and 0xFF) shl 16) or
-                    ((raw[idx + 7].toInt() and 0xFF) shl 24)
-                if (sz < 0) break
-                if (tag == "data") {
-                    val end = minOf(raw.size, idx + 8 + sz)
-                    return raw.copyOfRange(idx + 8, end).takeIf { it.size >= 2 }
+
+            val header = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+            val riffLength = header.getInt(4)
+            if (riffLength !in 4..raw.size - 8) return null
+            val limit = 8 + riffLength
+            var pos = 12
+            var pcmFormatSeen = false
+            while (limit - pos >= 8) {
+                val size = header.getInt(pos + 4)
+                val body = pos + 8
+                if (size !in 0..limit - body) return null
+                when (tag(pos)) {
+                    "fmt " -> {
+                        if (pcmFormatSeen || size < 16) return null
+                        val encoding = header.getShort(body).toInt() and 0xffff
+                        // WAVE_FORMAT_EXTENSIBLE can also declare PCM through its subformat GUID.
+                        val pcm = encoding == 1 || (encoding == 0xfffe && size >= 40 &&
+                            header.getShort(body + 16) >= 22 && header.getShort(body + 18).toInt() == 16 &&
+                            header.getInt(body + 24) == 1 && header.getInt(body + 28) == 0x00100000 &&
+                            header.getInt(body + 32) == 0xaa000080.toInt() && header.getInt(body + 36) == 0x719b3800)
+                        if (!pcm || header.getShort(body + 2).toInt() != 1 || header.getInt(body + 4) != 16_000 ||
+                            header.getInt(body + 8) != 32_000 || header.getShort(body + 12).toInt() != 2 ||
+                            header.getShort(body + 14).toInt() != 16
+                        ) return null
+                        pcmFormatSeen = true
+                    }
+                    "data" -> return if (pcmFormatSeen && size >= 2 && size % 2 == 0) {
+                        raw.copyOfRange(body, body + size)
+                    } else null
                 }
-                val padded = sz + (sz and 1)
-                val nextIdx = idx + 8 + padded
-                if (nextIdx <= idx) break
-                idx = nextIdx
+                val end = body + size
+                if (end == limit) break
+                pos = end + (size and 1)
             }
-            return raw.copyOfRange(minOf(44, raw.size), raw.size).takeIf { it.size >= 2 }
+            return null
         }
 
         fun formatMultimodalPromptForModel(
@@ -1448,52 +1588,77 @@ class SupervisorIsolatedInferenceClient(
             maxContextTokens: Int = 4_096,
             allowVisionMedia: Boolean = false,
             allowAudioMedia: Boolean = false,
+            hasMmproj: Boolean = allowVisionMedia || allowAudioMedia,
         ): FormattedLocalPrompt {
-            val allNonSystem = request.messages.filter { it.role != ChatRole.SYSTEM }
-            val lastUserMsg = allNonSystem.lastOrNull { it.role == ChatRole.USER }
-            val hasRequestedImages = lastUserMsg?.images?.isNotEmpty() == true
-            val hasRequestedAudio = lastUserMsg?.audio != null
-
-            if (hasRequestedImages && (!allowVisionMedia || !isGemma4ModelFile(modelFileName))) {
-                throw IOException("Local model '${modelFileName ?: "unknown"}' does not support native image input")
-            }
-            if (hasRequestedAudio && (!allowAudioMedia || !isGemma4ModelFile(modelFileName))) {
-                throw IOException("Local model '${modelFileName ?: "unknown"}' does not support native audio input")
-            }
-
-            if (!hasRequestedImages && !hasRequestedAudio) {
-                return FormattedLocalPrompt(
-                    prompt = formatPromptForModel(request, modelFileName, maxContextTokens),
-                )
-            }
-
-            val collectedImages = ArrayList<ByteArray>()
-            if (hasRequestedImages) {
-                for (att in lastUserMsg!!.images) {
-                    val bytes = runCatching { Base64.getDecoder().decode(att.base64Data) }.getOrNull()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: throw IOException("Failed to decode attached camera frame '${att.frameId}'")
-                    collectedImages.add(bytes)
+            val isGemma4 = isGemma4ModelFile(modelFileName)
+            val lastUser = request.messages.lastOrNull { it.role == ChatRole.USER }
+            val hasMedia = request.messages.any { it.role == ChatRole.USER && (it.audio != null || it.images.isNotEmpty()) }
+            val useOrdered = isGemma4 && (hasMedia ||
+                (hasMmproj && maxContextTokens >= 32_768 && request.persistentPrefixEndMessageIndex != null))
+            if (!useOrdered) {
+                if (lastUser?.audio != null || lastUser?.images?.isNotEmpty() == true) {
+                    throw IOException("Local model '${modelFileName ?: "unknown"}' does not support native media input")
                 }
+                return FormattedLocalPrompt(formatPromptForModel(request, modelFileName, maxContextTokens))
             }
-            val collectedAudio = if (hasRequestedAudio) {
-                decodeAudioAttachmentToPcm16k(lastUserMsg!!.audio!!)
-                    ?: throw IOException("Failed to decode attached audio payload (${lastUserMsg.audio!!.format})")
-            } else {
-                null
-            }
+            val ordered = formatGemma4MultimodalOrderedPrompt(request, maxContextTokens)
+            val images = ordered.mediaItems.filter { it.type == OrderedMediaItem.IMAGE }.map { it.bytes }
+            val audio = ordered.mediaItems.filter { it.type == OrderedMediaItem.AUDIO }
+            if (images.isNotEmpty() && !allowVisionMedia) throw IOException("Local model does not support native images")
+            if (audio.isNotEmpty() && !allowAudioMedia) throw IOException("Local model does not support native audio")
+            return FormattedLocalPrompt(ordered.formattedPrompt, images, audio.lastOrNull()?.bytes, ordered)
+        }
 
-            val markerCount = collectedImages.size + if (collectedAudio != null) 1 else 0
-            val prompt = formatGemma4PromptWithTools(
-                request = request,
-                maxContextTokens = maxContextTokens,
-                lastUserMediaMarkerCount = markerCount,
-            )
-            return FormattedLocalPrompt(
-                prompt = prompt,
-                imageJpegs = collectedImages,
-                audioPcm16k = collectedAudio,
-            )
+        fun formatGemma4MultimodalOrderedPrompt(
+            request: ChatCompletionRequest,
+            maxContextTokens: Int,
+            persistentPrefixEndMessageIndex: Int? = request.persistentPrefixEndMessageIndex,
+        ): FormattedOrderedMultimodalPrompt {
+            val items = mutableListOf<OrderedMediaItem>()
+            var pinEnd = -1
+            // A local finalizer may narrow the executable tools without changing the rendered Layer-1 prefix.
+            val renderRequest = if (maxContextTokens >= 32_768) {
+                request.persistentPrefixTools?.let { request.copy(tools = it) } ?: request
+            } else request
+            val prompt = renderGemma4Prompt(
+                renderRequest, maxContextTokens, sanitizeMediaMarkers = true,
+                persistentPrefixEndMessageIndex = persistentPrefixEndMessageIndex,
+                onPinEnd = { pinEnd = it },
+            ) { message, isLastUser ->
+                val start = items.size
+                if (isLastUser) {
+                    message.images.forEach { image ->
+                        val bytes = try {
+                            Base64.getDecoder().decode(image.base64Data)
+                        } catch (e: IllegalArgumentException) {
+                            throw IOException("Invalid camera frame '${image.frameId}'", e)
+                        }
+                        if (bytes.isEmpty()) throw IOException("Empty camera frame '${image.frameId}'")
+                        items += OrderedMediaItem.fromBytes(OrderedMediaItem.IMAGE, bytes)
+                    }
+                }
+                if (isLastUser || maxContextTokens >= 32_768) {
+                    // In 4K the original resident turn can be trimmed behind a camera/tool follow-up.
+                    // Carry its current audio on the final synthetic USER, never on compact historical turns.
+                    val audio = message.audio ?: if (maxContextTokens < 32_768 && isLastUser && message.isSyntheticTurn &&
+                        persistentPrefixEndMessageIndex != null && persistentPrefixEndMessageIndex in request.messages.indices
+                    ) {
+                        request.messages.subList(persistentPrefixEndMessageIndex + 1, request.messages.size)
+                            .lastOrNull { it.role == ChatRole.USER && !it.isSyntheticTurn && !it.isStaticContext && !it.isFewShot }
+                            ?.audio
+                    } else null
+                    audio?.let { attachment ->
+                        val bytes = decodeAudioAttachmentToPcm16k(attachment)?.takeIf { it.size % 2 == 0 }
+                            ?: throw IOException("Invalid attached audio (${attachment.format})")
+                        items += OrderedMediaItem.fromBytes(OrderedMediaItem.AUDIO, bytes)
+                    }
+                }
+                items.size - start
+            }
+            // JDK UTF-8 uses '?' for an isolated surrogate; JNI uses U+FFFD. Normalize once for both transports.
+            val validPrompt = UNPAIRED_SURROGATE.replace(prompt, "\uFFFD")
+            val pinBytes = if (pinEnd >= 0) validPrompt.substring(0, pinEnd).toByteArray(Charsets.UTF_8).size else -1
+            return FormattedOrderedMultimodalPrompt(validPrompt, items, pinBytes)
         }
 
         fun formatPromptForModel(
@@ -1840,8 +2005,18 @@ class SupervisorIsolatedInferenceClient(
             request: ChatCompletionRequest,
             maxContextTokens: Int = 4_096,
             lastUserMediaMarkerCount: Int = 0,
+        ): String = renderGemma4Prompt(request, maxContextTokens, lastUserMediaMarkerCount > 0) { _, last ->
+            if (last) lastUserMediaMarkerCount else 0
+        }
+
+        private fun renderGemma4Prompt(
+            request: ChatCompletionRequest,
+            maxContextTokens: Int,
+            sanitizeMediaMarkers: Boolean,
+            persistentPrefixEndMessageIndex: Int? = null,
+            onPinEnd: ((Int) -> Unit)? = null,
+            userMediaCount: (ChatMessage, Boolean) -> Int,
         ): String = buildString {
-            val sanitizeMediaMarkers = lastUserMediaMarkerCount > 0
             fun cleanText(s: String): String =
                 if (sanitizeMediaMarkers && MTMD_MEDIA_MARKER in s) s.replace(MTMD_MEDIA_MARKER, "[media]") else s
 
@@ -1877,16 +2052,33 @@ class SupervisorIsolatedInferenceClient(
             }
             append(sysText)
             if (request.tools.isNotEmpty()) {
-                append(formatGemma4ToolDeclarations(request, compact = !largeContext && request.tools.size > 4))
+                append(cleanText(formatGemma4ToolDeclarations(request, compact = !largeContext && request.tools.size > 4)))
             }
             append("<turn|>\n")
 
-            val (staticPrefix, historyAndTurn) = request.messages
-                .filter { it.role != ChatRole.SYSTEM }
-                .partition { it.isFewShot || it.isStaticContext }
-            val nonSystemTail = if (largeContext) {
+            val indexed = request.messages.withIndex()
+            val lastSystemIndex = indexed.lastOrNull { it.value.role == ChatRole.SYSTEM }?.index
+            val currentResident = indexed.lastOrNull { (_, m) ->
+                m.role == ChatRole.USER && !m.isFewShot && !m.isStaticContext && !m.isSyntheticTurn
+            }
+            val explicitPin = persistentPrefixEndMessageIndex
+            // Only pin a closed, persistent turn. A repartitioned or malformed request must never pin live state.
+            var maxRenderedIndex = lastSystemIndex ?: -1
+            fun recordBoundary(messageIndex: Int) {
+                if (largeContext && explicitPin == messageIndex && maxRenderedIndex <= messageIndex &&
+                    currentResident != null && messageIndex < currentResident.index
+                ) onPinEnd?.invoke(length)
+            }
+            lastSystemIndex?.let { recordBoundary(it) }
+            val (staticPrefix, historyAndTurn) = indexed
+                .filter { it.value.role != ChatRole.SYSTEM }
+                .partition { it.value.isFewShot || it.value.isStaticContext }
+            val nonSystemTail = if (largeContext && explicitPin != null) {
+                // The assembler owns compaction. Sliding this prefix would invalidate all subsequent audio KV.
+                staticPrefix + historyAndTurn
+            } else if (largeContext) {
                 // Reserve the complete static Layer-1 prefix (Few-Shots + House Context Anchor) before budgeting the tail.
-                val staticPrefixChars = staticPrefix.sumOf { m ->
+                val staticPrefixChars = staticPrefix.sumOf { (_, m) ->
                     m.content.length + m.toolName.orEmpty().length + 64 +
                         m.toolCalls.sumOf { it.name.length + it.argumentsJson.length + 48 }
                 }
@@ -1894,18 +2086,18 @@ class SupervisorIsolatedInferenceClient(
                 val remainingTokens = (maxContextTokens - prefixEstTokens - 2_048).coerceAtLeast(2_048)
                 val maxHistoryChars = (remainingTokens * 7) / 5
                 var accChars = 0
-                val keptRev = ArrayList<com.miloco.core.domain.ChatMessage>(historyAndTurn.size)
+                val keptRev = ArrayList<IndexedValue<ChatMessage>>(historyAndTurn.size)
                 for (i in historyAndTurn.indices.reversed()) {
-                    val m = historyAndTurn[i]
+                    val m = historyAndTurn[i].value
                     val est = m.content.length + m.toolCalls.sumOf { it.argumentsJson.length + 32 } + 24
                     if (keptRev.isNotEmpty() && accChars + est > maxHistoryChars) break
-                    keptRev.add(m)
+                    keptRev.add(historyAndTurn[i])
                     accChars += est
                 }
                 staticPrefix + keptRev.asReversed()
             } else {
                 // Compact 4K mode omits Few-Shots and folds static house context into SYSTEM above.
-                val lastUserGlobalIdx = historyAndTurn.indexOfLast { it.role == ChatRole.USER }
+                val lastUserGlobalIdx = historyAndTurn.indexOfLast { it.value.role == ChatRole.USER }
                 if (lastUserGlobalIdx >= 0) {
                     val prior = historyAndTurn.subList(0, lastUserGlobalIdx).takeLast(2)
                     val current = historyAndTurn.subList(lastUserGlobalIdx, historyAndTurn.size).let { slice ->
@@ -1920,18 +2112,22 @@ class SupervisorIsolatedInferenceClient(
             // An ASSISTANT message with tool_calls, its consecutive TOOL responses, and any following ASSISTANT
             // continuation all stay inside ONE `<|turn>model\n...<turn|>\n` turn so intra-turn tool loops align
             // token-for-token with Gemma 4 training & maximize `seq_id = 0` live KV-cache reuse!
-            val lastUserIdx = nonSystemTail.indexOfLast { it.role == ChatRole.USER }
+            val lastUserIdx = nonSystemTail.indexOfLast { it.value.role == ChatRole.USER }
             var inOpenModelTurn = false
             var endedWithToolResponse = false
             var idx = 0
             while (idx < nonSystemTail.size) {
-                val m = nonSystemTail[idx]
+                val (sourceIndex, m) = nonSystemTail[idx]
+                maxRenderedIndex = maxOf(maxRenderedIndex, sourceIndex)
                 when (m.role) {
                     ChatRole.USER -> {
                         if (inOpenModelTurn) {
                             append("<turn|>\n")
                             inOpenModelTurn = false
                         }
+                        if (largeContext && explicitPin == null && idx == lastUserIdx && !m.isSyntheticTurn &&
+                            !m.isFewShot && !m.isStaticContext && nonSystemTail.getOrNull(idx - 1)?.value?.role != ChatRole.TOOL
+                        ) onPinEnd?.invoke(length)
                         val safeContent = cleanText(m.content)
                         val rendered = if (largeContext) {
                             if (idx == lastUserIdx) keepHeadAndTail(safeContent, 32_000) else safeContent
@@ -1942,12 +2138,11 @@ class SupervisorIsolatedInferenceClient(
                         }
                         append("<|turn>user\n")
                         append(rendered)
-                        if (idx == lastUserIdx && lastUserMediaMarkerCount > 0) {
-                            repeat(lastUserMediaMarkerCount) {
-                                append('\n').append(MTMD_MEDIA_MARKER)
-                            }
+                        repeat(userMediaCount(m, idx == lastUserIdx)) {
+                            append('\n').append(MTMD_MEDIA_MARKER)
                         }
                         append("<turn|>\n")
+                        recordBoundary(sourceIndex)
                         endedWithToolResponse = false
                         idx += 1
                     }
@@ -1956,13 +2151,17 @@ class SupervisorIsolatedInferenceClient(
                             append("<|turn>model\n")
                             inOpenModelTurn = true
                         }
+                        val thought = m.reasoningContent
+                        if (idx > lastUserIdx && enableThinking && !thought.isNullOrBlank()) {
+                            append("<|channel>thought\n").append(cleanText(thought)).append("\n<channel|>")
+                        }
                         for (tc in m.toolCalls) {
                             val argsObj = runCatching {
                                 IsolatedInferenceProtocol.json.parseToJsonElement(cleanText(tc.argumentsJson)).jsonObject
                             }.getOrNull()
                             append("<|tool_call>call:").append(cleanText(tc.name))
                             if (argsObj != null) {
-                                append(formatGemma4Value(argsObj, escapeKeys = false))
+                                append(cleanText(formatGemma4Value(argsObj, escapeKeys = false)))
                             } else {
                                 append("{}")
                             }
@@ -1976,8 +2175,9 @@ class SupervisorIsolatedInferenceClient(
                         // Forward-scan consecutive TOOL responses belonging to this model turn
                         var nextIdx = idx + 1
                         var emittedToolResp = false
-                        while (nextIdx < nonSystemTail.size && nonSystemTail[nextIdx].role == ChatRole.TOOL) {
-                            val tm = nonSystemTail[nextIdx]
+                        while (nextIdx < nonSystemTail.size && nonSystemTail[nextIdx].value.role == ChatRole.TOOL) {
+                            val (toolIndex, tm) = nonSystemTail[nextIdx]
+                            maxRenderedIndex = maxOf(maxRenderedIndex, toolIndex)
                             val resolvedFn = tm.toolName?.takeIf { it.isNotBlank() }
                                 ?: tm.toolCallId?.let { cid -> m.toolCalls.firstOrNull { it.id == cid }?.name }
                                 ?: m.toolCalls.firstOrNull()?.name
@@ -1988,7 +2188,7 @@ class SupervisorIsolatedInferenceClient(
                             }.getOrNull()
                             append("<|tool_response>response:").append(cleanText(resolvedFn))
                             if (parsedObj != null) {
-                                append(formatGemma4Value(parsedObj, escapeKeys = false))
+                                append(cleanText(formatGemma4Value(parsedObj, escapeKeys = false)))
                             } else {
                                 append("{value:<|\"|>").append(content).append("<|\"|>}")
                             }
@@ -1996,12 +2196,13 @@ class SupervisorIsolatedInferenceClient(
                             emittedToolResp = true
                             nextIdx += 1
                         }
-                        val nextNonToolRole = nonSystemTail.getOrNull(nextIdx)?.role
+                        val nextNonToolRole = nonSystemTail.getOrNull(nextIdx)?.value?.role
                         val continuesIntoAssistant = nextNonToolRole == ChatRole.ASSISTANT
                         val waitingForContinuation = emittedToolResp && m.content.isBlank() && nextIdx == nonSystemTail.size
                         if (!continuesIntoAssistant && !waitingForContinuation) {
                             append("<turn|>\n")
                             inOpenModelTurn = false
+                            recordBoundary(nonSystemTail[nextIdx - 1].index)
                         }
                         endedWithToolResponse = waitingForContinuation
                         idx = nextIdx
@@ -2019,16 +2220,17 @@ class SupervisorIsolatedInferenceClient(
                         }.getOrNull()
                         append("<|tool_response>response:").append(fnName)
                         if (parsedObj != null) {
-                            append(formatGemma4Value(parsedObj, escapeKeys = false))
+                            append(cleanText(formatGemma4Value(parsedObj, escapeKeys = false)))
                         } else {
                             append("{value:<|\"|>").append(content).append("<|\"|>}")
                         }
                         append("<tool_response|>")
                         val isLast = idx == nonSystemTail.lastIndex
-                        if (!isLast && nonSystemTail[idx + 1].role == ChatRole.USER) {
+                        if (!isLast && nonSystemTail[idx + 1].value.role == ChatRole.USER) {
                             append("<turn|>\n")
                             inOpenModelTurn = false
                             endedWithToolResponse = false
+                            recordBoundary(sourceIndex)
                         } else {
                             endedWithToolResponse = isLast
                         }

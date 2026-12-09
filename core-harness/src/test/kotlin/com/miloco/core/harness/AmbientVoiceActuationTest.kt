@@ -23,8 +23,10 @@ import com.miloco.core.storage.MilocoStore
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -44,6 +46,8 @@ class AmbientVoiceActuationTest {
     private fun fakeFastQaExecutor(
         kvRollbackOk: Boolean,
         verbatimTranscript: String?,
+        needThink: Float = 0.03f,
+        onCachedDecode: () -> Unit = {},
     ): FastQaExecutor = object : FastQaExecutor {
         override fun isAvailable(): Boolean = true
         override fun isAvailableForAudio(): Boolean = true
@@ -65,7 +69,7 @@ class AmbientVoiceActuationTest {
                 val yesProb = when (q.id) {
                     "p_need_react" -> 0.92f
                     "p_need_cloud" -> 0.02f
-                    "p_need_think" -> 0.03f
+                    "p_need_think" -> needThink
                     else -> 0.01f
                 }
                 q.id to FastQaAnswer(
@@ -92,6 +96,7 @@ class AmbientVoiceActuationTest {
             maxTokens: Int,
             useMtp: Boolean,
         ): CachedCompletionResult? {
+            onCachedDecode()
             if (verbatimTranscript == null) return null
             return CachedCompletionResult(
                 ok = true,
@@ -107,7 +112,7 @@ class AmbientVoiceActuationTest {
     }
 
     @Test
-    fun localAmbientAudioPrefersWarmKvVerbatimTranscriptOverRawAudioForReliableToolCalls() = runTest {
+    fun localAmbientAudioRunsDirectInNoThinkAndExecutesTheDeviceCall() = runTest {
         val store = MilocoStore.openInMemory()
         try {
             val engine = MilocoEngine.createWithMock(store, SchedulerConfig(periodicTickSecs = 60))
@@ -147,6 +152,7 @@ class AmbientVoiceActuationTest {
                 executor = fakeFastQaExecutor(
                     kvRollbackOk = true,
                     verbatimTranscript = "原话：「管家，帮我把客厅空调打开。」",
+                    onCachedDecode = { error("Direct local audio must not decode an intermediate transcript") },
                 ),
             )
             val harness = ButlerHarness(
@@ -179,13 +185,17 @@ class AmbientVoiceActuationTest {
                 nowMs = nowMs,
             )
 
-            assertEquals("local_gemma4_verbatim_transcript_handoff", trace?.cloudAudioMode)
+            assertEquals("local_gemma4_native_audio_direct", trace?.cloudAudioMode)
             assertTrue(capturedRequests.isNotEmpty())
             val firstReq = capturedRequests.first()
-            assertNull(firstReq.messages.last { it.role == ChatRole.USER }.audio, "Primary verbatim handoff must send pure text (no raw audio)")
-            assertEquals("low", firstReq.reasoningEffort, "Text System-2 should stay in fast No-Think mode")
+            val attachment = assertNotNull(firstReq.messages.last { it.role == ChatRole.USER }.audio)
+            assertEquals("pcm16", attachment.format)
+            assertContentEquals(fakePcm16k(), java.util.Base64.getDecoder().decode(attachment.base64Data))
+            assertEquals("low", firstReq.reasoningEffort)
             val ep = store.listRecentEpisodes(limit = 1).first()
-            assertEquals("管家，帮我把客厅空调打开。", ep.userPrompt, "Sanitized 1st-person verbatim transcript must be persisted")
+            val ref = assertNotNull(ep.audioRefId)
+            assertContentEquals(fakePcm16k(), harness.audioCache.readAudioPcm(ref, nowMs))
+            assertEquals(ref, store.listSessionTurns().single().audioRefId)
             val acOn = engine.worldSummary().rooms.flatMap { it.devices }.first { it.id == "ac_living" }.properties["on"]
             assertEquals(JsonPrimitive(true), acOn, "AC must be physically turned on")
         } finally {
@@ -194,7 +204,7 @@ class AmbientVoiceActuationTest {
     }
 
     @Test
-    fun rawAudioFallbackUpgradesLocalGemma4ToThinkModeEvenWhenPrefIsLow() = runTest {
+    fun complexVoiceCommandUsesFastQaThinkingDecisionWithoutWarmRollback() = runTest {
         val store = MilocoStore.openInMemory()
         try {
             val engine = MilocoEngine.createWithMock(store, SchedulerConfig(periodicTickSecs = 60))
@@ -219,6 +229,7 @@ class AmbientVoiceActuationTest {
                 executor = fakeFastQaExecutor(
                     kvRollbackOk = false,
                     verbatimTranscript = null,
+                    needThink = 0.95f,
                 ),
             )
             val harness = ButlerHarness(
@@ -257,7 +268,7 @@ class AmbientVoiceActuationTest {
             assertEquals(
                 "medium",
                 capturedRequests.first().reasoningEffort,
-                "Raw-audio local fallback must auto-upgrade to Think ('medium') so tool calling does not silently drop",
+                "A high p_need_think must select Think on the same direct PCM route",
             )
         } finally {
             store.close()
@@ -286,7 +297,8 @@ class AmbientVoiceActuationTest {
                         )
                         2 -> {
                             assertTrue(
-                                request.messages.last().content.contains("系统校验"),
+                                request.messages.last().content.contains("还没有真正下发") &&
+                                    request.messages.last().content.contains("control_device"),
                                 "Step 2 must inject grounding correction nudge",
                             )
                             ChatCompletionResponse(

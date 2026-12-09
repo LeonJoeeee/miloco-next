@@ -19,6 +19,51 @@ import kotlinx.coroutines.test.runTest
 
 class AdaptiveAcousticGateAndBatchingTest {
 
+    @Test
+    fun recordingPlaybackDropsBufferedSpeechAndPreservesOverlappingEchoTails() {
+        var now = 40_000L
+        val guard = HostSpeakerEchoGuard { now }
+        val gate = AdaptiveAcousticGate(echoGuard = guard)
+        val speech = synthPcm16k(600, 3_000)
+        val silence = synthPcm16k(800, 0)
+        gate.feedPcm16k(speech, nowMs = now, roomId = "desk")
+        guard.muteForPlaybackMs(2_400, "desk")
+        assertFalse(guard.isMutedNow(roomId = "kitchen"))
+        assertTrue(guard.isMutedNow()) // unspecified capture room hears the active speaker
+        assertTrue(gate.feedPcm16k(speech + silence, nowMs = now, roomId = "desk").isEmpty())
+        assertNull(gate.flush(now))
+
+        now += 100
+        guard.muteForPlaybackMs(600, "desk") // a shorter overlapping tail cannot reopen the mic
+        guard.clearMute("desk") // a concurrent TTS rollback cannot clear recording suppression
+        now = 42_999
+        assertTrue(guard.isMutedNow(roomId = "desk"))
+        now++
+        assertFalse(guard.isMutedNow(roomId = "desk"))
+        assertFalse(guard.isInFollowUpWindow("desk"))
+
+        val longReplay = guard.muteForPlaybackMs(20_000)
+        val overlapping = guard.muteForPlaybackMs(900, "desk")
+        longReplay.finishWithTail(600)
+        longReplay.extendFor(20_000) // a cancelled player's worker cannot renew its mute
+        guard.clearMute()
+        assertTrue(guard.isMutedNow(roomId = "kitchen"))
+        now += 600
+        assertFalse(guard.isMutedNow(roomId = "kitchen"))
+        assertTrue(guard.isMutedNow(roomId = "desk"))
+        overlapping.extendFor(1_100)
+        now += 1_099
+        assertTrue(guard.isMutedNow(roomId = "desk"))
+        now++
+        assertEquals(1, gate.feedPcm16k(speech + silence, nowMs = now, roomId = "desk").size)
+
+        guard.recordSpeakerPlayback("播放中", roomId = "desk")
+        guard.muteForPlaybackMs(20_000).finishWithTail(600)
+        now += 600
+        assertTrue(guard.isMutedNow(roomId = "desk"))
+        assertFalse(guard.isMutedNow(roomId = "kitchen"))
+    }
+
     private fun synthPcm16k(durationMs: Int, amplitude: Int, freqHz: Double = 440.0): ByteArray {
         val samples = (16_000 * durationMs) / 1000
         val out = ByteArray(samples * 2)

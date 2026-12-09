@@ -47,6 +47,10 @@ data class ChatMessage(
     @Transient val isFewShot: Boolean = false,
     /** Static Layer-1b house context anchor placed after Few-Shots (pinned in KV cache, never evicted). */
     @Transient val isStaticContext: Boolean = false,
+    /** A harness-generated camera follow-up, correction or finalizer within the current turn. */
+    @Transient val isSyntheticTurn: Boolean = false,
+    /** Intra-turn reasoning trace (`<|channel>thought`) preserved only within the active model turn per Gemma 4 template. */
+    val reasoningContent: String? = null,
 )
 
 @Serializable
@@ -84,6 +88,10 @@ data class ChatCompletionRequest(
     val egressPolicy: EgressPolicy = EgressPolicy(),
     val systemPrefixHash: String? = null,
     val isDirectUserTurn: Boolean = false,
+    /** Inclusive end of persistent session history in [messages], before the live turn. */
+    val persistentPrefixEndMessageIndex: Int? = null,
+    /** Original local SYSTEM tool declarations when a tool-loop step narrows the allowed [tools]. */
+    val persistentPrefixTools: List<ChatToolSpec>? = null,
 )
 
 @Serializable
@@ -491,6 +499,9 @@ data class EpisodeRecord(
     val stepTraces: List<HarnessStepTrace> = emptyList(),
     /** Sanitized zero-PII FastQA decision vector, route verdict, and stage timings (v6 unified Gemma 4 hub). */
     val decisionTrace: DecisionTrace? = null,
+    val audioRefId: String? = null,
+    val audioDurationMs: Long = 0L,
+    val audioTranscriptHint: String? = null,
 )
 
 @Serializable
@@ -557,6 +568,9 @@ data class SessionTurnEntry(
     val toolExchanges: List<SessionToolExchange> = emptyList(),
     val inputChannel: String? = null,
     val sourceRoomId: String? = null,
+    val audioRefId: String? = null,
+    val audioDurationMs: Long = 0L,
+    val audioTranscriptHint: String? = null,
 )
 
 @Serializable

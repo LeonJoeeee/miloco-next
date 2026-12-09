@@ -8,7 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.ToneGenerator
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
@@ -35,6 +38,7 @@ import com.miloco.core.domain.SpatialTopology
 import com.miloco.core.domain.SpeechTranscriber
 import com.miloco.core.domain.ThermalStage
 import com.miloco.core.fusion.AdaptiveAcousticGate
+import com.miloco.core.fusion.HostSpeakerEchoGuard
 import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.harness.AnonymizedDiagnosticPack
 import com.miloco.core.harness.AnonymizedEpisodeExporter
@@ -71,6 +75,7 @@ import com.miloco.core.server.MiotBridgeManager
 import com.miloco.core.server.MiotMissCameraHub
 import com.miloco.core.storage.KeyframeDiskCache
 import com.miloco.core.storage.MilocoStore
+import com.miloco.core.storage.VolatileSessionAudioCache
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -80,18 +85,22 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.jsonArray
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -272,6 +281,107 @@ object HostRuntime {
     val cameraHubFlow: StateFlow<AndroidCameraHub?> = _cameraHubFlow.asStateFlow()
 
     val hostAcousticGate: AdaptiveAcousticGate = AdaptiveAcousticGate()
+
+    private const val SESSION_WAV_HEADER_BYTES = 44
+    private const val SESSION_SAMPLE_RATE = 16_000
+    private data class PlayingAudio(val track: AudioTrack, val mute: HostSpeakerEchoGuard.PlaybackMute)
+
+    private val playbackLock = Any()
+    private var playbackJob: Job? = null
+    private var playingAudio: PlayingAudio? = null
+    private val _playingAudioRefId = MutableStateFlow<String?>(null)
+    val playingAudioRefId: StateFlow<String?> = _playingAudioRefId.asStateFlow()
+
+    fun hasSessionAudio(audioId: String): Boolean = harnessFlow.value?.audioCache?.hasAudio(audioId) == true
+
+    fun playSessionAudio(audioId: String, durationMs: Long) {
+        synchronized(playbackLock) {
+            stopSessionAudioPlayback()
+            val cache = harnessFlow.value?.audioCache ?: return
+            if (!cache.hasAudio(audioId)) return
+            playbackJob = runtimeScope.launch(Dispatchers.IO) {
+                val ownJob = coroutineContext[Job]
+                try {
+                    playCachedWave(cache, audioId, durationMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "本机语音回放失败", e)
+                } finally {
+                    synchronized(playbackLock) {
+                        if (playbackJob === ownJob) {
+                            playbackJob = null
+                            _playingAudioRefId.value = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun playCachedWave(cache: VolatileSessionAudioCache, audioId: String, durationMs: Long) {
+        val playbackContext = currentCoroutineContext()
+        val wav = cache.readAudioWav(audioId) ?: return
+        // readAudioWav constructs a canonical PCM16LE mono RIFF header in memory.
+        val pcmSize = wav.size - SESSION_WAV_HEADER_BYTES
+        if (pcmSize <= 0 || pcmSize % 2 != 0) return
+        val frames = pcmSize / 2
+        val sampleDurationMs = (frames * 1_000L + SESSION_SAMPLE_RATE - 1) / SESSION_SAMPLE_RATE
+        val format = AudioFormat.Builder()
+            .setSampleRate(SESSION_SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(attributes)
+            .setAudioFormat(format)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(pcmSize)
+            .build()
+        try {
+            check(track.write(wav, SESSION_WAV_HEADER_BYTES, pcmSize) == pcmSize)
+            val mute = synchronized(playbackLock) {
+                if (!playbackContext.isActive || !cache.hasAudio(audioId)) return
+                hostAcousticGate.echoGuard.muteForPlaybackMs(maxOf(durationMs, sampleDurationMs)).also {
+                    playingAudio = PlayingAudio(track, it)
+                    track.play()
+                    _playingAudioRefId.value = audioId
+                }
+            }
+            // Drain the hardware buffer, extending the tail for slow output routes.
+            withTimeoutOrNull(sampleDurationMs + 2_000L) {
+                while (track.playbackHeadPosition < frames && cache.hasAudio(audioId)) {
+                    mute.extendFor(HostSpeakerEchoGuard.PLAYBACK_TAIL_MS)
+                    delay(50L)
+                }
+            }
+        } finally {
+            synchronized(playbackLock) {
+                if (playingAudio?.track === track) pausePlayingTrackLocked()
+            }
+            track.release()
+        }
+    }
+
+    fun stopSessionAudioPlayback() {
+        synchronized(playbackLock) {
+            playbackJob?.cancel()
+            playbackJob = null
+            pausePlayingTrackLocked()
+            _playingAudioRefId.value = null
+        }
+    }
+
+    private fun pausePlayingTrackLocked() {
+        val playback = playingAudio ?: return
+        runCatching { playback.track.pause() }.onFailure { runCatching { playback.track.stop() } }
+        playback.mute.finishWithTail()
+        playingAudio = null
+    }
 
     fun recentDecisionTraces(limit: Int = 20): List<DecisionTrace> =
         harness?.recentFastQaTraces(limit).orEmpty()
@@ -1690,6 +1800,7 @@ object HostRuntime {
             val createdHarness = ButlerHarness(
                 engine = createdEngine,
                 llmBackend = llmBackend,
+                volatileAudioCache = VolatileSessionAudioCache(onPurge = ::stopSessionAudioPlayback),
                 riskRouter = createdRiskRouter,
                 visionDescriber = visionDescriber,
                 cameraSource = createdHybridCameraSource,
@@ -1701,7 +1812,7 @@ object HostRuntime {
                 speakerAskHandler = { roomId, prompt ->
                     // Pre-mute during MIoT RPC so speaker playback starting before HTTP return cannot leak into room mic;
                     // release the pre-mute immediately if no speaker actually spoke so the room mic is never deafened.
-                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedByTts(roomId = roomId)
                     hostAcousticGate.echoGuard.recordSpeakerPlayback(prompt, roomId = roomId, openFollowUpWindow = false)
                     val res = createdEngine.speakViaRoomSpeakerDetailed(roomId = roomId, text = prompt, strictRoomMatch = false)
                     if (res.spoken) {
@@ -1716,7 +1827,7 @@ object HostRuntime {
                     }
                 },
                 voiceReplySpeakerHandler = { roomId, text ->
-                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedNow(roomId = roomId)
+                    val wasMutedBefore = hostAcousticGate.echoGuard.isMutedByTts(roomId = roomId)
                     hostAcousticGate.echoGuard.recordSpeakerPlayback(text, roomId = roomId, openFollowUpWindow = false)
                     val res = createdEngine.speakViaRoomSpeakerDetailed(roomId = roomId, text = text, strictRoomMatch = true)
                     if (res.spoken) {
@@ -2154,6 +2265,9 @@ object HostRuntime {
 
     suspend fun stopHostEngine() = withContext(Dispatchers.IO) {
         runtimeMutex.withLock {
+        _harnessFlow.value = null
+        stopSessionAudioPlayback()
+        harness?.audioCache?.bumpGenerationAndPurgeAll()
         nsdCoordinator?.stopHostAdvertising()
         bootLiveSyncJob?.cancel()
         bootLiveSyncJob = null
@@ -2178,7 +2292,6 @@ object HostRuntime {
         isolatedInferenceClient = null
         speechTranscriber = null
         harness = null
-        _harnessFlow.value = null
         runCatching { miotBridge?.close() }
         miotBridge = null
         _miotBridgeFlow.value = null

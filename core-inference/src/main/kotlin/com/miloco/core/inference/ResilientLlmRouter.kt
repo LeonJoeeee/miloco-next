@@ -535,6 +535,10 @@ class ResilientLlmRouter(
         updateHealth(next)
     }
 
+    override suspend fun resetSessionKvCache() {
+        localFallbackBackend?.resetSessionKvCache()
+    }
+
     override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
         fun effectiveEgressPolicy(): EgressPolicy {
             val reqPol = request.egressPolicy
@@ -559,11 +563,19 @@ class ResilientLlmRouter(
                 (!hasImageAttachment || policy.canSendKeyframes) &&
                 (!hasAudioAttachment || policy.canSendAudioAsr)
 
+        suspend fun completeFallback(fallback: InferenceBackend): ChatCompletionResponse {
+            val policy = effectiveEgressPolicy()
+            if (hasAudioAttachment && !fallback.isLocalOnDevice && !allowsRemoteRequest(policy)) {
+                throw MilocoException.PrivacyGateRejected("原始语音仅可交给本地推理，远端回退未获授权")
+            }
+            return fallback.complete(request.copy(egressPolicy = policy))
+        }
+
         val initialPolicy = effectiveEgressPolicy()
         val isEmergencyVerifier = request.profile == InferenceCallProfile.EMERGENCY_VERIFIER
         if (!allowsRemoteRequest(initialPolicy)) {
             if (!isEmergencyVerifier) {
-                localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
+                localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return completeFallback(it) }
             }
             throw MilocoException.PrivacyGateRejected(
                 "当前 EgressPolicy 禁止本次远端请求所含数据外发 (zeroEgress=${initialPolicy.zeroEgress})",
@@ -582,7 +594,7 @@ class ResilientLlmRouter(
             val curHealth = healthRef.get()
             if (curHealth.state == LlmHealthState.RECOVERABLE_BACKOFF && curHealth.retryAfterMs > startedAtMs) {
                 if (localFallbackBackend != null && localFallbackSupports(localFallbackBackend)) {
-                    return localFallbackBackend.complete(request)
+                    return completeFallback(localFallbackBackend)
                 }
                 if (curHealth.consecutiveFailures >= 2) {
                     val remSecs = ((curHealth.retryAfterMs - startedAtMs + 999L) / 1_000L).coerceAtLeast(1L)
@@ -605,12 +617,15 @@ class ResilientLlmRouter(
             val attemptPolicy = effectiveEgressPolicy()
             if (!allowsRemoteRequest(attemptPolicy)) {
                 if (!isEmergencyVerifier) {
-                    localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
+                    localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return completeFallback(it) }
                 }
                 throw MilocoException.PrivacyGateRejected("外发策略在重试期间已收紧，中止远端请求")
             }
-            // Never silently strip an attached audio clip or camera image by failing over to an incompatible cloud model!
-            if (hasAudioAttachment && !ProviderDialects.modelSupportsAudio(model)) {
+            val modelSupportsAudio = ProviderDialects.modelSupportsAudio(model)
+            val currentTurnHasAudio = request.messages.lastOrNull { it.role == ChatRole.USER }?.audio != null
+            // Never silently drop a live current-turn audio clip; if only prior history carried optional audio
+            // clips and the primary audio-capable model failed over, allow healthy text-only fallbacks cleanly.
+            if (currentTurnHasAudio && !modelSupportsAudio) {
                 lastError = IOException("Model '$model' does not support native audio input; cannot silently drop audio attachment")
                 continue@modelLoop
             }
@@ -624,7 +639,7 @@ class ResilientLlmRouter(
                 val liveNow = effectiveEgressPolicy()
                 if (!allowsRemoteRequest(liveNow)) {
                     if (!isEmergencyVerifier) {
-                        localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return it.complete(request) }
+                        localFallbackBackend?.takeIf { localFallbackSupports(it) }?.let { return completeFallback(it) }
                     }
                     throw MilocoException.PrivacyGateRejected("外发策略在退避期间已撤销，中止远端重试")
                 }
@@ -651,7 +666,7 @@ class ResilientLlmRouter(
                         model = model,
                         request = request,
                         allowImages = liveNow.canSendKeyframes,
-                        allowAudio = liveNow.canSendAudioAsr,
+                        allowAudio = liveNow.canSendAudioAsr && modelSupportsAudio,
                     )
                     val rawResp = executeHttpPost(callClient, cfg, payloadObj.toString(), model)
                     val parsed = parseCompletionResponse(rawResp, fallbackModel = model, fallbackTriggered = anyFallback)
@@ -692,7 +707,7 @@ class ResilientLlmRouter(
                 (!hasImageAttachment || localFallbackBackend.supportsVision) &&
                     (!hasAudioAttachment || localFallbackBackend.supportsAudio)
             if (mediaSupportedByFallback) {
-                return localFallbackBackend.complete(request)
+                return completeFallback(localFallbackBackend)
             }
         }
         throw (lastError ?: IOException("All configured LLM models failed: $allModels"))

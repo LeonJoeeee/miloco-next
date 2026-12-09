@@ -317,6 +317,37 @@ class UnifiedNativeInferenceEngine(
         return out
     }
 
+    override fun completeLocalMultimodalOrdered(
+        prompt: String,
+        mediaItems: List<OrderedMediaItem>,
+        pinPrefixUtf8Bytes: Int,
+        thermalStage: ThermalStage,
+    ): String? {
+        if (!nativeReady || prompt.isBlank() || thermalStage == ThermalStage.CRITICAL) return null
+        val out = try {
+            nativeCompleteLocalMultimodalOrdered(
+                prompt,
+                mediaItems.map { it.bytes }.toTypedArray(),
+                mediaItems.map { it.type }.toIntArray(),
+                mediaItems.map { it.sha256 }.toTypedArray(),
+                pinPrefixUtf8Bytes,
+                thermalStage == ThermalStage.THROTTLED,
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            // A host may still have the older JNI library installed.
+            return null
+        }
+        if (out != null) refreshProfileSnapshot()
+        return out
+    }
+
+    override fun clearChatKvCache() {
+        if (nativeReady) {
+            nativeClearChatKvCache()
+            refreshProfileSnapshot()
+        }
+    }
+
     override fun close() {
         if (!nativeReady) return
         runCatching {
@@ -395,6 +426,17 @@ class UnifiedNativeInferenceEngine(
         audioPcm16k: ByteArray?,
         throttled: Boolean,
     ): String?
+
+    private external fun nativeCompleteLocalMultimodalOrdered(
+        prompt: String,
+        payloads: Array<ByteArray>?,
+        types: IntArray?,
+        hashes: Array<String>?,
+        pinPrefixUtf8Bytes: Int,
+        throttled: Boolean,
+    ): String?
+
+    private external fun nativeClearChatKvCache()
 
     private external fun nativeTranscribePcm16k(
         pcm16Le: ByteArray,
@@ -625,6 +667,10 @@ class UnifiedLocalChatBackend(
             return hw.nativeLibraryLoaded && hw.mtmdAudioReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelName)
         }
 
+    override suspend fun resetSessionKvCache() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        engine.clearChatKvCache()
+    }
+
     override suspend fun complete(
         request: com.miloco.core.domain.ChatCompletionRequest,
     ): com.miloco.core.domain.ChatCompletionResponse {
@@ -650,23 +696,12 @@ class UnifiedLocalChatBackend(
             maxContextTokens = activeContextTokens,
             allowVisionMedia = canVision,
             allowAudioMedia = canAudio,
+            hasMmproj = canVision || canAudio || !hwBefore.loadedMmprojModelFile.isNullOrBlank(),
         )
         val formattedPrompt = formatted.prompt
-        val hasMedia = formatted.imageJpegs.isNotEmpty() || formatted.audioPcm16k != null
         val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            if (hasMedia) {
-                engine.completeLocalMultimodal(
-                    prompt = formattedPrompt,
-                    imageJpegs = formatted.imageJpegs,
-                    audioPcm16k = formatted.audioPcm16k,
-                    thermalStage = curThermal,
-                )
-            } else {
-                engine.completeLocal(formattedPrompt, curThermal)
-            }
-        } ?: throw java.io.IOException(
-            if (hasMedia) "Local native multimodal completion failed" else "Local native completion failed",
-        )
+            formatted.complete(engine, curThermal)
+        } ?: throw java.io.IOException("Local native completion failed")
         val isPostToolStep = request.messages.lastOrNull()?.role == com.miloco.core.domain.ChatRole.TOOL
         if (raw.isBlank() && !isPostToolStep) {
             throw java.io.IOException("Local native completion returned empty output")

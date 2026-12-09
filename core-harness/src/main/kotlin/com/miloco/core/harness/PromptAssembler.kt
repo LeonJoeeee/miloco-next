@@ -3,6 +3,7 @@ package com.miloco.core.harness
 import com.miloco.core.domain.AppliancePhase
 import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.ButlerInputChannel
+import com.miloco.core.domain.ChatAudioAttachment
 import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
 import com.miloco.core.domain.ChatToolCall
@@ -175,7 +176,7 @@ object PromptAssembler {
             appendLine("90% 隐身：后台平稳、家人闲聊时静默。App 提问用文字明确答复，仅按要求跨房传话。")
             appendLine("现场语音默认操作来源房间。同房可见动作静默办妥；跨房办妥、语音查询、离线/失败/需审批时，在来源房间用 ask_via_speaker 轻回。非紧急每轮最多一次、≤25字。")
             appendLine("饭点、吃药、厨电完成或舒适提醒仅在有人清醒、未免打扰且该主题未冷却时播报。AWAY、无人或 SLEEP 非紧急静默。")
-            appendLine("结合现场纠正近音误字。30m 人工接管冷静期与接管红牌只约束自主巡检；住户直令优先，仍须守权限与设备保护。控家调用 control_device，布尔和数字传原生值；多键单路按标签选键，全关用 on=false。")
+            appendLine("结合现场纠正近音误字。30m 冷静期与红牌仅约束自主巡检；住户直令优先，仍守权限与保护。控家用 control_device，布尔/数字传原生值；开空调/灯未提参数直接 on=true 勿反问；多键按标签选键，全关 on=false。")
             appendLine("本轮实时快照、当地天气、公历农历直接答；按「当前已开启设备(on=true)」或明确运行状态判断，区分室内外读数。代词沿用上轮目标。离线、失败、无画面如实说，操作以回执为准。")
             appendLine("厨电腔温升高属正常加热，运行中静默记 ongoingTask；进入 JUST_FINISHED 且人在家才轻提醒一次。低于10W的待机插座不可擅自断电。")
             if (callerRole.canApproveIrreversible) {
@@ -312,6 +313,7 @@ object PromptAssembler {
         sourceRoomId: String? = null,
         activeSchedules: List<ScheduledReminder> = emptyList(),
         activeSemanticWatches: List<com.miloco.core.domain.SemanticWatchRule> = emptyList(),
+        historicalAudioLookup: ((SessionTurnEntry) -> ChatAudioAttachment?)? = null,
     ): AssembledPrompt {
         val staticParts = buildStaticLayer1Parts(
             world = world,
@@ -339,7 +341,7 @@ object PromptAssembler {
                 appendLine("【示例教学结束｜以下为本户真实环境档案与设备清单】")
                 appendLine("以上带「示例」标记的对话均为虚拟格式示范，与本户无关；严禁把示例中的虚拟房间、设备、提醒或家规当作本户记录。")
                 appendLine(staticParts.houseContextText)
-                append("现在进入本户全新真实会话（此前尚未执行任何设备操作，请仅依据以上真实清单与后续真实对话作答）。")
+                append("现在进入本户全新真实会话（此前尚未执行任何设备操作，请仅依据以上真实清单与后续真实对话服务；涉及控家、查画面或设提醒时直接调用工具）。")
             }
             out.add(ChatMessage(role = ChatRole.USER, content = houseAnchorText, isStaticContext = true))
             out.add(
@@ -356,24 +358,8 @@ object PromptAssembler {
         // Layer 2: Handover Briefing & Layer 3a: Prior Append-Only Turns
         // Strictly adult-only (`ADMIN`/`MEMBER`) so passive adult conversations stored in shared session history
         // NEVER leak into `CHILD` or `GUEST` direct chats!
-        // Align replay pruning strictly with `SessionCompactor` (>24 turns) so turns 17..24 are NEVER dropped
-        // before compaction folds older turns into `HandoverBriefing`!
-        val replayTurns = if (callerRole.canApproveIrreversible) {
-            if (priorSessionTurns.size > 24) {
-                priorSessionTurns.filterNot { turn ->
-                    turn.toolExchanges.isEmpty() &&
-                        turn.directRequestForReplay() == null &&
-                        (turn.assistantSummaryText.contains("保持静默") ||
-                            turn.assistantSummaryText.contains("未操作设备") ||
-                            turn.assistantSummaryText.contains("暂无需介入") ||
-                            turn.assistantSummaryText.contains("未调整设备"))
-                }.takeLast(24)
-            } else {
-                priorSessionTurns
-            }
-        } else {
-            emptyList()
-        }
+        // Compaction owns the persistent boundary. Rendering a moving tail would invalidate audio KV.
+        val replayTurns = if (callerRole.canApproveIrreversible) priorSessionTurns else emptyList()
         val historyForChannel = replayTurns.map { turn ->
             val hasApprovalReceipt = turn.toolExchanges.any { it.resultSummary.startsWith("QUEUED_FOR_ADULT_APPROVAL") }
             val hasApprovalGuidance = containsAppApprovalGuidance(turn.assistantSummaryText)
@@ -412,7 +398,12 @@ object PromptAssembler {
             }
 
             for (turn in historyForChannel) {
-                out.add(ChatMessage(role = ChatRole.USER, content = turn.userDeltaText))
+                val audio = turn.audioRefId?.let { historicalAudioLookup?.invoke(turn) }
+                val text = if (turn.audioRefId != null && audio == null) {
+                    turn.userDeltaText + "\n" + (turn.audioTranscriptHint?.takeIf { it.isNotBlank() }
+                        ?: "【历史现场语音，当前无法提供原声】")
+                } else turn.userDeltaText
+                out.add(ChatMessage(role = ChatRole.USER, content = text, audio = audio))
                 if (turn.toolExchanges.isNotEmpty()) {
                     out.add(
                         ChatMessage(
@@ -818,6 +809,7 @@ object SessionCompactor {
         activeCooldowns: List<CooldownSummary>,
         maxLiveSessionTokens: Int = 12_000,
         nowMs: Long = System.currentTimeMillis(),
+        onCompacted: suspend (Set<String>) -> Unit = {},
     ): HandoverBriefing? {
         val turns = store.listSessionTurns()
         val totalTokens = turns.sumOf { it.estimatedTokens }
@@ -832,6 +824,7 @@ object SessionCompactor {
             store = store,
             turns = turns,
             splitCount = splitCount,
+            onCompacted = onCompacted,
             world = world,
             activeWatches = activeWatches,
             activeCooldowns = activeCooldowns,
@@ -850,6 +843,7 @@ object SessionCompactor {
         activeCooldowns: List<CooldownSummary>,
         keepTailTurns: Int = 2,
         nowMs: Long = System.currentTimeMillis(),
+        onCompacted: suspend (Set<String>) -> Unit = {},
     ): CompactOutcome? {
         val turns = store.listSessionTurns()
         if (turns.isEmpty()) return null
@@ -860,6 +854,7 @@ object SessionCompactor {
             store = store,
             turns = turns,
             splitCount = splitCount,
+            onCompacted = onCompacted,
             world = world,
             activeWatches = activeWatches,
             activeCooldowns = activeCooldowns,
@@ -875,6 +870,7 @@ object SessionCompactor {
         activeWatches: List<EpisodeRecord>,
         activeCooldowns: List<CooldownSummary>,
         nowMs: Long,
+        onCompacted: suspend (Set<String>) -> Unit,
     ): CompactOutcome {
         val tokensBefore = turns.sumOf { it.estimatedTokens }
         val toCompact = turns.take(splitCount)
@@ -946,6 +942,7 @@ object SessionCompactor {
         )
         store.saveHandoverBriefing(briefing)
         store.deleteSessionTurnsUpTo(cutoffSeq)
+        onCompacted(toCompact.mapNotNull { it.audioRefId }.toSet() - remaining.mapNotNull { it.audioRefId }.toSet())
         val tokensAfter = remaining.sumOf { it.estimatedTokens } + PromptAssembler.estimateTokens(unclosed) + PromptAssembler.estimateTokens(highlights)
         return CompactOutcome(
             compactedTurns = toCompact.size,

@@ -112,6 +112,9 @@ class MilocoStoreMigrationTest {
                 assertEquals("住户对话: 你好", oldTurn.userDeltaText)
                 assertNull(oldTurn.inputChannel)
                 assertNull(oldTurn.sourceRoomId)
+                assertNull(oldTurn.audioRefId)
+                assertEquals(0L, oldTurn.audioDurationMs)
+                assertNull(oldTurn.audioTranscriptHint)
                 val newTurn = store.appendSessionTurn(
                     episodeId = "new",
                     createdAtMs = 2,
@@ -120,10 +123,19 @@ class MilocoStoreMigrationTest {
                     assistantSummaryText = "开着",
                     inputChannel = "AMBIENT_AUDIO",
                     sourceRoomId = "legacy_room",
+                    audioRefId = "aud_test",
+                    audioDurationMs = 2_400L,
+                    audioTranscriptHint = "还开着吗",
                 )
                 assertEquals("AMBIENT_AUDIO", newTurn.inputChannel)
                 assertEquals("legacy_room", newTurn.sourceRoomId)
                 assertEquals(listOf(oldTurn, newTurn), store.listSessionTurns())
+            }
+            MilocoStore.openFile(db).use { store ->
+                val newTurn = store.listSessionTurns().last()
+                assertEquals("aud_test", newTurn.audioRefId)
+                assertEquals(2_400L, newTurn.audioDurationMs)
+                assertEquals("还开着吗", newTurn.audioTranscriptHint)
             }
         } finally {
             dir.deleteRecursively()

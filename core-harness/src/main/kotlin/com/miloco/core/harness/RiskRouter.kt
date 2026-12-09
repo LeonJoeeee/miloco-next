@@ -83,6 +83,17 @@ class RiskRouter(
         channels.add(channel)
     }
 
+    /** The independent emergency verifier takes written evidence; it never receives resident PCM. */
+    internal fun hasTextVerifier(policy: EgressPolicy): Boolean = remoteVerifier(policy) != null
+
+    private fun remoteVerifier(policy: EgressPolicy): InferenceBackend? {
+        if (!policy.canSendText) return null
+        return verifierBackendProvider()?.takeUnless { backend ->
+            val name = backend.backendName.lowercase()
+            backend.isLocalOnDevice || name.startsWith("isolated-local") || name.startsWith("local:")
+        }
+    }
+
     /**
      * Startup crash recovery (`docs/architecture.md` §3.2.3):
      * Any `PENDING_REVIEW` emergency that expired while the process was down immediately triggers
@@ -199,12 +210,8 @@ class RiskRouter(
             }
         }
 
-        val rawBackend = verifierBackendProvider()
-        val backend = rawBackend?.takeUnless { b ->
-            val name = b.backendName.lowercase()
-            name.startsWith("isolated-local") || name.startsWith("local:")
-        }
-        if (backend == null || egressPolicy.zeroEgress || !egressPolicy.allowTextStateEgress) {
+        val backend = remoteVerifier(egressPolicy)
+        if (backend == null) {
             return fireSaturatedAlarm(
                 record = record,
                 finalStatus = EmergencyStatus.DEGRADED_TIMEOUT_ALARM,

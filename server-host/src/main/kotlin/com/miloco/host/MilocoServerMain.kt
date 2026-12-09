@@ -206,6 +206,7 @@ fun main(args: Array<String>) = runBlocking {
             get() = active().isLocalOnDevice
         override val prefersLocalInference: Boolean
             get() = active().prefersLocalInference
+        override suspend fun resetSessionKvCache() = active().resetSessionKvCache()
         override suspend fun complete(request: com.miloco.core.domain.ChatCompletionRequest): com.miloco.core.domain.ChatCompletionResponse =
             active().complete(request)
     }

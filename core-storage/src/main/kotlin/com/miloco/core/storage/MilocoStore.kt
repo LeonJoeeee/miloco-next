@@ -451,7 +451,10 @@ class MilocoStore private constructor(
                 assistant_summary_text TEXT NOT NULL,
                 tool_exchanges_json TEXT,
                 input_channel TEXT,
-                source_room_id TEXT
+                source_room_id TEXT,
+                audio_ref_id TEXT,
+                audio_duration_ms INTEGER NOT NULL DEFAULT 0,
+                audio_transcript_hint TEXT
             );
             """.trimIndent(),
         )
@@ -461,9 +464,17 @@ class MilocoStore private constructor(
                     while (stmt.step()) add(stmt.getText(1))
                 }
             }
-            for (column in listOf("tool_exchanges_json", "input_channel", "source_room_id")) {
+            val migrations = mapOf(
+                "tool_exchanges_json" to "TEXT",
+                "input_channel" to "TEXT",
+                "source_room_id" to "TEXT",
+                "audio_ref_id" to "TEXT",
+                "audio_duration_ms" to "INTEGER NOT NULL DEFAULT 0",
+                "audio_transcript_hint" to "TEXT",
+            )
+            for ((column, type) in migrations) {
                 if (column !in columns) {
-                    connection.execSQL("ALTER TABLE session_turns ADD COLUMN $column TEXT;")
+                    connection.execSQL("ALTER TABLE session_turns ADD COLUMN $column $type;")
                 }
             }
         }
@@ -1088,7 +1099,7 @@ class MilocoStore private constructor(
             val out = ArrayList<EpisodeRecord>(limit.coerceAtMost(64))
             while (stmt.step() && out.size < limit) {
                 val ep = json.decodeFromString(EpisodeRecord.serializer(), stmt.getText(0))
-                if (!ep.userPrompt.isNullOrBlank()) out.add(ep)
+                if (ep.audioRefId != null || !ep.userPrompt.isNullOrBlank()) out.add(ep)
             }
             out
         }
@@ -1105,7 +1116,7 @@ class MilocoStore private constructor(
             val out = ArrayList<EpisodeRecord>(limit.coerceAtMost(64))
             while (stmt.step() && out.size < limit) {
                 val ep = json.decodeFromString(EpisodeRecord.serializer(), stmt.getText(0))
-                if (ep.userPrompt.isNullOrBlank()) out.add(ep)
+                if (ep.audioRefId == null && ep.userPrompt.isNullOrBlank()) out.add(ep)
             }
             out
         }
@@ -1223,6 +1234,9 @@ class MilocoStore private constructor(
         toolExchanges: List<SessionToolExchange> = emptyList(),
         inputChannel: String? = null,
         sourceRoomId: String? = null,
+        audioRefId: String? = null,
+        audioDurationMs: Long = 0L,
+        audioTranscriptHint: String? = null,
     ): SessionTurnEntry = dbMutex.withLock {
         var seq = 0L
         val toolJson = if (toolExchanges.isNotEmpty()) {
@@ -1235,8 +1249,8 @@ class MilocoStore private constructor(
                 """
                 INSERT INTO session_turns (
                     episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                    tool_exchanges_json, input_channel, source_room_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, episodeId)
@@ -1247,6 +1261,9 @@ class MilocoStore private constructor(
                 if (toolJson != null) stmt.bindText(6, toolJson) else stmt.bindNull(6)
                 if (inputChannel != null) stmt.bindText(7, inputChannel) else stmt.bindNull(7)
                 if (sourceRoomId != null) stmt.bindText(8, sourceRoomId) else stmt.bindNull(8)
+                if (audioRefId != null) stmt.bindText(9, audioRefId) else stmt.bindNull(9)
+                stmt.bindLong(10, audioDurationMs)
+                if (audioTranscriptHint != null) stmt.bindText(11, audioTranscriptHint) else stmt.bindNull(11)
                 stmt.step()
             }
             connection.prepare("SELECT last_insert_rowid()").use { stmt ->
@@ -1264,6 +1281,9 @@ class MilocoStore private constructor(
             toolExchanges = toolExchanges,
             inputChannel = inputChannel,
             sourceRoomId = sourceRoomId,
+            audioRefId = audioRefId,
+            audioDurationMs = audioDurationMs,
+            audioTranscriptHint = audioTranscriptHint,
         )
     }
 
@@ -1271,7 +1291,7 @@ class MilocoStore private constructor(
         connection.prepare(
             """
             SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                   tool_exchanges_json, input_channel, source_room_id
+                   tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint
             FROM session_turns
             ORDER BY turn_seq ASC
             """.trimIndent(),
@@ -1295,6 +1315,9 @@ class MilocoStore private constructor(
                         toolExchanges = decodedTools,
                         inputChannel = if (stmt.isNull(7)) null else stmt.getText(7),
                         sourceRoomId = if (stmt.isNull(8)) null else stmt.getText(8),
+                        audioRefId = if (stmt.isNull(9)) null else stmt.getText(9),
+                        audioDurationMs = stmt.getLong(10),
+                        audioTranscriptHint = if (stmt.isNull(11)) null else stmt.getText(11),
                     ),
                 )
             }

@@ -15,6 +15,8 @@ import com.miloco.core.harness.ScriptedButlerBackend
 import com.miloco.core.miot.HomeAssistantDriver
 import com.miloco.core.storage.HomeSnapshotPayload
 import com.miloco.core.storage.MilocoStore
+import com.miloco.core.storage.VolatileSessionAudioCache
+import io.ktor.client.call.body
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -26,6 +28,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
@@ -40,6 +43,55 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class MilocoHttpServerTest {
+    @Test
+    fun sessionRecordingRequiresAuthenticatedAdultEvenWithoutPasscode() = testApplication {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val cache = VolatileSessionAudioCache(ttlMs = 60_000)
+            val harness = ButlerHarness(engine, ScriptedButlerBackend(), volatileAudioCache = cache)
+            val registry = McpTokenRegistry()
+            val security = HostSecurityManager(store, registry)
+            val tokens = MemberRole.entries.associateWith { role ->
+                security.issueWebBrowserSession(memberId = role.name, role = role).second
+            }
+            application {
+                configureMilocoModule(engine, harness, mcpTokenRegistry = registry, securityManager = security)
+            }
+
+            val pcm = byteArrayOf(12, 34, 56, 78)
+            assertTrue(cache.retainAudio("clip", pcm, 1, expectedGeneration = cache.currentGeneration()))
+            val url = "/api/audio/clip"
+            assertEquals(HttpStatusCode.Unauthorized, client.get(url).status)
+            assertEquals(HttpStatusCode.Unauthorized, client.get(url) { header(HttpHeaders.Cookie, "miloco_sid=invalid") }.status)
+            for (role in listOf(MemberRole.CHILD, MemberRole.GUEST)) {
+                val response = client.get(url) { header(HttpHeaders.Authorization, "Bearer ${tokens.getValue(role)}") }
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+            }
+            for (role in listOf(MemberRole.ADMIN, MemberRole.MEMBER)) {
+                val response = client.get(url) {
+                    val token = tokens.getValue(role)
+                    if (role == MemberRole.ADMIN) header(HttpHeaders.Cookie, "miloco_sid=$token")
+                    else header(HttpHeaders.Authorization, "Bearer $token")
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals("audio/wav", response.headers[HttpHeaders.ContentType])
+                assertEquals("private, no-store", response.headers[HttpHeaders.CacheControl])
+                val wav = response.body<ByteArray>()
+                assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+                assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+                assertContentEquals(pcm, wav.copyOfRange(44, wav.size))
+            }
+
+            assertTrue(cache.retainAudio("expired", pcm, 1, nowMs = System.currentTimeMillis() - 60_001))
+            val adult = tokens.getValue(MemberRole.MEMBER)
+            for (id in listOf("missing", "expired")) {
+                assertEquals(HttpStatusCode.NotFound, client.get("/api/audio/$id") { header(HttpHeaders.Authorization, "Bearer $adult") }.status)
+            }
+            cache.purgeAll()
+            assertEquals(HttpStatusCode.NotFound, client.get(url) { header(HttpHeaders.Authorization, "Bearer $adult") }.status)
+        }
+    }
+
     @Test
     fun plainSnapshotRouteVerifiesLegacyPayloadBeforeImporting() = testApplication {
         MilocoStore.openInMemory().use { store ->

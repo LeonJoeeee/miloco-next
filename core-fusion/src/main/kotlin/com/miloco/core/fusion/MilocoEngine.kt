@@ -43,6 +43,7 @@ import com.miloco.core.domain.classifyActuationRisk
 import com.miloco.core.storage.HomeSnapshot
 import com.miloco.core.storage.HomeSnapshotPayload
 import com.miloco.core.storage.MilocoStore
+import com.miloco.core.storage.VolatileSessionAudioCache
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -239,6 +240,8 @@ class MilocoEngine private constructor(
     private val cameraRemovedListeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val snapshotImportedListeners = CopyOnWriteArrayList<suspend () -> Unit>()
     private val perceptionPausedListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+    private val sessionAudioCaches = CopyOnWriteArrayList<VolatileSessionAudioCache>()
+    private val sessionKvResetters = CopyOnWriteArrayList<suspend () -> Unit>()
     private val lastButlerSceneTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val butlerSceneCooldownMs = 15_000L
 
@@ -343,6 +346,29 @@ class MilocoEngine private constructor(
 
     fun registerPerceptionPausedListener(listener: (Boolean) -> Unit) {
         perceptionPausedListeners.add(listener)
+    }
+
+    fun registerSessionAudio(cache: VolatileSessionAudioCache, resetKv: suspend () -> Unit) {
+        sessionAudioCaches.addIfAbsent(cache)
+        sessionKvResetters.addIfAbsent(resetKv)
+    }
+
+    private fun purgeSessionPcm() {
+        clearInMemoryAudio()
+        sessionAudioCaches.forEach { it.bumpGenerationAndPurgeAll() }
+    }
+
+    suspend fun clearLiveSessionContext(): Int {
+        val cleared = stateMutex.withLock {
+            // Do NOT bump perceptionGenerationCounter here: `/clear` clears chat history and RAM audio clips
+            // without pausing live MIoT camera workers (which check perceptionGenerationCounter for proactive vision).
+            purgeSessionPcm()
+            store.clearLiveSessionContext()
+        }
+        // A native decode can still own the inference mutex. Never wait for it under the engine state lock,
+        // and isolate worker disconnects so clearing/importing never aborts subsequent state cleanup.
+        sessionKvResetters.forEach { runCatching { it() } }
+        return cleared
     }
 
     fun currentDisturbanceSensitivity(): com.miloco.core.domain.DisturbanceSensitivity = disturbanceSensitivityFlag
@@ -761,6 +787,7 @@ class MilocoEngine private constructor(
         segment: AcousticSegment,
         nowMs: Long = segment.capturedAtMs,
     ): PerceptEvent? {
+        val generation = currentPerceptionGeneration()
         val segId = "aud_${nowMs}_${UUID.randomUUID().toString().take(6)}"
         val isTransient = segment.triggerKind == AcousticTriggerKind.TRANSIENT_IMPULSE
         val summary = when (segment.triggerKind) {
@@ -776,6 +803,7 @@ class MilocoEngine private constructor(
         if (perceptionPausedFlag) return null
         val droppedEntries = ArrayList<InMemoryAudioEntry>()
         synchronized(inMemoryAudioOrder) {
+            if (perceptionPausedFlag || currentPerceptionGeneration() != generation) return null
             pruneExpiredAudioLocked(nowMs, droppedEntries)
             while (inMemoryAudioOrder.size >= MAX_IN_MEMORY_AUDIO_SEGMENTS) {
                 val oldest = inMemoryAudioOrder.pollFirst() ?: break
@@ -810,6 +838,7 @@ class MilocoEngine private constructor(
                     put("in_memory_pcm16k", true)
                 },
             ),
+            expectedPerceptionGeneration = generation,
         )
         if (event == null) {
             synchronized(inMemoryAudioOrder) {
@@ -1973,7 +2002,7 @@ class MilocoEngine private constructor(
             perceptionPausedFlag = paused
             perceptionGenerationCounter.incrementAndGet()
             if (paused) {
-                clearInMemoryAudio()
+                purgeSessionPcm()
             }
             perceptionPausedListeners.forEach { listener -> runCatching { listener(paused) } }
             store.setKv("perception_paused", paused)
@@ -1993,6 +2022,7 @@ class MilocoEngine private constructor(
             )
         }
         _wsEvents.tryEmit(WsEvent.EventIngested(ev))
+        if (paused) sessionKvResetters.forEach { it() }
     }
 
     /**
@@ -2408,7 +2438,7 @@ class MilocoEngine private constructor(
             )
 
             perceptionGenerationCounter.incrementAndGet()
-            clearInMemoryAudio()
+            purgeSessionPcm()
             snapshotImportedListeners.forEach { listener -> runCatching { listener() } }
 
             mockDriver?.replaceAll(p.devices)
@@ -2444,6 +2474,7 @@ class MilocoEngine private constructor(
             replaceBlackboardDerivedStateLocked(fresh)
             overrides.restoreCooldowns(p.activeCooldowns)
         }
+        sessionKvResetters.forEach { runCatching { it() } }
     }
 
     private fun replaceBlackboardDerivedStateLocked(fresh: WorldBlackboard) {

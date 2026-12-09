@@ -47,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miloco.app.HostRuntime
+import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.EpisodeRecord
 import com.miloco.core.domain.HandoverBriefing
 import com.miloco.core.domain.LiveButlerProgress
@@ -81,6 +83,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.serialization.json.Json
 
 private val tracePrettyJson = Json {
@@ -140,8 +143,9 @@ fun MiButlerChatScreen(
 ) {
     var showRoomEarSheet by remember { mutableStateOf(false) }
     val chatEpisodes = remember(episodes) {
-        episodes.filter { !it.userPrompt.isNullOrBlank() }.sortedBy { it.createdAtMs }
+        episodes.filter { !it.userPrompt.isNullOrBlank() || it.audioRefId != null }.sortedBy { it.createdAtMs }
     }
+    val playingAudioId by HostRuntime.playingAudioRefId.collectAsState()
     val listState = rememberLazyListState()
     var initialScrollDone by remember { mutableStateOf(false) }
     val showTopDivider by remember {
@@ -487,7 +491,31 @@ fun MiButlerChatScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    UserChatPill(text = ep.userPrompt.orEmpty())
+                    val audioId = ep.audioRefId
+                    if (audioId == null) {
+                        UserChatPill(text = ep.userPrompt.orEmpty())
+                    } else {
+                        val available = remember(audioId, nowTickMs, perceptionPaused, playingAudioId) {
+                            !perceptionPaused && HostRuntime.hasSessionAudio(audioId)
+                        }
+                        val playing = playingAudioId == audioId
+                        val label = when {
+                            !available -> "语音已过期"
+                            playing -> "⏹ 播放中..."
+                            else -> String.format(Locale.ROOT, "▶ 现场语音 %.1fs", ep.audioDurationMs / 1_000.0)
+                        }
+                        UserChatPill(
+                            text = ep.audioTranscriptHint ?: if (ep.contextBreakdown?.inputChannel == ButlerInputChannel.AMBIENT_AUDIO.name) {
+                                ""
+                            } else ep.userPrompt.orEmpty(),
+                            audioLabel = label,
+                            audioAvailable = available,
+                            onAudioClick = {
+                                if (playing) HostRuntime.stopSessionAudioPlayback()
+                                else HostRuntime.playSessionAudio(audioId, ep.audioDurationMs)
+                            },
+                        )
+                    }
                     ButlerProseReply(
                         episode = ep,
                         onOpenCameraSettings = onOpenCameraSettings,
@@ -939,7 +967,12 @@ private fun InlineEngineeringContextCard(episode: EpisodeRecord) {
 }
 
 @Composable
-private fun UserChatPill(text: String) {
+private fun UserChatPill(
+    text: String,
+    audioLabel: String? = null,
+    audioAvailable: Boolean = false,
+    onAudioClick: () -> Unit = {},
+) {
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val maxBubbleWidth = maxWidth * 0.80f
         Row(
@@ -951,13 +984,23 @@ private fun UserChatPill(text: String) {
                 color = MiColors.CardSoft,
                 modifier = Modifier.widthIn(max = maxBubbleWidth),
             ) {
-                Text(
-                    text = text,
-                    fontSize = 16.sp,
-                    lineHeight = 24.sp,
-                    color = MiColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+                Column(
+                    modifier = Modifier
+                        .then(if (audioLabel != null) Modifier.clickable(enabled = audioAvailable, role = Role.Button, onClick = onAudioClick) else Modifier)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (audioLabel != null) {
+                        Text(
+                            text = audioLabel,
+                            fontSize = 16.sp,
+                            color = if (audioAvailable) MiColors.TextPrimary else MiColors.TextMuted,
+                        )
+                    }
+                    if (text.isNotBlank()) {
+                        Text(text = text, fontSize = 16.sp, lineHeight = 24.sp, color = MiColors.TextPrimary)
+                    }
+                }
             }
         }
     }
@@ -1186,7 +1229,7 @@ fun MiActivityLogView(
 
     val patrolEpisodes = remember(episodes, patrolTypeFilter) {
         episodes.filter { ep ->
-            if (!ep.userPrompt.isNullOrBlank()) return@filter false
+            if (!ep.userPrompt.isNullOrBlank() || ep.audioRefId != null) return@filter false
             when (patrolTypeFilter) {
                 "ACTED" -> ep.decision == TurnDecision.ACTED
                 "SAFETY" -> ep.decision == TurnDecision.ESCALATED || ep.decision == TurnDecision.AWAITING_APPROVAL

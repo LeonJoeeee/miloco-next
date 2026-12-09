@@ -19,8 +19,10 @@ import javax.imageio.ImageIO
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class RealLocalGemma4HarnessTest {
@@ -42,7 +44,7 @@ class RealLocalGemma4HarnessTest {
         val modelDirPath = System.getProperty("miloco.test.model.dir")?.trim().orEmpty()
         if (modelDirPath.isEmpty()) return@runTest
         val modelDir = File(modelDirPath)
-        val triad = UnifiedNativeInferenceEngine.discoverGemma4Triad(modelDir) ?: return@runTest
+        val triad = requireNotNull(UnifiedNativeInferenceEngine.discoverGemma4Triad(modelDir)) { "Missing Gemma 4 triad in $modelDir" }
         val jniDir = System.getProperty("miloco.host.jni.dir")?.trim().orEmpty()
 
         val engineNative = UnifiedNativeInferenceEngine(nativeLibraryDir = jniDir)
@@ -188,22 +190,18 @@ class RealLocalGemma4HarnessTest {
                         nowMs = audioTs,
                     )
                     val latestEp = store.listRecentEpisodes(limit = 1).firstOrNull()
-                    println("=== T8 (warm-KV verbatim audio handoff) === traceMode=${trace?.cloudAudioMode} userPrompt=${latestEp?.userPrompt} spoken=$spokenOutputs reply=${latestEp?.auditSummary} media=${latestEp?.contextBreakdown?.attachedMediaRefs}")
+                    println("=== T8 (direct native audio) === traceMode=${trace?.cloudAudioMode} spoken=$spokenOutputs reply=${latestEp?.auditSummary} media=${latestEp?.contextBreakdown?.attachedMediaRefs}")
                     assertTrue(
-                        trace?.cloudAudioMode == "local_gemma4_verbatim_transcript_handoff",
-                        "T8 must transcribe verbatim from warm FastQA KV cache into text System-2, got=${trace?.cloudAudioMode}",
+                        trace?.cloudAudioMode == "local_gemma4_native_audio_direct",
+                        "T8 must use Gemma 4 native audio, got=${trace?.cloudAudioMode}",
                     )
-                    val latestPrompt = latestEp?.userPrompt.orEmpty()
-                    assertTrue(
-                        !latestPrompt.contains("用户要求") &&
-                            !latestPrompt.contains("🎤") &&
-                            ("书房" in latestPrompt || "温度" in latestPrompt),
-                        "T8 userPrompt must preserve resident's 1st-person verbatim speech, got=$latestPrompt",
-                    )
+                    val t8Ref = assertNotNull(latestEp?.audioRefId)
+                    assertContentEquals(pcm, audioHarness.audioCache.readAudioPcm(t8Ref, audioTs))
+                    assertEquals(t8Ref, store.listSessionTurns().last().audioRefId)
                     val t8Text = (spokenOutputs.joinToString(" ") + " " + latestEp?.auditSummary.orEmpty())
                     assertTrue(
                         "书房" in t8Text && ("温" in t8Text || "传感" in t8Text || "数据" in t8Text || "度" in t8Text),
-                        "T8 must understand spoken study temperature query via verbatim handoff, got spoken=$spokenOutputs reply=${latestEp?.auditSummary}",
+                        "T8 must understand the study temperature query from the recording, got spoken=$spokenOutputs reply=${latestEp?.auditSummary}",
                     )
 
                     // Turn 9 (optional when spoken control wav is provided): real ambient voice device control
@@ -240,8 +238,8 @@ class RealLocalGemma4HarnessTest {
                         val acAfter = engine.worldSummary().rooms.flatMap { it.devices }.firstOrNull { it.id == "ac_living" }?.properties?.get("on")
                         println("=== T9 (spoken AC control after 8 turns) === traceMode=${ctrlTrace?.cloudAudioMode} userPrompt=${ctrlEp?.userPrompt} tools=$ctrlTools ac_living.on=$acAfter actions=${ctrlEp?.actionsTaken} reply=${ctrlEp?.auditSummary}")
                         assertTrue(
-                            ctrlTrace?.cloudAudioMode == "local_gemma4_verbatim_transcript_handoff",
-                            "T9 must use warm-KV verbatim transcript handoff, got=${ctrlTrace?.cloudAudioMode}",
+                            ctrlTrace?.cloudAudioMode == "local_gemma4_native_audio_direct",
+                            "T9 must use Gemma 4 native audio, got=${ctrlTrace?.cloudAudioMode}",
                         )
                         assertTrue(
                             ctrlEp?.stepTraces.orEmpty().flatMap { it.toolCalls }.any { it.toolName == "control_device" },

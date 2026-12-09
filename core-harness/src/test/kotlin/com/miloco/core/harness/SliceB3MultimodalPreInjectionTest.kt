@@ -230,7 +230,7 @@ class SliceB3MultimodalPreInjectionTest {
     }
 
     @Test
-    fun ambientAudioFallbackFeedsRawVoiceDirectlyToLocalSystem2WhenKvRollbackUnavailable() = runTest {
+    fun ambientAudioFeedsRawVoiceDirectlyToLocalSystem2WhenKvRollbackUnavailable() = runTest {
         val store = MilocoStore.openInMemory()
         try {
             val engine = MilocoEngine.createWithMock(store, SchedulerConfig(periodicTickSecs = 60))
@@ -288,8 +288,8 @@ class SliceB3MultimodalPreInjectionTest {
             assertEquals(0, cachedContCount(), "Must skip generateCachedLocalHandoff when kvRollbackOk=false and fall back directly to local native audio!")
             assertEquals(1, capturedRequests.size, "System-2 must receive the ambient audio turn directly")
             val userMsg = capturedRequests.single().messages.last { it.role == ChatRole.USER }
-            assertNotNull(userMsg.audio, "Raw WAV audio must be attached directly to System-2 user turn")
-            assertEquals("wav", userMsg.audio!!.format)
+            assertNotNull(userMsg.audio, "Raw PCM must be attached directly to the System-2 user turn")
+            assertEquals("pcm16", userMsg.audio!!.format)
             assertFalse(capturedRequests.single().egressPolicy.allowAudioAsrEgress, "Local-only audio must clamp allowAudioAsrEgress=false")
 
             // Persisted turn should show honest voice badge rather than third-person LLM paraphrase "用户要求..."

@@ -16,7 +16,7 @@ import com.miloco.core.inference.FastQaQuestionSpec
 import com.miloco.core.inference.NativeHardwareProfile
 import com.miloco.core.inference.SupervisorIsolatedInferenceClient
 import com.miloco.core.inference.UnifiedNativeInferenceEngine
-import java.io.ByteArrayOutputStream
+import com.miloco.core.storage.VolatileSessionAudioCache
 import java.util.ArrayDeque
 import java.util.Base64
 import java.util.UUID
@@ -121,14 +121,11 @@ class DirectFastQaExecutor(
                 maxContextTokens = ctxTokens,
                 allowVisionMedia = canVision,
                 allowAudioMedia = canAudio,
+                hasMmproj = canVision || canAudio || !hw.loadedMmprojModelFile.isNullOrBlank(),
             )
         }.getOrNull() ?: return@withContext null
         val prompt = formatted.prompt
-        val raw = if (formatted.imageJpegs.isNotEmpty() || formatted.audioPcm16k != null) {
-            engine.completeLocalMultimodal(prompt, formatted.imageJpegs, formatted.audioPcm16k, stage)
-        } else {
-            engine.completeLocal(prompt, stage)
-        } ?: return@withContext null
+        val raw = formatted.complete(engine, stage) ?: return@withContext null
         val hwAfter = engine.hardwareProfile()
         val think = SupervisorIsolatedInferenceClient.extractThinkBlock(raw)
         val (cleaned, tools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(raw)
@@ -1062,38 +1059,7 @@ class FastQaDecisionRouter(
         /**
          * Wraps raw 16kHz Mono 16-bit LE PCM bytes into a standard 44-byte RIFF/WAVE payload for cloud `input_audio`.
          */
-        fun pcm16kToWavBytes(pcm16Le: ByteArray): ByteArray {
-            val dataLen = pcm16Le.size
-            val chunkSize = 36 + dataLen
-            val byteRate = 16_000 * 2
-            val out = ByteArrayOutputStream(44 + dataLen)
-            fun writeAscii(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
-            fun writeLe32(v: Int) {
-                out.write(v and 0xFF)
-                out.write((v ushr 8) and 0xFF)
-                out.write((v ushr 16) and 0xFF)
-                out.write((v ushr 24) and 0xFF)
-            }
-            fun writeLe16(v: Int) {
-                out.write(v and 0xFF)
-                out.write((v ushr 8) and 0xFF)
-            }
-            writeAscii("RIFF")
-            writeLe32(chunkSize)
-            writeAscii("WAVE")
-            writeAscii("fmt ")
-            writeLe32(16)
-            writeLe16(1) // PCM
-            writeLe16(1) // mono
-            writeLe32(16_000)
-            writeLe32(byteRate)
-            writeLe16(2) // block align
-            writeLe16(16) // bits per sample
-            writeAscii("data")
-            writeLe32(dataLen)
-            out.write(pcm16Le)
-            return out.toByteArray()
-        }
+        fun pcm16kToWavBytes(pcm16Le: ByteArray): ByteArray = VolatileSessionAudioCache.pcm16kToWavBytes(pcm16Le)
 
         fun buildCloudAudioAttachment(pcm16Le: ByteArray): ChatAudioAttachment {
             val wav = pcm16kToWavBytes(pcm16Le)

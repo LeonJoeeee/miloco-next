@@ -195,6 +195,7 @@ interface InferenceBackend {
     val prefersLocalInference: Boolean
         get() = isLocalOnDevice
     suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse
+    suspend fun resetSessionKvCache() = Unit
 }
 
 interface VisionDescriber {

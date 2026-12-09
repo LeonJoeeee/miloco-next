@@ -1,5 +1,8 @@
 package com.miloco.core.inference
 
+import com.miloco.core.domain.ChatAudioAttachment
+import com.miloco.core.domain.ChatCompletionResponse
+import com.miloco.core.domain.InferenceBackend
 import com.miloco.core.domain.ChatCompletionRequest
 import com.miloco.core.domain.ChatImageAttachment
 import com.miloco.core.domain.ChatMessage
@@ -17,6 +20,39 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class ResilientLlmRouterTest {
+    @Test
+    fun revokedRawAudioPermissionAppliesToAllMessagesAndFallbacks() = runTest {
+        val allAudio = EgressPolicy(allowTextStateEgress = true, allowAudioAsrEgress = true)
+        val audio = ChatAudioAttachment(format = "pcm16k", base64Data = "AAE=")
+        val historical = ChatMessage(ChatRole.USER, "语音摘要", audio = audio)
+        val text = ChatMessage(ChatRole.USER, "刚才说了什么？")
+        val config = LlmGatewayConfig(apiKey = "fixture", primaryModel = "gpt-audio", fallbackModels = emptyList())
+        var called = false
+        var reset = false
+        val cloudCapableFallback = object : InferenceBackend {
+            override val backendName = "cloud-capable"
+            override val supportsAudio = true
+            override val supportsVision = false
+            override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse {
+                called = true
+                return ChatCompletionResponse(backendName, "")
+            }
+            override suspend fun resetSessionKvCache() {
+                reset = true
+            }
+        }
+        val router = ResilientLlmRouter(config, localFallbackBackend = cloudCapableFallback,
+            liveEgressPolicyProvider = { allAudio.copy(allowAudioAsrEgress = false) })
+        for (messages in listOf(listOf(historical, text), listOf(text, historical))) {
+            assertFailsWith<MilocoException.PrivacyGateRejected> {
+                router.complete(ChatCompletionRequest(messages, egressPolicy = allAudio))
+            }
+        }
+        assertFalse(called)
+        router.resetSessionKvCache()
+        assertTrue(reset)
+    }
+
     @Test
     fun providerDialectsNormalizeGlm53CodexAndMimoQuirks() {
         val req = ChatCompletionRequest(

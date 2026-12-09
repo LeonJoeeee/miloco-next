@@ -1,5 +1,7 @@
 package com.miloco.core.inference
 
+import com.miloco.core.domain.ChatAudioAttachment
+import com.miloco.core.domain.ChatImageAttachment
 import com.miloco.core.domain.ChatCompletionRequest
 import com.miloco.core.domain.ChatMessage
 import com.miloco.core.domain.ChatRole
@@ -28,6 +30,127 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 class UnifiedGemma4InferenceTest {
+
+    @Test
+    fun finalizerPreservesOnlyTheLargeOrderedToolPrefix() {
+        val control = ChatToolSpec("control_device", "控家", buildJsonObject {})
+        val done = ChatToolSpec("finish_turn", "结案", buildJsonObject {})
+        val request = ChatCompletionRequest(
+            messages = listOf(ChatMessage(ChatRole.SYSTEM, "管家"), ChatMessage(ChatRole.USER, "历史"),
+                ChatMessage(ChatRole.ASSISTANT, "已处理"), ChatMessage(ChatRole.USER, "现在")),
+            tools = listOf(control, done), persistentPrefixEndMessageIndex = 2,
+        )
+        val formatter = SupervisorIsolatedInferenceClient
+        val original = formatter.formatGemma4MultimodalOrderedPrompt(request, 32_768)
+        val prefix = original.formattedPrompt.encodeToByteArray().copyOf(original.pinPrefixUtf8Bytes)
+        for (finalTools in listOf(listOf(done), emptyList())) {
+            val finalizer = request.copy(tools = finalTools, persistentPrefixTools = request.tools,
+                messages = request.messages + ChatMessage(ChatRole.USER, "本轮收尾", isSyntheticTurn = true))
+            val rendered = formatter.formatGemma4MultimodalOrderedPrompt(finalizer, 32_768)
+            assertEquals(prefix.size, rendered.pinPrefixUtf8Bytes)
+            assertTrue(rendered.formattedPrompt.encodeToByteArray().copyOf(rendered.pinPrefixUtf8Bytes).contentEquals(prefix))
+            val compact = formatter.formatGemma4MultimodalOrderedPrompt(finalizer, 4_096)
+            assertFalse("declaration:control_device" in compact.formattedPrompt)
+            assertEquals(finalTools.isNotEmpty(), "declaration:finish_turn" in compact.formattedPrompt)
+            assertEquals(-1, compact.pinPrefixUtf8Bytes)
+            assertFalse("declaration:control_device" in formatter.formatGemma4PromptWithTools(finalizer, 32_768))
+            val cloudPayload = ProviderDialects.buildChatCompletionsPayload("mimo-v2.6-pro", finalizer, allowImages = false)
+            val cloudTools = cloudPayload["tools"]?.jsonArray.orEmpty().map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }
+            assertEquals(finalTools.map { it.name }, cloudTools)
+        }
+    }
+
+    @Test
+    fun wavAttachmentRequiresMonoPcm16At16kHzAndACompleteDataChunk() {
+        val raw = byteArrayOf(1, 0, 2, 0)
+        val valid = GatewaySpeechTranscriber.wrapPcm16Mono16kAsWav(raw)
+        fun decode(bytes: ByteArray) = SupervisorIsolatedInferenceClient.decodeAudioAttachmentToPcm16k(
+            ChatAudioAttachment("wav", java.util.Base64.getEncoder().encodeToString(bytes)),
+        )
+        assertTrue(assertNotNull(decode(valid)).contentEquals(raw))
+        val extended = java.nio.ByteBuffer.allocate(valid.size + 24).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put(valid, 0, 36)
+            putInt(4, capacity() - 8)
+            putInt(16, 40)
+            putShort(20, 0xfffe.toShort())
+            putShort(22) // cbSize
+            putShort(16) // valid bits
+            putInt(4) // front center
+            putInt(1) // PCM subformat GUID
+            putInt(0x00100000)
+            putInt(0xaa000080.toInt())
+            putInt(0x719b3800)
+            put(valid, 36, valid.size - 36)
+        }.array()
+        assertTrue(assertNotNull(decode(extended)).contentEquals(raw))
+        for (invalid in listOf(
+            GatewaySpeechTranscriber.wrapPcm16Mono16kAsWav(raw, 44_100),
+            valid.clone().apply { this[22] = 2 }, // stereo
+            valid.clone().apply { this[34] = 8 }, // 8-bit
+            valid.clone().apply { this[20] = 3 }, // floating-point
+            valid.clone().apply { this[36] = 0 }, // no DATA
+            valid.copyOf(46), // truncated RIFF
+            valid.clone().apply { this[43] = 127 }, // DATA length overflows available bytes
+        )) assertEquals(null, decode(invalid))
+    }
+
+    @Test
+    fun orderedMediaAndPinFollowClosedTurnsAcrossCameraFollowUp() {
+        val encoder = java.util.Base64.getEncoder()
+        fun pcm(value: Int) = ChatAudioAttachment(
+            format = "pcm16", base64Data = encoder.encodeToString(byteArrayOf(value.toByte(), 0)), durationMs = 1,
+        )
+        fun image(id: Int) = ChatImageAttachment(
+            cameraId = "camera", frameId = "f$id", mimeType = "image/jpeg",
+            base64Data = encoder.encodeToString(byteArrayOf(id.toByte())),
+        )
+        val messages = listOf(
+            ChatMessage(ChatRole.SYSTEM, "中文🏠\uD800"),
+            ChatMessage(ChatRole.USER, "示例", isFewShot = true),
+            ChatMessage(ChatRole.ASSISTANT, "示例答复", isFewShot = true),
+            ChatMessage(ChatRole.USER, "住宅", isStaticContext = true),
+            ChatMessage(ChatRole.ASSISTANT, "静态上下文", isStaticContext = true),
+            ChatMessage(ChatRole.USER, "历史一", audio = pcm(1), images = listOf(image(99))),
+            ChatMessage(ChatRole.ASSISTANT, "回复一"),
+            ChatMessage(ChatRole.USER, "历史二", audio = pcm(2)),
+            ChatMessage(ChatRole.ASSISTANT, "回复二😄"),
+            ChatMessage(ChatRole.USER, "当前现场", audio = pcm(3), images = listOf(image(98))),
+            ChatMessage(ChatRole.ASSISTANT, toolCalls = listOf(ChatToolCall("c", "inspect_camera", "{}"))),
+            ChatMessage(ChatRole.TOOL, content = "图已到", toolCallId = "c"),
+            ChatMessage(ChatRole.USER, "补充画面", images = listOf(image(4), image(5)), isSyntheticTurn = true),
+        )
+        val request = ChatCompletionRequest(messages, reasoningEffort = "low", persistentPrefixEndMessageIndex = 8)
+        val formatter = SupervisorIsolatedInferenceClient
+        val large = formatter.formatGemma4MultimodalOrderedPrompt(request, 32_768)
+        assertEquals(listOf(1, 1, 1, 0, 0), large.mediaItems.map { it.type })
+        assertEquals(listOf(1, 2, 3, 4, 5), large.mediaItems.map { it.bytes[0].toInt() })
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(byteArrayOf(1, 0))
+        assertEquals(hash.joinToString("") { "%02x".format(it) }, large.mediaItems.first().sha256)
+        val bytes = large.formattedPrompt.encodeToByteArray()
+        val prefix = bytes.copyOfRange(0, large.pinPrefixUtf8Bytes).decodeToString()
+        assertTrue("中文🏠\uFFFD" in prefix)
+        assertTrue(prefix.endsWith("回复二😄<turn|>\n"))
+        assertTrue("示例答复" in prefix && "静态上下文" in prefix)
+        val marker = formatter.MTMD_MEDIA_MARKER
+        assertTrue("历史一\n$marker<turn|>" in prefix && "历史二\n$marker<turn|>" in prefix)
+        val suffix = bytes.copyOfRange(large.pinPrefixUtf8Bytes, bytes.size).decodeToString()
+        assertTrue(suffix.startsWith("<|turn>user\n当前现场\n$marker<turn|>"))
+        assertTrue("补充画面\n$marker\n$marker<turn|>" in suffix)
+        val initial = formatter.formatGemma4MultimodalOrderedPrompt(request.copy(messages = messages.take(10)), 32_768)
+        assertEquals(listOf(1, 1, 0, 1), initial.mediaItems.map { it.type })
+        assertTrue(initial.formattedPrompt.startsWith(prefix))
+        assertEquals(initial.pinPrefixUtf8Bytes, large.pinPrefixUtf8Bytes)
+        assertEquals(-1, formatter.formatGemma4MultimodalOrderedPrompt(request, 32_768, null).pinPrefixUtf8Bytes)
+        val compact = formatter.formatGemma4MultimodalOrderedPrompt(request, 4_096)
+        assertEquals(-1, compact.pinPrefixUtf8Bytes)
+        assertEquals(listOf(4, 5, 3), compact.mediaItems.map { it.bytes[0].toInt() })
+        assertFalse("示例答复" in compact.formattedPrompt)
+        val syntheticOnly = request.copy(messages = messages.take(9) + messages.last())
+        val synthetic = formatter.formatGemma4MultimodalOrderedPrompt(syntheticOnly, 4_096)
+        assertEquals(listOf(0, 0), synthetic.mediaItems.map { it.type })
+        val unmarked = formatter.formatGemma4MultimodalOrderedPrompt(syntheticOnly, 4_096, null)
+        assertEquals(listOf(0, 0), unmarked.mediaItems.map { it.type })
+    }
 
     @Test
     fun gemma4ToolCallFormattingAndParsingHandlesNativeGrammarAndLegacyFormats() {
@@ -340,15 +463,25 @@ class UnifiedGemma4InferenceTest {
 
                 override fun completeLocal(prompt: String, thermalStage: ThermalStage): String = "ok"
 
-                override fun completeLocalMultimodal(
+                var capturedTypes = emptyList<Int>()
+                var capturedPin = -1
+                var cacheCleared = false
+
+                override fun clearChatKvCache() {
+                    cacheCleared = true
+                }
+
+                override fun completeLocalMultimodalOrdered(
                     prompt: String,
-                    imageJpegs: List<ByteArray>,
-                    audioPcm16k: ByteArray?,
+                    mediaItems: List<OrderedMediaItem>,
+                    pinPrefixUtf8Bytes: Int,
                     thermalStage: ThermalStage,
                 ): String? {
                     capturedMmPrompt = prompt
-                    capturedMmImages = imageJpegs.size
-                    capturedMmAudioBytes = audioPcm16k?.size ?: 0
+                    capturedTypes = mediaItems.map { it.type }
+                    capturedPin = pinPrefixUtf8Bytes
+                    capturedMmImages = mediaItems.count { it.type == OrderedMediaItem.IMAGE }
+                    capturedMmAudioBytes = mediaItems.filter { it.type == OrderedMediaItem.AUDIO }.sumOf { it.bytes.size }
                     if (failNextMultimodal) return null
                     return "书房画面里有两位住户，已听到语音并处理完毕。"
                 }
@@ -459,24 +592,7 @@ class UnifiedGemma4InferenceTest {
 
             // Verify native multimodal COMPLETE_LOCAL_CHAT IPC round-trip (images + WAV->PCM audio + marker sanitization)
             val b64 = java.util.Base64.getEncoder()
-            val wavHeader = ByteArray(44).apply {
-                "RIFF".toByteArray().copyInto(this, 0)
-                val dataLen = fakePcm.size
-                val chunkSz = 36 + dataLen
-                this[4] = (chunkSz and 0xFF).toByte()
-                this[5] = ((chunkSz ushr 8) and 0xFF).toByte()
-                this[6] = ((chunkSz ushr 16) and 0xFF).toByte()
-                this[7] = ((chunkSz ushr 24) and 0xFF).toByte()
-                "WAVEfmt ".toByteArray().copyInto(this, 8)
-                this[16] = 16
-                this[20] = 1
-                this[22] = 1
-                "data".toByteArray().copyInto(this, 36)
-                this[40] = (dataLen and 0xFF).toByte()
-                this[41] = ((dataLen ushr 8) and 0xFF).toByte()
-                this[42] = ((dataLen ushr 16) and 0xFF).toByte()
-                this[43] = ((dataLen ushr 24) and 0xFF).toByte()
-            }
+            val wav = GatewaySpeechTranscriber.wrapPcm16Mono16kAsWav(fakePcm)
             val mmReq = ChatCompletionRequest(
                 messages = listOf(
                     ChatMessage(role = ChatRole.SYSTEM, content = "你是 Miloco 管家。"),
@@ -493,7 +609,7 @@ class UnifiedGemma4InferenceTest {
                         ),
                         audio = com.miloco.core.domain.ChatAudioAttachment(
                             format = "wav",
-                            base64Data = b64.encodeToString(wavHeader + fakePcm),
+                            base64Data = b64.encodeToString(wav),
                             durationMs = 100L,
                         ),
                     ),
@@ -508,6 +624,33 @@ class UnifiedGemma4InferenceTest {
             val markerMatches = Regex(Regex.escape(SupervisorIsolatedInferenceClient.MTMD_MEDIA_MARKER)).findAll(sentPrompt).count()
             assertEquals(2, markerMatches, "Marker count must equal 1 image + 1 audio (untrusted user marker sanitized): $sentPrompt")
             assertTrue("字面量 [media] 测试防注入" in sentPrompt, "Untrusted literal <__media__> must be sanitized to [media]")
+
+            val withHistory = mmReq.copy(messages = listOf(
+                mmReq.messages.first(),
+                mmReq.messages.last().copy(content = "旧录音"),
+                ChatMessage(ChatRole.ASSISTANT, "收到"),
+                mmReq.messages.last(),
+            ), persistentPrefixEndMessageIndex = 2)
+            client.complete(withHistory)
+            assertEquals(listOf(1, 0, 1), fakeHook.capturedTypes)
+            assertEquals(fakePcm.size * 2, fakeHook.capturedMmAudioBytes)
+            val prefix = fakeHook.capturedMmPrompt!!.encodeToByteArray().copyOf(fakeHook.capturedPin).decodeToString()
+            assertTrue(prefix.endsWith("收到<turn|>\n"))
+            client.complete(mmReq.copy(messages = listOf(mmReq.messages.first(), ChatMessage(ChatRole.USER, "你好")),
+                persistentPrefixEndMessageIndex = 0))
+            assertTrue(fakeHook.capturedTypes.isEmpty())
+            assertTrue(fakeHook.capturedPin > 0)
+            client.resetSessionKvCache()
+            assertTrue(fakeHook.cacheCleared)
+            val ordered = SupervisorIsolatedInferenceClient.formatGemma4MultimodalOrderedPrompt(withHistory, 32_768)
+            assertEquals(mmResp.rawOutput, client.completeLocalMultimodalOrdered(
+                ordered.formattedPrompt, ordered.mediaItems, ordered.pinPrefixUtf8Bytes,
+            ))
+            assertEquals(listOf(1, 0, 1), fakeHook.capturedTypes)
+            assertEquals(ordered.pinPrefixUtf8Bytes, fakeHook.capturedPin)
+            fakeHook.cacheCleared = false
+            client.clearChatKvCache()
+            assertTrue(fakeHook.cacheCleared)
 
             // Verify native multimodal failure propagates as IOException rather than masking as unconfigured model
             fakeHook.failNextMultimodal = true
