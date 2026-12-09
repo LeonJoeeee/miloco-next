@@ -165,6 +165,8 @@ struct EngineState {
     int32_t last_chat_prefix_audio = 0;
     long last_chat_prefill_ms = -1;
     long last_chat_decode_ms = -1;
+    int32_t last_chat_generated_tokens = -1;
+    int32_t last_chat_cache_source_seq = -1;
 
     ggml_threadpool_t tp_gate = nullptr;
     ggml_threadpool_t tp_compute = nullptr;
@@ -930,6 +932,8 @@ static void unload_gguf_locked() {
     g_state.last_chat_prefix_audio = 0;
     g_state.last_chat_prefill_ms = -1;
     g_state.last_chat_decode_ms = -1;
+    g_state.last_chat_generated_tokens = -1;
+    g_state.last_chat_cache_source_seq = -1;
 }
 
 static long read_mem_total_mb() {
@@ -1458,6 +1462,23 @@ struct BitmapListGuard {
     }
 };
 
+// Gemma 4's Conformer audio encoder subsamples at 40ms/token with a local conv receptive field.
+// Tight VAD/TTS cuts (<240ms trailing silence) truncate right context on the final syllable.
+static constexpr size_t kMinAudioTrailingSilenceSamples = 3840; // 240ms @ 16 kHz
+static constexpr float kAudioSilenceThreshold = 300.0f / 32768.0f;
+
+static void ensure_audio_trailing_silence(std::vector<float> & samples) {
+    if (samples.empty()) return;
+    size_t trailing_silent = 0;
+    for (size_t i = samples.size(); i > 0 && trailing_silent < kMinAudioTrailingSilenceSamples; --i) {
+        if (std::fabs(samples[i - 1]) > kAudioSilenceThreshold) break;
+        ++trailing_silent;
+    }
+    if (trailing_silent < kMinAudioTrailingSilenceSamples) {
+        samples.resize(samples.size() + (kMinAudioTrailingSilenceSamples - trailing_silent), 0.0f);
+    }
+}
+
 static bool extract_media_bitmaps(
     JNIEnv * env,
     jobjectArray jImageJpegs,
@@ -1507,6 +1528,7 @@ static bool extract_media_bitmaps(
             for (size_t i = 0; i < n_samples; ++i) {
                 pcmf32[i] = static_cast<float>(pcm16[i]) / 32768.0f;
             }
+            ensure_audio_trailing_silence(pcmf32);
             mtmd_bitmap * ab = mtmd_bitmap_init_from_audio(pcmf32.size(), pcmf32.data());
             if (!ab) {
                 err_out = "audio_bitmap_init_failed";
@@ -2357,6 +2379,13 @@ static std::string build_hardware_profile_json_locked() {
         [](const ChatKvSegment & s) { return s.type == ChatSegmentType::PCM16; }) << ",";
     js << "\"chatPinnedThink\":" << (g_state.pinned_prefix_is_think ? "true" : "false") << ",";
     js << "\"chatSeq0IsChat\":" << (g_state.seq0_is_chat ? "true" : "false") << ",";
+    if (g_state.last_chat_decode_ms >= 0) {
+        js << "\"lastChatDecodeMs\":" << g_state.last_chat_decode_ms << ",";
+        js << "\"lastChatGeneratedTokens\":" << g_state.last_chat_generated_tokens << ",";
+    }
+    if (g_state.last_chat_cache_source_seq >= 0) {
+        js << "\"lastChatCacheSourceSeq\":" << g_state.last_chat_cache_source_seq << ",";
+    }
     if (g_state.last_chat_prefill_ms >= 0) {
         js << "\"lastChatPrefillMs\":" << g_state.last_chat_prefill_ms;
     } else {
@@ -2801,12 +2830,15 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteFromCa
 
     // Explicitly evaluate continuation prefix so `llama_get_logits_ith(ctx, -1)` & `h_nextn`
     // reflect token 0 of the reply rather than any prior FastQA probe!
+    const auto prefill_start = std::chrono::steady_clock::now();
     llama_pos gen_start_pos = base_pos;
     if (!eval_tokens_chunked(g_state.ctx, cont_toks, base_pos, true, gen_start_pos)) {
         g_state.cached_valid = false;
         return env->NewStringUTF("{\"ok\":false,\"error\":\"cont_eval_failed\"}");
     }
 
+    const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - prefill_start).count();
     int max_gen = std::max(1, std::min(512, static_cast<int>(jMaxTokens)));
     GenerationOutcome res = run_greedy_generation_locked(gen_start_pos, max_gen, jUseMtp == JNI_TRUE);
     g_state.cached_valid = false;
@@ -2824,6 +2856,9 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteFromCa
     js << "\"ok\":true,";
     js << "\"text\":\"" << json_escape(res.text) << "\",";
     js << "\"generatedTokens\":" << res.generated_tokens << ",";
+    js << "\"promptTokens\":" << gen_start_pos << ",";
+    js << "\"cachedPromptTokens\":" << base_pos << ",";
+    js << "\"prefillMs\":" << prefill_ms << ",";
     js << "\"decodeMs\":" << res.decode_ms << ",";
     js << "\"toksPerSec\":" << tbuf << ",";
     js << "\"firstTokenId\":" << res.first_token_id << ",";
@@ -2994,6 +3029,7 @@ static bool prepare_ordered_media(JNIEnv * env, jobjectArray payloads, size_t in
             const int bits = bytes[2*i] | (static_cast<int>(bytes[2*i + 1]) << 8);
             samples[i] = static_cast<float>(bits >= 32768 ? bits - 65536 : bits) / 32768.0f;
         }
+        ensure_audio_trailing_silence(samples);
         bitmap.reset(mtmd_bitmap_init_from_audio(samples.size(), samples.data()));
     }
     if (!bitmap) return false;
@@ -3281,10 +3317,12 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
     g_state.seq0_is_chat = true;
     g_state.last_chat_prompt_tokens = prompt_pos;
     g_state.last_chat_cached_tokens = cached_pos;
+    g_state.last_chat_cache_source_seq = cached_pos > 0 ? (use_live ? 0 : 1) : -1;
     g_state.last_chat_prefix_audio = prefix_audio;
     g_state.last_chat_reused_media = reused_media;
     g_state.last_chat_prefill_ms = prefill_ms;
     g_state.last_chat_decode_ms = result.decode_ms;
+    g_state.last_chat_generated_tokens = result.generated_tokens;
     LOGI(ORDERED_CHAT_LOG_PREFIX "LocalChatMMOrdered done: mode=%s imgs=%d audio=%d prefix_audio=%d reused_media=%d n_ctx=%d kv=%s prompt_pos=%d cached_pos=%d new_pos=%d pin_pos=%d(%s) prefill=%lldms decode=%lldms gen=%d tps=%.1f mtp=%d/%d",
          think ? "think" : "fast", static_cast<int>(media.size()) - audio, audio, prefix_audio, reused_media, max_ctx,
          g_state.kv_cache_type.c_str(), prompt_pos, cached_pos, prompt_pos - cached_pos, chat_end_pos(g_state.pinned_prefix_segments),
@@ -3327,6 +3365,8 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeClearChatKvCac
     g_state.last_chat_prefix_audio = 0;
     g_state.last_chat_prefill_ms = -1;
     g_state.last_chat_decode_ms = -1;
+    g_state.last_chat_generated_tokens = -1;
+    g_state.last_chat_cache_source_seq = -1;
 }
 
 static std::string complete_local_multimodal_locked(
@@ -3489,6 +3529,7 @@ static std::string complete_local_multimodal_locked(
     };
 
     size_t cached_tokens = 0;
+    bool restored_from_pin = false;
     llama_pos prefix_end_pos = 0;
     bool prefix_ok = (pin_len == 0);
 
@@ -3534,6 +3575,7 @@ static std::string complete_local_multimodal_locked(
                 g_state.seq0_shares_pinned_prefix = (common_seq1 == pinned_sz);
             }
             cached_tokens = common_seq1;
+            restored_from_pin = true;
             prefix_ok = true;
         }
     }
@@ -3645,10 +3687,12 @@ static std::string complete_local_multimodal_locked(
 
     g_state.last_chat_prompt_tokens = static_cast<int32_t>(new_n_past);
     g_state.last_chat_cached_tokens = static_cast<int32_t>(cached_tokens);
+    g_state.last_chat_cache_source_seq = cached_tokens > 0 ? (restored_from_pin ? 1 : 0) : -1;
     g_state.last_chat_prefix_audio = 0;
     g_state.last_chat_reused_media = 0;
     g_state.last_chat_prefill_ms = prefill_ms;
     g_state.last_chat_decode_ms = res.decode_ms;
+    g_state.last_chat_generated_tokens = res.generated_tokens;
 
     LOGI("LocalChatMM done: mode=%s imgs=%d audio=%d n_ctx=%d kv=%s prompt=%d cached=%zu new=%d pin=%zu(%s) prefill=%ldms decode=%ldms gen=%d tps=%.1f mtp=%d/%d",
          prompt_is_think ? "think" : "fast",
@@ -3825,6 +3869,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     }
 
     size_t cached_tokens = 0;
+    bool restored_from_pin = false;
     llama_pos pos = 0;
     bool prefill_ok = false;
 
@@ -3909,6 +3954,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
             }
             if (advance_ok && eval_slice(eval_from, n_toks, true, pos)) {
                 cached_tokens = common_seq1;
+                restored_from_pin = true;
                 prefill_ok = true;
             }
         }
@@ -3966,10 +4012,12 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
 
     g_state.last_chat_prompt_tokens = static_cast<int32_t>(n_toks);
     g_state.last_chat_cached_tokens = static_cast<int32_t>(cached_tokens);
+    g_state.last_chat_cache_source_seq = cached_tokens > 0 ? (restored_from_pin ? 1 : 0) : -1;
     g_state.last_chat_prefix_audio = 0;
     g_state.last_chat_reused_media = 0;
     g_state.last_chat_prefill_ms = prefill_ms;
     g_state.last_chat_decode_ms = res.decode_ms;
+    g_state.last_chat_generated_tokens = res.generated_tokens;
 
     LOGI("LocalChat done: mode=%s n_ctx=%d kv=%s prompt=%zu cached=%zu new=%zu pin=%zu(%s) prefill=%ldms decode=%ldms gen=%d tps=%.1f mtp=%d/%d",
          prompt_is_think ? "think" : "fast",

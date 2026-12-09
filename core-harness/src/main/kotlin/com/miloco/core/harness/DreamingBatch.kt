@@ -159,7 +159,7 @@ internal class DreamingBatch(memories: List<MemoryEntry>, val profile: Household
             复核本批待审 ID 之间及其与既有记忆的重合、跨日证据和矛盾。其余 ID 提供关联背景。
             瞬时设备状态、温湿度和闲聊列入 discardIds。保留一次性行程，按该条 createdDate 换算“明天/下周三/下月”等，content 写绝对日期 yyyy-MM-dd，expiresOnDate 写事件结束日期。长期习惯的 expiresOnDate 为 null。
             已有同义 CANDIDATE 或 CONFIRMED 用其 ID 作 targetMemoryId，否则为 null。sourceIds 必须抄录全部支撑这项事实的 WORKING/CANDIDATE ID。
-            新证据明确推翻旧偏好时，新事实单独成项，把旧 OBSERVED 的 ID 写入 supersedesIds。IMMUNE（人工接管禁令和住户明确交代）只读，绝不可用作目标、来源、替代或丢弃。保留私密性。
+            新证据明确推翻旧偏好时，新事实单独成项（targetMemoryId 必须为 null），把旧 OBSERVED 的 ID 写入 supersedesIds。IMMUNE（人工接管禁令和住户明确交代）只读，绝不可用作目标、来源、替代或丢弃。保留私密性。
             subjectName 仅选现有成员的原名，无法归属写 null。只有两天以上关于同一现有成员的证据才可建议画像。一个 ID 可支持归档中的多个不同事实。
             仅输出一个有效 JSON 对象。每个 WORKING ID 必须被整合或明确丢弃。按以下字段输出，空列表写 []，可空字段写 JSON null。
             {"consolidations":[{"targetMemoryId":null,"sourceIds":["证据ID"],"category":"GENERAL","roomId":null,"subjectName":null,"content":"客观中文表述","expiresOnDate":null,"supersedesIds":[]}],"discardIds":[],"profileSuggestions":[{"memberName":"现有姓名","suggestedTrait":"40字内的偏好建议","evidenceSummary":"跨天证据简述","sourceMemoryIds":["证据ID"]}],"narrative":"给主人的一两句中文整理小结"}
@@ -183,6 +183,7 @@ internal class DreamingChanges(
     val targets = mutableSetOf<String>()
     val promoted = linkedSetOf<String>()
     val superseded = linkedSetOf<String>()
+    private val discarded = linkedSetOf<String>()
     val suggestions = mutableListOf<DreamingProfileSuggestion>()
 
     private fun unchanged(id: String): MemoryEntry? =
@@ -193,7 +194,10 @@ internal class DreamingChanges(
             for (item in plan.consolidations) merge(item)
             for (id in plan.discardIds.distinct()) {
                 val entry = unchanged(id) ?: continue
-                if (id in batch.workingIds && !entry.immune && consumed.add(id)) deletes.add(id)
+                if (id in batch.workingIds && !entry.immune && consumed.add(id)) {
+                    deletes.add(id)
+                    discarded.add(id)
+                }
             }
             for (id in batch.reviewedIds) {
                 val entry = unchanged(id) ?: continue
@@ -295,7 +299,10 @@ internal class DreamingChanges(
     private fun suggestion(hint: DreamingPlan.ProfileHint): DreamingProfileSuggestion? {
         val member = profile.members.singleOrNull { it.name == hint.memberName.trim() } ?: return null
         if (batch.profile.members.none { it.name == member.name && it.id == member.id }) return null
-        val evidence = hint.sourceMemoryIds.distinct().map { unchanged(it) ?: return null }
+        val evidence = hint.sourceMemoryIds.distinct().map { id ->
+            if (id in superseded || id in discarded) return null
+            unchanged(id) ?: return null
+        }
         if (evidence.any { it.subjectName != null && it.subjectName != member.name }) return null
         val days = evidence.flatMap { it.days(zone) }.distinct().size
         val trait = hint.suggestedTrait.trim().take(40)
@@ -384,6 +391,7 @@ internal class DreamingRun(rows: List<MemoryEntry>, private val profile: Househo
     val merged = mutableSetOf<String>()
     val promoted = linkedSetOf<String>()
     val superseded = linkedSetOf<String>()
+    private val discarded = linkedSetOf<String>()
     val suggestions = mutableListOf<DreamingProfileSuggestion>()
 
     fun apply(batch: DreamingBatch, plan: DreamingPlan?, promote: Boolean = false) {

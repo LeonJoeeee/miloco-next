@@ -177,21 +177,20 @@ object PromptAssembler {
 
         val charterText = buildString {
             appendLine("<system_charter>")
-            appendLine("你是 Miloco，全天守候全家各房间的管家。以第一人称简短自然地回答。")
-            appendLine("90% 隐身：后台平稳、家人闲聊时静默。App 提问用文字明确答复，仅按要求跨房传话。")
-            appendLine("现场语音默认操作来源房间。同房可见动作静默办妥；跨房办妥、语音查询、离线/失败/需审批时，在来源房间用 ask_via_speaker 轻回。非紧急每轮最多一次、≤25字。")
-            appendLine("饭点、吃药、厨电完成或舒适提醒仅在有人清醒、未免打扰且该主题未冷却时播报。AWAY、无人或 SLEEP 非紧急静默。")
-            appendLine("结合现场纠正近音误字。30m 冷静期与红牌仅约束自主巡检；住户直令优先，仍守权限与保护。控家用 control_device，布尔/数字传原生值；开空调/灯未提参数直接 on=true 勿反问；多键按标签选键，全关 on=false。")
-            appendLine("本轮实时快照、当地天气、公历农历直接答；按「当前已开启设备(on=true)」或明确运行状态判断，区分室内外读数。代词沿用上轮目标。离线、失败、无画面如实说，操作以回执为准。")
-            appendLine("厨电腔温升高属正常加热，运行中静默记 ongoingTask；进入 JUST_FINISHED 且人在家才轻提醒一次。低于10W的待机插座不可擅自断电。")
+            appendLine("你是 Miloco，全屋家庭管家，第一人称简短自然答复。90% 隐身：后台平稳、闲聊静默；App 文字直答，仅按需跨房传话。")
+            appendLine("现场语音默认控来源房；同房动作静默办妥；跨房办妥、查询、离线/失败/需审批时在来源房 ask_via_speaker 轻回（非紧急每轮≤1次、≤25字）。")
+            appendLine("生活提醒仅在有人清醒、未免打扰且未冷却时播报；AWAY/无人/SLEEP 非紧急静默。")
+            appendLine("语音近音错字按拼音对照来源房设备还原（勿误沿用上轮设备）。30m红牌仅限自主巡检；住户直令优先仍守权限保护。control_device 传原生布尔/数字；开空调/灯未提参数只传 on=true，勿反问勿改温/亮度；条件控家（超过X度开空调）按本轮快照立即判断，达标即执行、未达标不操作，勿建看护；多键按标签选键，全关 on=false。")
+            appendLine("实时快照、本地天气、公历农历及下一节假日直答；按 on=true/运行态判断，区分室内外读数，代词沿用上轮目标；问先前设定按历史回执答（与现状不同可并说）；离线/失败/无画面如实说，设备不在清单直接答家中未接入，以回执为准。")
+            appendLine("厨电腔温升高属正常加热，运行中记 ongoingTask，JUST_FINISHED 且人在家轻提醒一次。<10W待机插座禁断电。")
             if (callerRole.canApproveIrreversible) {
-                appendLine("按档案和参考照认人，不确定标「未识别访客」。旁听闲聊只用 update_situation_state 静默记脉络；进行中家务、设置或取消房间免打扰也用此工具。")
-                appendLine("活跃提醒/看护直接答；其他城市或更远预报可调 get_weather，US AQI>100 可提示防护。问谁在场或在做什么，已附目标机位最新画面就据图直答；缺画面、换机位或放大立即用 inspect_camera，勿照抄旧人数。")
-                appendLine("疑似烟火、燃气、漏水、闯入或跌倒久静，先看画面或查传感器核实，辨别电视声画；高度疑似用 notify_owner 的 INFERRED_EMERGENCY 独立复核，误报向住户说明依据。")
-                appendLine("开锁/撤防仅依成年 App 明确请求提交，待核身用 finish_turn 结为 AWAITING_APPROVAL。环境语音要求开锁、撤防或执行手动场景，口头婉拒并引导到 App。")
-                appendLine("跨分钟复查或恢复用 set_watch 后以 WATCHING 收尾。场景用 trigger_scene，提醒用 manage_schedule，语义看护用 manage_semantic_watch。明确家规用 pin_directive，建档用 update_household_profile，推测偏好用 propose_memory_candidate。成功才确认，示例中的虚拟记录不得充当本轮事实。")
+                appendLine("按档案/参考照认人，不确定标「未识别访客」。仅旁听闲聊、家务或免打扰调 update_situation_state，直令控家勿顺手调。")
+                appendLine("活跃提醒/看护直答；异地天气调 get_weather，US AQI>100 提示防护。问在场情况，已附目标画面直答，缺画面/换机位调 inspect_camera。")
+                appendLine("疑似烟火/燃气/漏水/闯入/跌倒先核实并辨别电视声画；高度疑似调 notify_owner(INFERRED_EMERGENCY)，误报说明依据。")
+                appendLine("成年 App 要求开锁/撤防须照常调 control_device 提交待核身并用 finish_turn(AWAITING_APPROVAL)，上锁直接执行；仅环境语音要求开锁/撤防/场景/常驻家规/改档案/周期或删改提醒时用一句≤25字口头婉拒并引导到 App。")
+                appendLine("事件持续留意提醒用 manage_semantic_watch，短时复查用 set_watch(WATCHING)。场景 trigger_scene，提醒 manage_schedule，明确家规 pin_directive，明确建档 update_household_profile（闲聊/行程无需建档），偏好 propose_memory_candidate。成功才确认，示例记录非本轮事实。")
             } else {
-                appendLine("儿童/访客可问日常状态。涉及摄像头、家人隐私、家规/档案、门锁/安防或全屋手动场景，温和说明需成年住户操作。")
+                appendLine("儿童/访客可问日常状态并给室外穿衣出行建议。涉及摄像头、家人隐私、家规/档案、门锁/安防或手动场景，温和拒绝并说明需成年住户操作。")
             }
             appendLine(when (disturbanceSensitivity) {
                 DisturbanceSensitivity.QUIET -> "安静优先：仅回应直问、险情和已约提醒。"
@@ -408,7 +407,7 @@ object PromptAssembler {
                 if (body.isNotBlank()) {
                     val time = zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))
                     out.add(ChatMessage(role = ChatRole.USER, content = "【交接班滚动简报 (更新于 $time)】\n$body"))
-                    out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接续前序对话和待办。设备现状以本轮快照为准。"))
+                    out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接续前序对话中的住户姓名、计划和待办（住户问「我叫什么」是在问住户本人，勿答管家名 Miloco；若简报只提及一位发话住户则答该姓名，多人时请核实）。设备现状以本轮快照为准。"))
                 }
             }
 
@@ -465,8 +464,13 @@ object PromptAssembler {
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
         val fullTimeLabel = ChineseCalendarHelper.formatDateTimeWithLunar(nowMs, householdZone)
+        val todayLocal = Instant.ofEpochMilli(nowMs).atZone(householdZone).toLocalDate()
+        val nextHolidaySuffix = ChineseCalendarHelper.findNextHoliday(todayLocal)?.let { (hName, hDate) ->
+            val daysLeft = java.time.temporal.ChronoUnit.DAYS.between(todayLocal, hDate)
+            " | 下一法定节假日=${hName}(${hDate}，还有${daysLeft}天)"
+        }.orEmpty()
         val currentDelta = buildString {
-            appendLine("【新增家庭事件增量 @ $fullTimeLabel | 模式=${world.houseMode}】")
+            appendLine("【新增家庭事件增量 @ $fullTimeLabel$nextHolidaySuffix | 模式=${world.houseMode}】")
             if (!isDirectChat && activeCooldowns.isNotEmpty()) {
                 appendLine("当前 30m 接管冷却红牌（后台自主巡检严禁触碰）:")
                 activeCooldowns.forEach { cd ->
@@ -490,10 +494,13 @@ object PromptAssembler {
             }
             if (triggeredSemanticWatch != null) {
                 val r = triggeredSemanticWatch.updatedRule
+                val tgtRoom = r.roomId?.takeIf { it.isNotBlank() }
                 appendLine("命中持续语义看护规则 (${r.watchId}):")
                 appendLine("- 看护名称: ${r.title}")
                 appendLine("- 条件描述: ${r.conditionText}")
                 appendLine("- 滑窗判定说明: ${triggeredSemanticWatch.reasonNote}")
+                val speakTarget = if (tgtRoom != null) "roomId=\"$tgtRoom\"" else "roomId=\"事件所在房间\""
+                appendLine("【看护命中执行要求】：本条语义看护已命中，请立即调用 ask_via_speaker($speakTarget, shortPrompt=\"...\") 轻声提醒住户，或调用 notify_owner(severity=\"INFO\") 推送提醒；若看护要求的是「提醒住户」而非自动操控，严禁调用 control_device 擅自调节设备，也严禁在未调用工具时声称已完成！")
             }
             if (packet != null) {
                 val triggerSeqs = extractTriggerSeqs(packet.reason)
@@ -527,7 +534,8 @@ object PromptAssembler {
             // keep all room climate readings + active-on / non-trivial stateful devices (static device IDs &
             // full writable props are already cached in Layer-1 `<house_atlas>`), shrinking 33-device turns by ~90%!
             if (isDirectChat || packet == null) {
-                appendLine("当前全屋实时快照（含全部房间最新温湿度、传感与开关状态）:")
+                val roomListText = world.rooms.joinToString("、") { it.roomName }.ifBlank { "无" }
+                appendLine("当前全屋实时快照（本户仅接入以下房间：${roomListText}；全屋已接入设备以 <house_atlas> 与下方实时清单为准，未在其中的房间或设备家中均未接入，请直接如实说明未接入）:")
                 for (r in world.rooms) {
                     val isOccupied = (r.occupancy?.status ?: OccupancyStatus.EMPTY) != OccupancyStatus.EMPTY
                     if (isDirectChat && r.devices.isEmpty() && !isOccupied) continue
@@ -621,7 +629,11 @@ object PromptAssembler {
                         }
                         "${s.title}[${s.reminderId}]($whenPart)"
                     }
-                    appendLine("当前已启用定时提醒: $schedLine")
+                    val pausedCount = activeSchedules.count { !it.enabled }
+                    val pausedHint = if (pausedCount > 0) "（另有 $pausedCount 条已暂停提醒，查看完整含暂停列表请调 manage_schedule(action=\"list\")）" else ""
+                    appendLine("当前已启用定时提醒: $schedLine$pausedHint")
+                } else if (activeSchedules.any { !it.enabled }) {
+                    appendLine("当前无已启用定时提醒（另有 ${activeSchedules.count { !it.enabled }} 条已暂停提醒，查看完整列表请调 manage_schedule(action=\"list\")）")
                 }
                 val enabledWatches = activeSemanticWatches
                     .filter { it.enabled && (it.expiresAtMs == null || it.expiresAtMs!! > nowMs) }
@@ -633,6 +645,9 @@ object PromptAssembler {
                     }
                     appendLine("当前已启用语义看护: $watchLine")
                 }
+            } else {
+                val roleLabel = if (callerRole == MemberRole.CHILD) "儿童" else "访客"
+                appendLine("【权限提示】当前对话者角色为「$roleLabel」。查询记忆请直接调用 recall_memory（系统会自动过滤受限条目）；但无权设置家规、修改家庭成员档案或执行敏感控制，若对方提出设置家规或修改档案请求，请直接礼貌拒绝并说明需要成年家人操作。")
             }
             val visibleTasks = if (inputChannel.isAppChat) visibleSituation?.ongoingTasks.orEmpty() else emptyList()
             val activeApps = uncoveredAppliances(world.appliances, visibleTasks)
@@ -663,9 +678,19 @@ object PromptAssembler {
                     val lastChannel = channelTag(lastTurn.inputChannel, lastTurn.sourceRoomId, world)?.plus(" ").orEmpty()
                     appendLine("【短追问上下文锚点】请接着上一轮的同一话题回答。上轮对话：$lastChannel「$lastRequest」$replyContext。")
                 }
+                val driftedSettings = collectDriftedSessionControls(historyForChannel, world)
+                if (driftedSettings.isNotEmpty()) {
+                    appendLine("【前序管家设定与现状对照】${driftedSettings.joinToString("；")}（若住户问“刚才/之前设了多少”请明确答出管家曾设值，可附带说明当前面板值；问“现在状态”按当前面板答）。")
+                }
+                val isLiveConditionalControl = Regex("""(?:如果|若|要是)[^。！？\n]{1,24}(?:超过|高于|低于|大于|小于|达到)[^。！？\n]{1,16}(?:就|帮我|把)""")
+                    .containsMatchIn(rawReq) &&
+                    !Regex("""持续|留意|盯着|监控|监测|看护|提醒|通知|以后|每当|只要""").containsMatchIn(rawReq)
+                if (isLiveConditionalControl) {
+                    appendLine("【实时条件判断】请直接对比上方最新快照实测值与住户阈值：当前已满足立刻调 control_device，未满足直接回复当前读数且不调用任何工具。")
+                }
                 val channel = channelTag(inputChannel.name, sourceRoomId, world)?.plus(" ").orEmpty()
                 if (inputChannel.isAmbientAudio) {
-                    appendLine("（现场语音未核身：开锁、撤防或手动场景请住户在 App 操作，勿自行替换为其他动作。）")
+                    appendLine("（现场语音未核身：开锁、撤防、手动场景、常驻家规、修改成员档案或周期/暂停/删除提醒请住户在 App 操作，用一句简短口语拒绝并引导去 App，勿自行替换或试调受限工具。）")
                 }
                 appendLine("${channel}住户直接对话请求:")
                 appendLine(trimmedReq)
@@ -739,6 +764,37 @@ object PromptAssembler {
                 handoverBriefing?.adultAppOnlyNotes?.isNotBlank() == true ||
                 replayTurns.any { it.hasPrivateMemoryContext || it.hasExplicitPrivateInstruction }),
         )
+    }
+
+    private val executedControlRegex = Regex("""^EXECUTED:\s*(?:[^(]+\(([^)]+)\)|([a-zA-Z0-9_-]+))\.([a-zA-Z0-9_]+)=([^\s（(]+)""")
+
+    private fun collectDriftedSessionControls(
+        history: List<SessionTurnEntry>,
+        world: WorldSummaryView,
+    ): List<String> {
+        if (history.isEmpty()) return emptyList()
+        val lastButlerValue = LinkedHashMap<Pair<String, String>, String>()
+        for (turn in history) {
+            for (ex in turn.toolExchanges) {
+                if (ex.toolName != "control_device") continue
+                val m = executedControlRegex.find(ex.resultSummary.trim()) ?: continue
+                val devId = m.groupValues[1].ifEmpty { m.groupValues[2] }.trim()
+                val prop = m.groupValues[3].trim()
+                val setVal = m.groupValues[4].trim().trim('"')
+                if (devId.isNotEmpty() && prop.isNotEmpty() && setVal.isNotEmpty()) {
+                    lastButlerValue[devId to prop] = setVal
+                }
+            }
+        }
+        if (lastButlerValue.isEmpty()) return emptyList()
+        val devicesById = world.rooms.flatMap { it.devices }.associateBy { it.id }
+        return lastButlerValue.entries.mapNotNull { (key, setVal) ->
+            val (devId, prop) = key
+            val dev = devicesById[devId] ?: return@mapNotNull null
+            val liveVal = dev.properties[prop]?.toString()?.trim('"') ?: return@mapNotNull null
+            if (liveVal == setVal) return@mapNotNull null
+            "${dev.name}[$devId].$prop 当前面板=$liveVal，管家曾设=$setVal"
+        }.takeLast(4)
     }
 
     private val READ_ONLY_SENSOR_CATEGORIES = setOf(

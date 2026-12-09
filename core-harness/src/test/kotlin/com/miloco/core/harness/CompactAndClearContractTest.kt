@@ -509,4 +509,41 @@ class CompactAndClearContractTest {
             }
         }
     }
+
+    @Test
+    fun compactAcceptsStructuredArchiveHighlightObjectsAndPreservesFutureDeviceCommitments() = runTest {
+        MilocoStore.openInMemory().use { store ->
+            val engine = MilocoEngine.createWithMock(store)
+            val backend = Backend {
+                """
+                {
+                  "publicSessionSummary": "住户林默下周三飞成都出差。",
+                  "publicOpenCommitments": ["明晚提醒我关闭客卧的空调"],
+                  "adultAppOnlyNotes": "",
+                  "archiveHighlights": [
+                    {"time": "12-10 07:22:12", "event": "林默行程记录", "detail": "下周三需飞往成都出差"}
+                  ]
+                }
+                """.trimIndent()
+            }
+            val harness = ButlerHarness(engine, backend)
+            store.appendSessionTurn(
+                "trip",
+                now,
+                20,
+                "住户对话: 我叫林默，下周三飞成都出差，明晚提醒我关闭客卧的空调",
+                "好的，已记下。",
+                inputChannel = "TEXT_CHAT",
+            )
+            val result = harness.askButler("/compact 0", nowMs = now + 5)
+            assertEquals(TurnDecision.ACTED, result.decision)
+            assertTrue("LLM 语义压缩" in result.auditSummary, result.auditSummary)
+            val briefing = assertNotNull(store.getHandoverBriefing())
+            assertTrue(briefing.compactedByLlm)
+            assertTrue("林默" in briefing.publicSessionSummary && "成都" in briefing.publicSessionSummary, briefing.publicSessionSummary)
+            assertTrue("明晚提醒我关闭客卧的空调" in briefing.publicOpenCommitments, briefing.publicOpenCommitments)
+            val archives = store.listMemories(nowMs = now + 5).filter { it.category == MemoryCategory.EPISODE_ARCHIVE }
+            assertTrue(archives.any { "林默行程记录：下周三需飞往成都出差" in it.content }, archives.toString())
+        }
+    }
 }

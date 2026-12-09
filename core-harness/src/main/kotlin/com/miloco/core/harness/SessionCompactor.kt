@@ -29,9 +29,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
 /** Accept a fenced object or a preamble. Braces and escaped quotes inside strings are ordinary data. */
@@ -388,10 +392,66 @@ object SessionCompactor {
         }
     }
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+        isLenient = true
+    }
 
-    private fun parseDigest(raw: String): Digest? =
-        firstJsonObject(raw)?.let { json.decodeFromString(Digest.serializer(), it) }
+    private val digestKeys = setOf("publicSessionSummary", "publicOpenCommitments", "adultAppOnlyNotes", "archiveHighlights")
+    private val highlightMetaKeys = setOf("time", "timestamp", "createdAt", "createdAtMs", "date", "turnSeq")
+
+    private fun parseDigest(raw: String): Digest? {
+        firstJsonObject(raw)?.let(::decodeFlexibleDigest)?.let { return it }
+        val repairedRaw = raw.replace("\\\"", "\"")
+        val repairedObj = firstJsonObject(repairedRaw) ?: return null
+        return decodeFlexibleDigest(repairedObj)
+    }
+
+    private fun decodeFlexibleDigest(candidate: String): Digest? {
+        runCatching { json.decodeFromString(Digest.serializer(), candidate) }.getOrNull()?.let { return it }
+        val obj = runCatching { json.parseToJsonElement(candidate) as? JsonObject }.getOrNull() ?: return null
+        if (obj.keys.none { it in digestKeys }) return null
+        return Digest(
+            publicSessionSummary = jsonElementToText(obj["publicSessionSummary"]),
+            publicOpenCommitments = jsonElementToText(obj["publicOpenCommitments"]),
+            adultAppOnlyNotes = jsonElementToText(obj["adultAppOnlyNotes"]),
+            archiveHighlights = jsonElementToStringList(obj["archiveHighlights"]),
+        )
+    }
+
+    private fun jsonElementToText(element: JsonElement?): String = when (element) {
+        null, is JsonNull -> ""
+        is JsonPrimitive -> element.contentOrNull.orEmpty().trim()
+        is JsonArray -> element.mapNotNull(::jsonItemToLine).filter(String::isNotBlank).joinToString("\n")
+        is JsonObject -> jsonObjectToLine(element)
+    }
+
+    private fun jsonElementToStringList(element: JsonElement?): List<String> = when (element) {
+        null, is JsonNull -> emptyList()
+        is JsonPrimitive -> element.contentOrNull?.trim()?.takeIf(String::isNotBlank)?.let(::listOf).orEmpty()
+        is JsonArray -> element.mapNotNull(::jsonItemToLine).filter(String::isNotBlank)
+        is JsonObject -> listOfNotNull(jsonObjectToLine(element).takeIf(String::isNotBlank))
+    }
+
+    private fun jsonItemToLine(element: JsonElement): String? = when (element) {
+        is JsonNull -> null
+        is JsonPrimitive -> element.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+        is JsonObject -> jsonObjectToLine(element).takeIf(String::isNotBlank)
+        is JsonArray -> element.mapNotNull(::jsonItemToLine).filter(String::isNotBlank).joinToString("；").takeIf(String::isNotBlank)
+    }
+
+    private fun jsonObjectToLine(obj: JsonObject): String {
+        val substantive = obj.entries.filterNot { it.key in highlightMetaKeys }
+        val entries = substantive.ifEmpty { obj.entries.toList() }
+        val parts = entries.mapNotNull { (_, value) -> jsonItemToLine(value) }.distinct()
+        return when (parts.size) {
+            0 -> ""
+            1 -> parts[0]
+            2 -> "${parts[0]}：${parts[1]}"
+            else -> parts.joinToString("；")
+        }
+    }
 
     private fun HandoverBriefing.toDigest(): Digest {
         val structured = compactedByLlm || compactedTurnCount > 0 || publicSessionSummary.isNotBlank() ||
@@ -410,6 +470,8 @@ object SessionCompactor {
         """室内温度|室内湿度|室内温湿度|室外天气|当前天气|天气预报|""" +
             """\b(?:on|temperature|humidity|switch_\w+|target_temp)\s*[:=]|-?\d+(?:\.\d+)?\s*(?:℃|°\s*[CF]|摄氏度|度|%|％)|""" +
             """(?:灯|空调|插座|家电|设备|风扇|电视|窗帘|热水器).{0,12}(?:打开|开启|关闭|开着|关着|亮着|熄灭|运行中|正在运行|(?:是|为)[开关亮灭]|已开|已关)|""" +
+            """(?:打开|开启|关闭|关掉).{0,10}(?:主灯|台灯|射灯|灯带|灯|空调|插座|家电|风扇|电视|窗帘|热水器)|""" +
+            """(?:询问|问了|查询).{0,12}(?:温度|湿度|室温|天气|气温|空气质量)|""" +
             """(?:今天|目前|现在|室外|天气).{0,8}(?:晴|降雨|多云|有雨|阴天|下雪)|\b(?:light|AC|thermostat|fan)s?\s+(?:is|are|remains?)\s+(?:on|off)\b""",
         RegexOption.IGNORE_CASE,
     )
@@ -432,7 +494,7 @@ object SessionCompactor {
     private val clauseBoundary = Regex("""(?<=[。！？!?；;，,])|(?=顺便|另外|同时|并且|并(?:要求|询问|把|将|请|打开|关闭))""")
     private val timelineEntry = Regex("""^- \[[^\]]+\]\s*(.+)""")
     private val emptyValues = setOf("无", "暂无", "好", "好的", "收到", "已收到", "明白", "嗯", "谢谢", "ok")
-    private val handledDevice = Regex("""已(?:经)?(?:帮您|帮你|帮住户|按要求|应要求)?(?:打开|关闭|开启|关掉)([^，,。；;！？!?\n]{0,18}(?:主灯|灯|空调|插座|风扇|电视|窗帘|热水器))""")
+    private val handledDevice = Regex("""已(?:经)?(?:帮您|帮你|帮住户|按要求|应要求|提前|顺手|先|随后|刚刚?)?(?:帮您|帮你|按要求|应要求|提前|顺手|先)?(?:打开|关闭|开启|关掉)([^，,。；;！？!?\n]{0,18}(?:主灯|灯|空调|插座|风扇|电视|窗帘|热水器))""")
 
     private fun isPrivate(text: String) = containsAppApprovalGuidance(text) ||
         containsExplicitPrivateInstruction(text) || approvalSubject.containsMatchIn(text)
@@ -465,18 +527,25 @@ object SessionCompactor {
         if (!turn.containsLiveObservation(request.orEmpty())) turn.assistantSummaryText.takeIf(String::isNotBlank)?.let(::add)
     }
 
-    private fun durableClauses(text: String): List<String> = text.lines()
-        .filterNot(snapshotLine::containsMatchIn)
-        .flatMap { line -> line.split(clauseBoundary) }
-        .map { clause ->
-            // Preserve the historical success while leaving the state of the device to the live snapshot.
-            handledDevice.replace(clause.trim()) { match -> "已按要求操作${match.groupValues[1]}" }
-        }
-        .filter {
-            it.isNotBlank() && it.trimEnd('。', '！', '!', '.').lowercase() !in emptyValues &&
-                ((!telemetry.containsMatchIn(it) && !physicalObservation.containsMatchIn(it)) ||
-                    (preference.containsMatchIn(it) && !liveReading.containsMatchIn(it)))
-        }
+    private fun durableClauses(text: String): List<String> {
+        val kept = text.lines()
+            .filterNot(snapshotLine::containsMatchIn)
+            .flatMap { line -> line.split(clauseBoundary) }
+            .map { clause ->
+                // Preserve the historical success while leaving the state of the device to the live snapshot.
+                handledDevice.replace(clause.trim()) { match -> "已按要求操作${match.groupValues[1]}" }
+            }
+            .filter {
+                it.isNotBlank() && it.trimEnd('。', '！', '!', '.', '，', ',', '；', ';', '、').lowercase() !in emptyValues &&
+                    ((!telemetry.containsMatchIn(it) && !physicalObservation.containsMatchIn(it)) ||
+                        ((preference.containsMatchIn(it) || (openCommitment.containsMatchIn(it) && !completedCommitment.containsMatchIn(it))) && !liveReading.containsMatchIn(it)))
+            }
+        if (kept.isEmpty()) return emptyList()
+        val last = kept.last()
+        val trimmedLast = last.trimEnd('，', ',', '；', ';', '、')
+        val normalizedLast = if (trimmedLast.length < last.length && trimmedLast.isNotEmpty()) "$trimmedLast。" else last
+        return kept.dropLast(1) + normalizedLast
+    }
 
     private fun Digest.cleaned(knownPrivate: List<String> = emptyList()): Digest {
         val privateNotes = adultAppOnlyNotes.trim().takeUnless { it == "无" || it == "暂无" }.orEmpty()

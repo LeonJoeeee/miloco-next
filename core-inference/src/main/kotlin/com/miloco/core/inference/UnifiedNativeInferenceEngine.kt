@@ -54,6 +54,9 @@ data class CachedCompletionResult(
     val usedMtp: Boolean = false,
     val mtpDrafted: Int = 0,
     val mtpAccepted: Int = 0,
+    val promptTokens: Int? = null,
+    val cachedPromptTokens: Int? = null,
+    val prefillMs: Long? = null,
 )
 
 @Serializable
@@ -719,7 +722,7 @@ class UnifiedLocalChatBackend(
         val modelTag = hwAfter.loadedButlerModelFile ?: hwAfter.loadedJevModelFile ?: backendName
         val realPromptTokens = hwAfter.lastChatPromptTokens?.takeIf { it > 0 } ?: (formattedPrompt.length / 3)
         val realCachedTokens = hwAfter.lastChatCachedTokens?.coerceIn(0, realPromptTokens) ?: 0
-        val compTokens = (raw.length / 3).coerceAtLeast(1)
+        val compTokens = hwAfter.lastChatGeneratedTokens ?: (raw.length / 3).coerceAtLeast(1)
         return com.miloco.core.domain.ChatCompletionResponse(
             modelUsed = "local:$modelTag",
             content = cleanedContent,

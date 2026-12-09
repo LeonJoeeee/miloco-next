@@ -86,24 +86,30 @@ class Slice1PromptAndFewShotTest {
                 assertTrue(group.first().content.startsWith(marker))
                 assertEquals(ChatRole.ASSISTANT, group.last().role)
                 assertTrue(group.last().toolCalls.isEmpty())
-                for ((callMessage, receipt) in group.drop(1).dropLast(1).chunked(2)) {
+                val middle = group.drop(1).dropLast(1)
+                var idx = 0
+                while (idx < middle.size) {
+                    val callMessage = middle[idx++]
                     assertEquals(ChatRole.ASSISTANT, callMessage.role)
                     assertEquals("", callMessage.content)
-                    val call = callMessage.toolCalls.single()
-                    assertTrue(usedCallIds.add(call.id), "duplicate call ID ${call.id}")
-                    assertEquals(ChatRole.TOOL, receipt.role)
-                    assertEquals(call.id, receipt.toolCallId)
-                    assertEquals(call.name, receipt.toolName)
-                    assertTrue(receipt.content.isNotBlank())
-                    val args = Json.parseToJsonElement(call.argumentsJson).jsonObject
-                    val schema = schemas.getValue(call.name).parametersSchema
-                    assertTrue(args.keys.all { it in schema.getValue("properties").jsonObject })
-                    assertTrue(schema["required"]?.jsonArray.orEmpty().all { it.jsonPrimitive.content in args })
-                    for ((key, value) in args) {
-                        if (key.endsWith("Id")) assertTrue(value.jsonPrimitive.content.startsWith("demo_"))
+                    assertTrue(callMessage.toolCalls.isNotEmpty())
+                    for (call in callMessage.toolCalls) {
+                        val receipt = middle[idx++]
+                        assertTrue(usedCallIds.add(call.id), "duplicate call ID ${call.id}")
+                        assertEquals(ChatRole.TOOL, receipt.role)
+                        assertEquals(call.id, receipt.toolCallId)
+                        assertEquals(call.name, receipt.toolName)
+                        assertTrue(receipt.content.isNotBlank())
+                        val args = Json.parseToJsonElement(call.argumentsJson).jsonObject
+                        val schema = schemas.getValue(call.name).parametersSchema
+                        assertTrue(args.keys.all { it in schema.getValue("properties").jsonObject })
+                        assertTrue(schema["required"]?.jsonArray.orEmpty().all { it.jsonPrimitive.content in args })
+                        for ((key, value) in args) {
+                            if (key.endsWith("Id")) assertTrue(value.jsonPrimitive.content.startsWith("demo_"))
+                        }
+                        if (call.name == "control_device") assertFalse(args.getValue("value").jsonPrimitive.isString)
+                        if (call.name == "ask_via_speaker") assertTrue(args.getValue("shortPrompt").jsonPrimitive.content.length <= 25)
                     }
-                    if (call.name == "control_device") assertFalse(args.getValue("value").jsonPrimitive.isString)
-                    if (call.name == "ask_via_speaker") assertTrue(args.getValue("shortPrompt").jsonPrimitive.content.length <= 25)
                 }
             }
             val toolNames = groups.map { group -> group.flatMap { it.toolCalls }.map { it.name } }
@@ -122,7 +128,7 @@ class Slice1PromptAndFewShotTest {
             assertEquals(listOf("update_situation_state"), toolNames[10])
             assertEquals(1, toolNames[11].count { it == "ask_via_speaker" })
             assertEquals(listOf("control_device", "manage_schedule"), toolNames[12])
-            assertEquals(listOf("control_device", "set_watch", "finish_turn"), toolNames[13])
+            assertEquals(listOf("control_device", "manage_semantic_watch"), toolNames[13])
             assertEquals(listOf("control_device", "finish_turn"), toolNames[14])
             assertEquals(listOf("inspect_camera", "notify_owner", "pin_directive"), toolNames[15])
             val ambient = assemble(world, MemberRole.MEMBER, ButlerInputChannel.AMBIENT_AUDIO, history = emptyList())

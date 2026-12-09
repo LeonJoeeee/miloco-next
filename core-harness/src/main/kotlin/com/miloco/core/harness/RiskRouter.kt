@@ -137,11 +137,12 @@ class RiskRouter(
         title: String,
         body: String,
         nowMs: Long = System.currentTimeMillis(),
+        category: EmergencyCategory = EmergencyCategory.FIRE_OR_SMOKE,
     ): EmergencyRecord {
         val initial = EmergencyRecord(
             emergencyId = "emg_hw_${UUID.randomUUID().toString().take(8)}",
             roomId = roomId,
-            category = EmergencyCategory.FIRE_OR_SMOKE,
+            category = category,
             title = title,
             body = body,
             createdAtMs = nowMs,

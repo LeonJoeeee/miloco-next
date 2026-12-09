@@ -167,6 +167,10 @@ data class NativeHardwareProfile(
     val chatPinnedAudio: Int = 0,
     val chatPinnedThink: Boolean = false,
     val chatSeq0IsChat: Boolean = false,
+    val lastChatDecodeMs: Long? = null,
+    val lastChatGeneratedTokens: Int? = null,
+    /** Source of a positive native prefix hit. 0 is the live chat and 1 is the pinned prefix. */
+    val lastChatCacheSourceSeq: Int? = null,
 )
 
 /**

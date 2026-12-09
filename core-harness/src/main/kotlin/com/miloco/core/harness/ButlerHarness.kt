@@ -604,6 +604,7 @@ class ButlerHarness(
                 title = "物理硬安防传感器快轨告警 (${event.roomId ?: "全屋"})",
                 body = event.summary,
                 nowMs = nowMs,
+                category = classifyHardwareAlarmCategory(event, event.summary),
             )
         }
     }
@@ -1539,11 +1540,13 @@ class ButlerHarness(
         when (trace.route) {
             DecisionRoute.HARD_SAFETY_FAST_TRACK -> {
                 val alarmEv = bundle.events.lastOrNull { it.salience == Salience.SAFETY_ALERT }
+                val alarmBody = alarmEv?.summary ?: bundle.renderedContextText.take(240)
                 riskRouter.triggerHardwareFastTrack(
                     roomId = alarmEv?.roomId ?: roomId,
                     title = "物理硬安防传感器快轨告警 (${alarmEv?.roomId ?: roomId})",
-                    body = alarmEv?.summary ?: bundle.renderedContextText.take(240),
+                    body = alarmBody,
                     nowMs = nowMs,
+                    category = classifyHardwareAlarmCategory(alarmEv, alarmBody),
                 )
                 engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.SafetyAlert(listOf(bundle.toSeq)), nowMs)
                 return FastQaDispatchPlan.Done(trace)
@@ -2637,12 +2640,18 @@ class ButlerHarness(
         } else {
             null
         }
+        val ambiguousTranscriptCommand = isLocalBackend &&
+            inputChannel.isAmbientAudio &&
+            audioAttachment == null &&
+            !directUserRequest.isNullOrBlank() &&
+            isAmbiguousAsrControlTranscript(directUserRequest, world)
         val effectiveReasoningEffort = when {
             priority == TurnPriority.SAFETY -> "high"
             cleanOverride != null -> cleanOverride
             configuredPref in validEfforts -> configuredPref
+            ambiguousTranscriptCommand -> "medium"
             decisionsRoutedLocalEffort != null -> decisionsRoutedLocalEffort
-            isLocalBackend && audioAttachment != null -> "low"
+            isLocalBackend && (audioAttachment != null || triggeredReminder != null || triggeredSemanticWatch != null) -> "low"
             isLocalBackend -> "medium"
             else -> if (!directUserRequest.isNullOrBlank()) "low" else "high"
         }
@@ -2658,6 +2667,7 @@ class ButlerHarness(
         ) {
             val preAttachedList = ArrayList<Pair<CameraSpec, Pair<MediaRef, ChatImageAttachment>>>(2)
             val preCaptureUnavailableCams = ArrayList<CameraSpec>(2)
+            var preCaptureMissingCameraRoomName: String? = null
             if (preCapturedFrame != null) {
                 val liveWorld = engine.worldSummary()
                 val liveCam = liveWorld.topology.cameras.firstOrNull {
@@ -2714,6 +2724,12 @@ class ButlerHarness(
                     world = world,
                     isCameraShutterClosed = { engine.isCameraShutterClosed(it) },
                 )
+                if (targetCams.isEmpty()) {
+                    val camRooms = world.topology.cameras.flatMap { it.visibleRooms + it.primaryRoom }.toSet()
+                    preCaptureMissingCameraRoomName = world.topology.rooms.firstOrNull { r ->
+                        r.id !in camRooms && (r.name in directUserRequest || r.id in directUserRequest)
+                    }?.name
+                }
                 for (cam in targetCams) {
                     val genBefore = keyframeDiskCache?.currentCameraGeneration(cam.id)
                     val snap = runCatching { cameraSource?.captureSnapshot(cam.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
@@ -2756,7 +2772,7 @@ class ButlerHarness(
             }
             if (preAttachedList.isNotEmpty()) {
                 val camLabels = preAttachedList.joinToString("、") { (c, _) -> "「${c.name}」(${c.id})" }
-                val inlineHint = "\n【已前置附带 $camLabels 的实时最新画面：如画面已足以回答住户问题请直接据图 1 步回答，无需重复调用 inspect_camera；仅在需查看其他房间机位或局部放大时再调 inspect_camera】"
+                val inlineHint = "\n【已前置附带 $camLabels 的实时最新画面：如仅需问答请直接据图 1 步回答，无需重复调用 inspect_camera；若住户还要求根据画面结果控制设备（如有人就开灯），请直接发出 control_device 工具调用，切勿只口头承诺；仅需查看其他房间机位或放大时再调 inspect_camera】"
                 val lastMsg = messages.last()
                 messages[messages.lastIndex] = lastMsg.copy(
                     content = lastMsg.content + inlineHint,
@@ -2775,6 +2791,12 @@ class ButlerHarness(
                 val lastMsg = messages.last()
                 messages[messages.lastIndex] = lastMsg.copy(
                     content = lastMsg.content + unavailHint,
+                )
+            } else if (preCaptureMissingCameraRoomName != null) {
+                val missingHint = "\n【${preCaptureMissingCameraRoomName}当前未接入任何摄像头，请直接如实告知住户该房间未安装摄像头，切勿编造 cameraId 调用 inspect_camera】"
+                val lastMsg = messages.last()
+                messages[messages.lastIndex] = lastMsg.copy(
+                    content = lastMsg.content + missingHint,
                 )
             }
         }
@@ -2831,6 +2853,20 @@ class ButlerHarness(
         val totalStepsCap = maxAgentSteps.coerceAtLeast(3)
         var currentStepStartMs = turnRealStartMs
         var currentStepRawOutput: String? = null
+        var currentStepEffort = effectiveReasoningEffort
+        fun effortRank(effort: String): Int = when (effort.trim().lowercase()) {
+            "none", "disabled" -> 0
+            "low" -> 1
+            "medium" -> 2
+            "high" -> 3
+            "xhigh" -> 4
+            "max" -> 5
+            else -> 1
+        }
+        fun resolvedEpisodeEffort(): String =
+            stepTraces.mapNotNull { it.reasoningEffort?.takeIf(String::isNotBlank) }
+                .maxByOrNull(::effortRank)
+                ?: effectiveReasoningEffort
         try {
         for (step in 1..totalStepsCap) {
             stepsUsed = step
@@ -2935,9 +2971,11 @@ class ButlerHarness(
             }
             val stepReasoningEffort = when {
                 turnLoopState.forceTextFinalization && !directUserRequest.isNullOrBlank() -> "low"
-                turnLoopState.unbackedActionRetried && effectiveReasoningEffort == "low" -> "medium"
+                turnLoopState.unbackedActionRetried && effectiveReasoningEffort in setOf("low", "none", "disabled") -> "medium"
                 else -> effectiveReasoningEffort
             }
+            var actualStepEffort = stepReasoningEffort
+            currentStepEffort = actualStepEffort
             var resp = completeStep(stepReasoningEffort, if (directUserRequest.isNullOrBlank()) 4096 else 2048)
             revokedVoiceEpisode()?.let { return it }
             // If a direct user turn exhausted its thinking budget before emitting visible output or tool calls,
@@ -2961,6 +2999,8 @@ class ButlerHarness(
                     totalCachedTokens += resp.usage.cachedPromptTokens
                     totalCompletionTokens += resp.usage.completionTokens
                     resp = retryResp
+                    actualStepEffort = "low"
+                    currentStepEffort = actualStepEffort
                 }
             }
             revokedVoiceEpisode()?.let { return it }
@@ -3009,7 +3049,7 @@ class ButlerHarness(
                     HarnessStepTrace(
                         stepIndex = step,
                         modelUsed = resp.modelUsed,
-                        reasoningEffort = effectiveReasoningEffort,
+                        reasoningEffort = actualStepEffort,
                         llmLatencyMs = llmStepElapsedMs,
                         finishReason = resp.finishReason,
                         promptTokens = resp.usage.promptTokens,
@@ -3025,31 +3065,82 @@ class ButlerHarness(
                 val newActions = actionsTaken.drop(resumedWatch?.actionsTaken?.size ?: 0)
                 // Grounding guard: NEVER silently accept a fake device-control promise (e.g. "好的，我这就打开书房的空调。")
                 // or leaked plain-text tool syntax ("control_device(...)") when 0 tools actually executed!
-                // Give the model ONE corrective in-loop retry (reusing live seq_id=0 KV cache) to emit real tool calls.
                 val hasExecutedDeviceOrScene = turnLoopState.executedControlKeys.isNotEmpty() || newActions.any {
                     it.startsWith("scene:") || (it.contains(".") && it.contains("=") && !it.startsWith("QUEUED_APPROVAL:"))
                 }
-                if (isUnbackedActionClaim(rawProse) &&
+                val hasExecutedAnyMutation = hasExecutedDeviceOrScene || newActions.any {
+                    it.startsWith("pin_directive(") || it.startsWith("update_profile(") ||
+                        it.startsWith("profile_update") || it.startsWith("schedule_") ||
+                        it.startsWith("semantic_watch_")
+                }
+                val hasExecutedAnyTool = stepTraces.any { it.toolCalls.isNotEmpty() }
+                val looksLikeLiveReadingAnswer = Regex("""(?:室温|温度|湿度|空气|PM2\.?5|天气|室内).{0,8}-?\d+(?:\.\d+)?""").containsMatchIn(rawProse)
+                val hadSkippedAmbientSituation = !turnLoopState.unbackedActionRetried &&
+                    actualStepEffort in setOf("low", "none", "disabled") &&
+                    inputChannel.isAmbientAudio && !hasExecutedAnyMutation && !looksLikeLiveReadingAnswer &&
+                    stepTraces.flatMap { it.toolCalls }.any { it.toolName == "update_situation_state" && it.resultText.startsWith("SKIPPED:") }
+                val unbackedDeviceOrAck = (isUnbackedActionClaim(rawProse) ||
+                    hadSkippedAmbientSituation ||
+                    (isUnbackedPureAckStub(rawProse) && (inputChannel.isAmbientAudio || audioAttachment != null) && !hasExecutedAnyMutation)) &&
+                    stepTools.any { it.name == "control_device" } && !hasExecutedDeviceOrScene
+                val unbackedMutationClaim = isUnbackedWriteClaim(rawProse) &&
+                    stepTools.any { it.name in setOf("control_device", "update_household_profile", "pin_directive", "manage_semantic_watch") } &&
+                    !hasExecutedAnyMutation
+                val unbackedSearchClaim = isUnbackedSearchClaim(rawProse) &&
+                    stepTools.any { it.name == "recall_memory" } && !hasExecutedAnyTool
+                if ((unbackedDeviceOrAck || unbackedMutationClaim || unbackedSearchClaim) &&
                     !isPassiveObserver &&
                     !directUserRequest.isNullOrBlank() &&
                     !turnLoopState.forceTextFinalization &&
-                    stepTools.any { it.name == "control_device" } &&
-                    !hasExecutedDeviceOrScene &&
                     !turnLoopState.awaitingApprovalQueued
                 ) {
-                    if (!turnLoopState.unbackedActionRetried && step < totalStepsCap - 1) {
+                    val willEscalateFromNoThink = !turnLoopState.unbackedActionRetried &&
+                        actualStepEffort in setOf("low", "none", "disabled") &&
+                        effectiveReasoningEffort in setOf("low", "none", "disabled")
+                    if (willEscalateFromNoThink && step < totalStepsCap - 1) {
                         turnLoopState.unbackedActionRetried = true
+                        // Escalating No-Think -> Think: discard unbacked No-Think turns (and any skipped
+                        // non-actionable tool attempts) back to the original user turn so Think starts clean.
+                        val hasSucceededTool = stepTraces.flatMap { it.toolCalls }.any { it.succeeded }
+                        if (!hasSucceededTool) {
+                            val lastRealUserIdx = messages.indexOfLast { it.role == ChatRole.USER && !it.isSyntheticTurn }
+                            if (lastRealUserIdx >= 0 && lastRealUserIdx < messages.lastIndex) {
+                                messages.subList(lastRealUserIdx + 1, messages.size).clear()
+                            }
+                        } else if (messages.isNotEmpty() && messages.last().role == ChatRole.ASSISTANT) {
+                            messages.removeAt(messages.lastIndex)
+                        }
+                        continue
+                    } else if (!turnLoopState.unbackedThinkNudgeRetried && step < totalStepsCap - 1) {
+                        turnLoopState.unbackedActionRetried = true
+                        turnLoopState.unbackedThinkNudgeRetried = true
+                        // Already in Think mode: neutralize unbacked prose so greedy decode neither repeats
+                        // nor adopts hallucinated parameters, then append a concise corrective nudge.
+                        if (messages.isNotEmpty() && messages.last().role == ChatRole.ASSISTANT) {
+                            messages[messages.lastIndex] = ChatMessage(
+                                role = ChatRole.ASSISTANT,
+                                content = "（本步尚未调用任何工具）",
+                            )
+                        }
+                        val nudge = when {
+                            unbackedSearchClaim && !unbackedDeviceOrAck && !unbackedMutationClaim ->
+                                "你刚才只说正在查找，还没有真正调用检索工具（实际执行=0）。请现在立刻调用 recall_memory 检索住户提到的关键词，再根据工具回执简短回复。"
+                            unbackedMutationClaim && !unbackedDeviceOrAck ->
+                                "你刚才只回复了口头记录，还没有真正调用写入工具（实际执行=0）。若住户要求更新成员档案请调用 update_household_profile，记长期家规请调用 pin_directive，若是实时条件控家请按当前快照决定是否调用 control_device；不要道歉。"
+                            else ->
+                                "你刚才只回复了口头承诺，还没有真正下发任何设备控制（实际执行=0）。请现在立刻针对住户刚才的要求直接发出正式工具调用（例如开设备调用 control_device 传 property=\"on\", value=true，关设备传 value=false，上锁传 property=\"locked\", value=true），不要道歉、不要复述规则；若确实无法操作请简短说明原因。"
+                        }
                         messages.add(
                             ChatMessage(
                                 role = ChatRole.USER,
-                                content = "你刚才只回复了口头承诺，还没有真正下发任何设备控制（实际执行=0）。请现在立刻针对住户刚才的要求直接发出正式工具调用（例如开设备调用 control_device 传 property=\"on\", value=true，关设备传 value=false），不要道歉、不要复述规则；若确实无法操作请简短说明原因。",
+                                content = nudge,
                                 isSyntheticTurn = true,
                             ),
                         )
                         continue
                     }
                     // Fail-honest: even after retry, NEVER speak or show an unbacked actuation promise!
-                    turnLoopState.explicitFinish = TurnDecision.NO_OP to "抱歉，本轮未能成功下发设备控制指令（尚未实际操作设备），请再试一次。"
+                    turnLoopState.explicitFinish = TurnDecision.NO_OP to "抱歉，本轮未能成功下发操作指令（尚未实际执行），请再试一次。"
                     break
                 }
                 val lastCompletedAction = newActions.lastOrNull { act ->
@@ -3058,12 +3149,32 @@ class ButlerHarness(
                         !act.startsWith("BLOCKED:") &&
                         !act.startsWith("SPEECH_BLOCKED")
                 }
+                val scheduleListBody = stepTraces.flatMap { it.toolCalls }
+                    .lastOrNull {
+                        it.toolName == "manage_schedule" && it.succeeded &&
+                            it.resultText.startsWith("- [")
+                    }?.resultText?.substringBefore("\n（请")?.trim()
+                val enrichedProse = if (rawProse.isNotEmpty() && scheduleListBody != null) {
+                    val itemTitles = scheduleListBody.lineSequence()
+                        .mapNotNull { line -> Regex("""^- \[[^]]+]\s*([^\s(（]+)""").find(line)?.groupValues?.get(1) }
+                        .toList()
+                    if (itemTitles.isNotEmpty() && itemTitles.none { it in rawProse }) {
+                        val cleanList = scheduleListBody.lineSequence()
+                            .map { it.replace(Regex("""\[[^]]+]\s*"""), "") }
+                            .joinToString("\n")
+                        "$rawProse\n$cleanList"
+                    } else {
+                        rawProse
+                    }
+                } else {
+                    rawProse
+                }
                 val fallbackSummary = when {
                     inputChannel.isAmbientAudio &&
                         !turnLoopState.hadResidentSpeakerReply &&
                         !turnLoopState.lastSpokenPrompt.isNullOrBlank() ->
                         turnLoopState.lastSpokenPrompt!!.trim()
-                    rawProse.isNotEmpty() -> rawProse
+                    enrichedProse.isNotEmpty() -> enrichedProse
                     !turnLoopState.lastSpokenPrompt.isNullOrBlank() -> turnLoopState.lastSpokenPrompt!!.trim()
                     turnLoopState.awaitingApprovalQueued -> "该高危操作已提交等待成年住户核身确认，尚未执行。"
                     lastCompletedAction != null -> "好的，已为您办妥（$lastCompletedAction）。"
@@ -3246,7 +3357,7 @@ class ButlerHarness(
             // redundant Step 2 echo!
             if (turnLoopState.explicitFinish == null &&
                 (inputChannel.isAmbientAudio || inputChannel == ButlerInputChannel.BACKGROUND_WAKE) &&
-                (!directUserRequest.isNullOrBlank() || triggeredReminder != null) &&
+                (!directUserRequest.isNullOrBlank() || triggeredReminder != null || triggeredSemanticWatch != null) &&
                 turnLoopState.routineSpokenInTurn &&
                 !turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
                 readOnlyCalls.isEmpty() &&
@@ -3294,7 +3405,7 @@ class ButlerHarness(
                 HarnessStepTrace(
                     stepIndex = step,
                     modelUsed = resp.modelUsed,
-                    reasoningEffort = effectiveReasoningEffort,
+                    reasoningEffort = actualStepEffort,
                     llmLatencyMs = llmStepElapsedMs,
                     finishReason = resp.finishReason,
                     promptTokens = resp.usage.promptTokens,
@@ -3349,7 +3460,7 @@ class ButlerHarness(
                     HarnessStepTrace(
                         stepIndex = stepsUsed.coerceAtLeast(stepTraces.size + 1),
                         modelUsed = lastModelUsed,
-                        reasoningEffort = effectiveReasoningEffort,
+                        reasoningEffort = currentStepEffort,
                         llmLatencyMs = (System.currentTimeMillis() - currentStepStartMs).coerceAtLeast(1L),
                         finishReason = "error",
                         assistantContent = "ERROR: $errMsg",
@@ -3385,7 +3496,7 @@ class ButlerHarness(
                     audioDurationMs = turnAudio?.durationMs ?: resumedWatch?.audioDurationMs ?: 0L,
                     audioTranscriptHint = turnAudio?.transcriptHint ?: resumedWatch?.audioTranscriptHint,
                     latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
-                    reasoningEffortUsed = effectiveReasoningEffort,
+                    reasoningEffortUsed = resolvedEpisodeEffort(),
                     turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
                     contextBreakdown = buildTurnContextBreakdown(inspectedEvidenceRefs),
                     stepTraces = stepTraces.toList(),
@@ -3499,7 +3610,7 @@ class ButlerHarness(
             audioTranscriptHint = turnAudio?.transcriptHint ?: resumedWatch?.audioTranscriptHint,
             latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
             evidenceFrameRefs = retainedEvidenceRefs.takeLast(4),
-            reasoningEffortUsed = effectiveReasoningEffort,
+            reasoningEffortUsed = resolvedEpisodeEffort(),
             turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
             contextBreakdown = buildTurnContextBreakdown(actuallySentMediaRefs),
             stepTraces = stepTraces.toList(),
@@ -3922,11 +4033,14 @@ class ButlerHarness(
         val executedDeviceActions = state.actionsTaken.filter { act ->
             act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:")
         }
-        val performedSameRoomSilentAction = state.actionsTaken.any { it.startsWith("scene:") } ||
-            (executedDeviceActions.isNotEmpty() && executedDeviceActions.all { act ->
-                val devId = act.substringBefore("=").substringBeforeLast(".")
-                deviceRoomById[devId] == spokenRoom
-            })
+        val hasLiveReadAnswer = Regex("""(?:室温|温度|湿度|空气|PM2\.?5|天气|室内).{0,8}-?\d+(?:\.\d+)?""").containsMatchIn(cleanSummary)
+        val performedSameRoomSilentAction = !hasLiveReadAnswer && (
+            state.actionsTaken.any { it.startsWith("scene:") } ||
+                (executedDeviceActions.isNotEmpty() && executedDeviceActions.all { act ->
+                    val devId = act.substringBefore("=").substringBeforeLast(".")
+                    deviceRoomById[devId] == spokenRoom
+                })
+            )
         if (performedSameRoomSilentAction) return
 
         val spokenText = truncateForSpokenTts(if (state.ambientLockDenied) AMBIENT_LOCK_GUIDANCE else cleanSummary)
@@ -3962,6 +4076,7 @@ class ButlerHarness(
         var hadResidentSpeakerReply: Boolean = false,
         var emptyReplyRetried: Boolean = false,
         var unbackedActionRetried: Boolean = false,
+        var unbackedThinkNudgeRetried: Boolean = false,
         var consecutiveDuplicateSteps: Int = 0,
         var forceTextFinalization: Boolean = false,
         val executedControlKeys: MutableSet<String> = HashSet(),
@@ -4087,6 +4202,12 @@ class ButlerHarness(
                         val devId = resolvedDev?.id ?: rawDevId
                         val rawVal = normalizeToolControlValue(rawValueEl)
                         val targetDev = resolvedDev
+                        if (prop == "target_temp" && targetDev != null &&
+                            targetDev.properties["target_temp"] == rawVal &&
+                            rawVal.toString().trim('"') !in directUserRequest.orEmpty()
+                        ) {
+                            return "ALREADY_AT_TARGET: ${targetDev.name}($devId).target_temp 已经是 $rawVal，无需重复下发"
+                        }
                         val riskClass = targetDev?.let { classifyActuationRisk(it.category, prop, rawVal) }
                         if (inputChannel.isAmbientAudio && riskClass == ActuationRisk.IRREVERSIBLE) {
                             if (resolvedDev?.category == DeviceCategory.LOCK) {
@@ -4406,7 +4527,7 @@ class ButlerHarness(
 
             "pin_directive" -> {
                 if (inputChannel.isAmbientAudio) {
-                    "RBAC_DENIED: 环境语音禁止写入常驻核心家规，请在 App 或 Web 对话中由成年住户明确交代"
+                    "RBAC_DENIED: 环境语音禁止写入常驻核心家规，请在 App 或 Web 对话中由成年住户明确交代（请用一句≤22字简短口语拒绝并提示在App操作）"
                 } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
                     "RBAC_DENIED: 当前调用者角色 $callerRole 无权写入常驻核心记忆规则"
                 } else {
@@ -4434,28 +4555,63 @@ class ButlerHarness(
                 } else if ("doNotDisturb" in args && directUserRequest.isNullOrBlank()) {
                     "RBAC_DENIED: 房间免打扰由住户直接设置。"
                 } else {
-                    handleUpdateSituationStateTool(args, turnHomeScopeId, world, nowMs, actionsTaken, primaryRoom, state)
+                    val isDirectAmbientVoice = inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank()
+                    val hasActionableSituationField = listOf(
+                        "doNotDisturb", "ongoingTask", "clearOngoingTask", "conversationSummary", "outreachTopicKey",
+                    ).any { key -> args[key]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true }
+                    if (isDirectAmbientVoice && !hasActionableSituationField && state.inspectedCameraKeys.isEmpty()) {
+                        "SKIPPED: 本轮是住户直接语音指令而非旁听闲聊，无需更新情景板。请立刻针对住户刚说的语音请求调用对应控制或查询工具（如 control_device）。"
+                    } else {
+                        val allowIdentityWrite = !isDirectAmbientVoice || state.inspectedCameraKeys.isNotEmpty()
+                        handleUpdateSituationStateTool(
+                            args = args,
+                            expectedHomeScopeId = turnHomeScopeId,
+                            world = world,
+                            nowMs = nowMs,
+                            actionsTaken = actionsTaken,
+                            primaryRoomHint = primaryRoom,
+                            turnState = state,
+                            allowIdentityWrite = allowIdentityWrite,
+                        )
+                    }
                 }
             }
 
             "update_household_profile" -> {
                 if (!isAuthenticatedAdultChat) {
-                    "RBAC_DENIED: 后台事件或环境语音禁止修改家庭档案，请由已登录成年住户在对话界面直接指示"
+                    "RBAC_DENIED: 后台事件或环境语音禁止修改家庭档案，请由已登录成年住户在 App 中直接指示（请用一句≤22字简短口语拒绝并提示在App操作）"
                 } else {
-                    handleUpdateHouseholdProfileTool(args, actionsTaken)
+                    val hasNonBioPermanentField = listOf(
+                        "addMemberAppearanceNotes", "addMemberRelationTag", "addMemberNickname",
+                        "homeLayoutSummary", "addRoomFrom", "addRoomTo", "roomNoteName", "roomNoteText",
+                        "dailyRoutines", "deviceProtectionRules", "petsAndCareNotes", "emergencyContacts",
+                        "locationCity", "locationDistrict",
+                    ).any { key -> args[key]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true }
+                    val bioText = args["addMemberBio"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val hasDurableBio = bioText.isNotEmpty() && (
+                        !TRANSIENT_TRIP_TEXT_REGEX.containsMatchIn(bioText) ||
+                            PERMANENT_TRAIT_TEXT_REGEX.containsMatchIn(bioText)
+                        )
+                    val explicitArchiveIntent = directUserRequest != null &&
+                        EXPLICIT_PROFILE_ARCHIVE_INTENT_REGEX.containsMatchIn(directUserRequest)
+                    if (!hasNonBioPermanentField && !hasDurableBio && !explicitArchiveIntent) {
+                        "SKIPPED: 闲聊自我介绍或一次性近期行程无需写入永久家庭档案，保留在当前会话上下文即可；请直接简短回复住户。"
+                    } else {
+                        handleUpdateHouseholdProfileTool(args, actionsTaken)
+                    }
                 }
             }
 
             "manage_schedule" -> {
                 val schedAction = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-                val schedKind = args["scheduleKind"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+                val schedKind = inferScheduleKindForCreate(args)
                 val isVoiceOneShotCreate = schedAction == "create" &&
-                    schedKind == "ONE_SHOT" &&
+                    schedKind == ReminderScheduleKind.ONE_SHOT &&
                     inputChannel.isAmbientAudio &&
                     !directUserRequest.isNullOrBlank() &&
                     callerRole.canApproveIrreversible
                 if (schedAction != "list" && !isAuthenticatedAdultChat && !isVoiceOneShotCreate) {
-                    "RBAC_DENIED: 后台事件或环境语音禁止创建周期提醒及修改/删除定时提醒，请由已登录成年住户在对话中直接设置"
+                    "RBAC_DENIED: 后台事件或环境语音禁止创建周期提醒及修改/删除定时提醒，请由已登录成年住户在 App 中直接设置（请用一句≤22字简短口语拒绝并提示在App操作）"
                 } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
                     "RBAC_DENIED: 当前调用者角色 $callerRole 无权管理定时提醒"
                 } else {
@@ -4470,7 +4626,7 @@ class ButlerHarness(
                 } else if (callerRole != MemberRole.ADMIN && callerRole != MemberRole.MEMBER) {
                     "RBAC_DENIED: 当前调用者角色 $callerRole 无权管理语义看护"
                 } else {
-                    handleManageSemanticWatchTool(args, nowMs, actionsTaken)
+                    handleManageSemanticWatchTool(args, nowMs, actionsTaken, directUserRequest)
                 }
             }
 
@@ -4694,6 +4850,7 @@ class ButlerHarness(
         actionsTaken: MutableList<String>,
         primaryRoomHint: String? = null,
         turnState: TurnLoopState? = null,
+        allowIdentityWrite: Boolean = true,
     ): String {
         val roomIdRaw = args["roomId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedRoomId = roomIdRaw?.let { q ->
@@ -4704,10 +4861,14 @@ class ButlerHarness(
                 ?: world.topology.rooms.firstOrNull { it.name.isNotBlank() && q.contains(it.name) }?.id
                 ?: q
         } ?: primaryRoomHint?.takeIf { hint -> world.topology.rooms.any { it.id == hint } }
-        val presentPeople = args["presentPeople"]?.jsonPrimitive?.contentOrNull
-            ?.split(Regex("[,，、;；]"))
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
+        val presentPeople = if (allowIdentityWrite) {
+            args["presentPeople"]?.jsonPrimitive?.contentOrNull
+                ?.split(Regex("[,，、;；]"))
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+        } else {
+            null
+        }
         val activitySummary = args["activitySummary"]?.jsonPrimitive?.contentOrNull?.trim()
         val occupancyState = args["occupancyState"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
             ?.takeIf { it in setOf("PRESENT", "RECENTLY_LEFT", "ABSENT", "UNKNOWN") }
@@ -5159,6 +5320,16 @@ class ButlerHarness(
         return "HOUSEHOLD_PROFILE_UPDATED: 已合并保存 ${changes.joinToString("、")}"
     }
 
+    private fun inferScheduleKindForCreate(args: JsonObject): ReminderScheduleKind {
+        val raw = args["scheduleKind"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+        if (raw.isNotEmpty()) {
+            runCatching { return ReminderScheduleKind.valueOf(raw) }
+        }
+        if (args["delayMinutes"]?.jsonPrimitive?.intOrNull != null) return ReminderScheduleKind.ONE_SHOT
+        if (args["intervalMinutes"]?.jsonPrimitive?.intOrNull != null) return ReminderScheduleKind.INTERVAL_MINUTES
+        return ReminderScheduleKind.DAILY_TIME
+    }
+
     private suspend fun handleManageScheduleTool(
         args: JsonObject,
         nowMs: Long,
@@ -5175,17 +5346,18 @@ class ButlerHarness(
                     all.joinToString("\n") { r ->
                         val st = if (r.enabled) "启用" else "已暂停"
                         "- [${r.reminderId}] ${r.title} (${ReminderScheduleCalculator.formatScheduleLabelZh(r, zone)}, $st): ${r.instruction}"
-                    }
+                    } + "\n（请在回复中逐条列出每条提醒的标题、时间与启用/已暂停状态）"
                 }
             }
             "create" -> {
-                val title = args["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val instruction = args["instruction"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                if (title.isEmpty() || instruction.isEmpty()) {
-                    return "INVALID_ARGUMENTS: 创建提醒需要非空的 title 和 instruction"
+                val rawTitle = args["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val rawInstruction = args["instruction"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (rawTitle.isEmpty() && rawInstruction.isEmpty()) {
+                    return "INVALID_ARGUMENTS: 创建提醒需要非空的 title 或 instruction"
                 }
-                val kindRaw = args["scheduleKind"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase() ?: "DAILY_TIME"
-                val kind = runCatching { ReminderScheduleKind.valueOf(kindRaw) }.getOrDefault(ReminderScheduleKind.DAILY_TIME)
+                val title = rawTitle.ifEmpty { rawInstruction.take(16) }
+                val instruction = rawInstruction.ifEmpty { rawTitle }
+                val kind = inferScheduleKindForCreate(args)
                 val hour = (args["hour"]?.jsonPrimitive?.intOrNull ?: 22).coerceIn(0, 23)
                 val minute = (args["minute"]?.jsonPrimitive?.intOrNull ?: 0).coerceIn(0, 59)
                 val intervalMinutes = (args["intervalMinutes"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(1, 10_080)
@@ -5281,6 +5453,7 @@ class ButlerHarness(
         args: JsonObject,
         nowMs: Long,
         actionsTaken: MutableList<String>,
+        directUserRequest: String? = null,
     ): String {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         return when (action) {
@@ -5300,6 +5473,13 @@ class ButlerHarness(
                 val condition = args["conditionText"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (title.isEmpty() || condition.isEmpty()) {
                     return "INVALID_ARGUMENTS: 创建语义看护需要非空的 title 和 conditionText"
+                }
+                val req = directUserRequest.orEmpty()
+                val explicitWatchOrRemindIntent = Regex("""持续|留意|盯着|看着|监控|监测|看护|提醒|通知|告诉我|叫我|以后|每当|只要""").containsMatchIn(req)
+                val numericSensorThreshold = Regex("""(?:温度|湿度|室温|PM2\.?5|CO2|二氧化碳|亮度|光照).{0,8}(?:超过|高于|低于|大于|小于|达到|超标|\d)|(?:超过|高于|低于|大于|小于)\s*\d+(?:\.\d+)?\s*(?:度|℃|°C|%|％)""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn("$title $condition")
+                if (req.isNotBlank() && !explicitWatchOrRemindIntent && numericSensorThreshold) {
+                    return "UNSUPPORTED_WATCH_TYPE: manage_semantic_watch 仅支持语音/视觉事件持续提醒，不支持温湿度数值阈值自动控家。请立即核对本轮实时快照：当前已满足条件就调用 control_device，未满足就直接告知当前读数、不要操作，也不要声称已设置自动规则。"
                 }
                 val keywords = args["keywords"]?.jsonPrimitive?.contentOrNull
                     ?.split(',', '，', '、', ' ')
@@ -5551,7 +5731,7 @@ class ButlerHarness(
 
         val TOOL_PIN_DIRECTIVE = ChatToolSpec(
             name = "pin_directive",
-            description = "将住户亲口立的规矩或带有效期的阶段性家事（如‘周末爸妈住客卧’）直接写入 L1 常驻核心记忆。",
+            description = "将住户明确要求记住的家规或阶段性家事（如‘记住周末爸妈住客卧’）写入 L1 常驻核心记忆；普通闲聊/顺口提及勿调。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
@@ -5585,7 +5765,7 @@ class ButlerHarness(
 
         val TOOL_UPDATE_HOUSEHOLD_PROFILE = ChatToolSpec(
             name = "update_household_profile",
-            description = "将住户确认的家庭成员、户型、房间备注、作息、禁断电清单、看护或紧急联系人写入长期家庭档案。",
+            description = "仅在住户明确指令更新或登记长期家庭档案（成员过敏/外貌/关系、户型、房间备注、作息、禁断电、看护、紧急联系人、所在城市）时调用；闲聊自我介绍或告知近期安排直接自然回应即可，无需调用。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
@@ -5596,7 +5776,7 @@ class ButlerHarness(
                         put("addMemberRelationTag", stringProp("关系标签（主人/家人/常客朋友）"))
                         put("addMemberAppearanceNotes", stringProp("外貌特征，辅助看图认人"))
                         put("addMemberRole", stringProp("角色", listOf("ADMIN", "MEMBER", "CHILD", "GUEST")))
-                        put("addMemberBio", stringProp("作息/冷暖偏好"))
+                        put("addMemberBio", stringProp("个人资料/饮食过敏/作息/冷暖偏好（记录某位成员特征须同时填 addMemberName 与 addMemberBio）"))
                         put("homeLayoutSummary", stringProp("户型概况"))
                         put("addRoomFrom", stringProp("连通起点房间"))
                         put("addRoomTo", stringProp("连通终点房间"))
@@ -5609,7 +5789,7 @@ class ButlerHarness(
                         put("emergencyContacts", stringProp("紧急联系人"))
                         put("locationCity", stringProp("所在城市（如 北京/上海）"))
                         put("locationDistrict", stringProp("所在城区（如 海淀区）"))
-                        put("customNotes", stringProp("其他补充"))
+                        put("customNotes", stringProp("仅放住户明确要求登记的长期固定家庭说明"))
                     },
                 )
             },
@@ -5654,8 +5834,8 @@ class ButlerHarness(
                     buildJsonObject {
                         put("action", stringProp("操作", listOf("list", "create", "pause", "resume", "delete")))
                         put("reminderId", stringProp("提醒 ID 或标题"))
-                        put("title", stringProp("简短标题"))
-                        put("instruction", stringProp("具体提醒内容"))
+                        put("title", stringProp("简短标题（create 必填）"))
+                        put("instruction", stringProp("具体提醒内容（create 必填）"))
                         put("scheduleKind", stringProp("周期类型", listOf("DAILY_TIME", "INTERVAL_MINUTES", "ONE_SHOT")))
                         put("hour", intProp("小时 0-23"))
                         put("minute", intProp("分钟 0-59"))
@@ -5671,7 +5851,7 @@ class ButlerHarness(
 
         val TOOL_MANAGE_SEMANTIC_WATCH = ChatToolSpec(
             name = "manage_semantic_watch",
-            description = "创建、查询、暂停、恢复或删除自然语言视觉/语义持续看护规则（活跃看护已在本轮上下文）。",
+            description = "创建、查询、暂停、恢复或删除持续监听自然语言/视觉事件的看护规则（活跃看护已在本轮上下文）；禁止用于一次性实时传感器条件控家（如『如果超过X度就开空调』须按本轮快照直接调 control_device 或说明未达标）。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
@@ -5799,7 +5979,7 @@ class ButlerHarness(
                         "properties",
                         buildJsonObject {
                             put("deviceId", stringProp("设备 ID"))
-                            put("property", stringProp("属性名如 on/brightness/target_temp/volume/locked；多键全开全关传 on，单路传 switch_1 等；关机空调要求打开调温时须同时传 on=true 与 target_temp"))
+                            put("property", stringProp("属性名如 on/brightness/target_temp/volume/locked；多键全开全关传 on，单路传 switch_1 等；只说开空调严禁传 target_temp，明确报温度时才传（先 on=true 或并发）；上锁(locked=true)直接执行，开锁(locked=false)须待核身"))
                             put(
                                 "value",
                                 buildJsonObject {
@@ -5927,17 +6107,84 @@ class ButlerHarness(
             """(?:call:)?\b(control_device|inspect_camera|manage_schedule|manage_semantic_watch|trigger_scene|pin_directive|update_household_profile)\s*[(\{]""",
         )
         private val UNBACKED_ACTION_PROMISE_PREFIX_REGEX = Regex(
-            """(我这就|这就为您|这就帮您|这就去|马上为您|马上帮您|马上执行|立刻执行|这就执行|正在为您|正在帮您|现在为您|现在帮您|立刻为您|立刻帮您|我为您|我帮您|我为你|我帮你|已为您|已经为您|已帮您|已经帮您|已经把|已把|这就把|马上把|我帮你把|我为你把|我帮您把|我为您把|帮你把|为你把|帮您把|为您把)""",
+            """(我这就|这就为您|这就帮您|这就去|马上为您|马上帮您|马上执行|立刻执行|这就执行|正在执行|正在为您|正在帮您|现在为您|现在帮您|立刻为您|立刻帮您|我为您|我帮您|我为你|我帮你|我来为您|我来帮您|我已|我已经|我把|我会在.{0,12}(?:帮您|为您)|已为您|已经为您|已帮您|已经帮您|已经把|已把|这就把|马上把|我帮你把|我为你把|我帮您把|我为您把|帮你把|为你把|帮您把|为您把)""",
         )
         private val UNBACKED_ACTION_VERB_REGEX = Regex(
-            """(打开|开启|关闭|关掉|关了|开了|开到|调到|调至|调整|调节|设为|设置|切换|调高|调低|启动|停止|执行操作|操作设备)""",
+            """(打开|开启|关闭|关掉|关了|开了|开到|调到|调至|调整|调节|设为|设置(?![^\n。！？，,]{0,8}(?:提醒|定时|闹钟|看护|规则|家规|免打扰|日程))|切换|调高|调低|启动|停止|锁好|上锁|落锁|锁上|执行操作|操作设备)""",
         )
         private val UNBACKED_ACK_DONE_REGEX = Regex(
-            """(?:好的|行|没问题|收到|明白)[^。！？\n]{0,18}(?:已|已经)(?:打开|开启|关闭|关掉|调到|调至|调好|关好|开好|设为|设置)""",
+            """(?:好的|行|没问题|收到|明白)[^。！？\n]{0,18}(?:已|已经)(?:打开|开启|关闭|关掉|调到|调至|调好|关好|开好|锁好|上锁|设为|设置(?![^\n。！？，,]{0,8}(?:提醒|定时|闹钟|看护|规则|家规|免打扰|日程)))""",
+        )
+        private val UNBACKED_PURE_ACK_STUB_REGEX = Regex(
+            """^(?:好的|好|明白|收到|嗯)[，,。！!\s]?[^。！？\n]{0,14}(?:我听到了|已收到(?:您的)?(?:指令|消息|信息)?|正在执行)[。！!\s]*$""",
+        )
+        private val UNBACKED_WRITE_CLAIM_REGEX = Regex(
+            """(?:已(?:经)?(?:把|将)?|我已(?:经)?(?:把|将)?|已经|我设置)[^。！？\n]{0,44}(?:(?:记录|添加|保存|存入|录入|写入|更新)(?:下来|[到了在]?(?:家庭|成员|个人){0,3}(?:档案|资料|家规|规则))|(?:了)?(?:一个|一条)?规则)""",
+        )
+        private val UNBACKED_SEARCH_CLAIM_REGEX = Regex(
+            """(正在搜索|正在查询|正在查找|帮您查一下|帮你查一下|帮你找找|帮您找找|请稍等[^。！？\n]{0,12}(?:搜索|查询|查找))""",
         )
         private val UNBACKED_ACTION_EXCLUSION_REGEX = Regex(
-            """(刚才|之前|上次|已经开着|本来就|原本就|已是|目前是|当前是|无法|未能|没找到|离线|不支持|请您|请问|是否需要|要不要|暂不能|权限|确认)""",
+            """(刚才|之前|上次|已经开着|已经关着|无需再|无法|未能|没找到|离线|不支持|请您|请问|是否需要|要不要|暂不能|权限|(?:请|需|需要|待)确认|未执行|尚未)""",
         )
+
+        private val EXPLICIT_PROFILE_ARCHIVE_INTENT_REGEX = Regex(
+            """(?:档案|建档|资料|登记|备注|备忘|添加成员|新增成员|家庭成员|录入|记住|记一下|记下来|更新|修改|补充)""",
+        )
+        private val TRANSIENT_TRIP_TEXT_REGEX = Regex(
+            """(?:出差|飞往|飞去|航班|车次|高铁|开会|旅游|下周[一二三四五六日天]|明天|后天|本周[一二三四五六日天]|今晚|明晚)""",
+        )
+        private val PERMANENT_TRAIT_TEXT_REGEX = Regex(
+            """(?:过敏|忌口|偏好|习惯|喜欢|作息|不吃|怕冷|怕热|晚睡|早起|睡眠|戴眼镜|老人|小孩|病史|哮喘|糖尿|血压|血型)""",
+        )
+        private val ASR_CONTROL_VERB_REGEX = Regex("""[开关调设拉升放启停锁]""")
+        private val KNOWN_HOME_TARGET_REGEX = Regex(
+            """(?:灯|空调|电视|风扇|窗帘|插座|开关|门锁|锁|音箱|音响|净水|扫地|暖气|加湿|净化|热水|音量|亮度|温度|模式|场景|提醒|闹钟|看护|免打扰|全关|全开|摄像头|画面|冷|热|暗|亮|静音|大声|小声|制冷|制热|风速|睡眠|离家|回家|影院|会客|湿度|天气|几度|多少度|几点|有人)""",
+        )
+
+        internal fun isAmbiguousAsrControlTranscript(raw: String, world: WorldSummaryView): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.length !in 2..24) return false
+            if (!ASR_CONTROL_VERB_REGEX.containsMatchIn(trimmed)) return false
+            if (KNOWN_HOME_TARGET_REGEX.containsMatchIn(trimmed)) return false
+            val matchesDeviceName = world.rooms.asSequence()
+                .flatMap { it.devices.asSequence() }
+                .any { d -> d.name.isNotBlank() && d.name in trimmed }
+            return !matchesDeviceName
+        }
+
+        internal fun isUnbackedSearchClaim(rawProse: String): Boolean {
+            val trimmed = rawProse.trim()
+            return trimmed.isNotEmpty() && trimmed.length <= 120 && UNBACKED_SEARCH_CLAIM_REGEX.containsMatchIn(trimmed)
+        }
+
+        internal fun classifyHardwareAlarmCategory(event: PerceptEvent?, summary: String): EmergencyCategory {
+            val payloadDev = event?.payload?.get("device_id")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val payloadProp = event?.payload?.get("property")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val combined = "$payloadDev $payloadProp $summary".lowercase()
+            val isGasOrWater = listOf(
+                "gas", "water", "leak", "燃气", "天然气", "煤气", "可燃气体", "漏水", "水浸", "溢水", "浸水",
+            ).any { it in combined }
+            return if (isGasOrWater) EmergencyCategory.GAS_OR_WATER else EmergencyCategory.FIRE_OR_SMOKE
+        }
+
+        internal fun isUnbackedPureAckStub(rawProse: String): Boolean {
+            val trimmed = rawProse.trim()
+            return trimmed.isNotEmpty() && trimmed.length <= 48 && UNBACKED_PURE_ACK_STUB_REGEX.containsMatchIn(trimmed)
+        }
+
+        private val UNBACKED_WRITE_EXCLUSION_REGEX = Regex(
+            """(刚才|之前|上次|无需再|无法|未能|没找到|不支持|暂不能|权限|(?:请|需|需要|待)确认|未执行|尚未|没有记录|无法记录)""",
+        )
+
+        internal fun isUnbackedWriteClaim(rawProse: String): Boolean {
+            val trimmed = rawProse.trim()
+            if (trimmed.isEmpty() || trimmed.length > 160) return false
+            return trimmed.split(Regex("""[。！？!?\n]+""")).any { sentence ->
+                val s = sentence.trim()
+                s.isNotEmpty() && !UNBACKED_WRITE_EXCLUSION_REGEX.containsMatchIn(s) && UNBACKED_WRITE_CLAIM_REGEX.containsMatchIn(s)
+            }
+        }
 
         internal fun isUnbackedActionClaim(rawProse: String): Boolean {
             val trimmed = rawProse.trim()

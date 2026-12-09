@@ -44,11 +44,21 @@ internal object ButlerFewShots {
             }
             add(ChatMessage(ChatRole.ASSISTANT, reply, isFewShot = true))
         }
+        fun parallelExample(user: String, reply: String, vararg batch: Exchange) {
+            add(ChatMessage(ChatRole.USER, "【示例·非真实记录】$user", isFewShot = true))
+            val baseId = size
+            val calls = batch.mapIndexed { idx, step -> ChatToolCall("demo_call_${baseId}_$idx", step.name, step.arguments) }
+            add(ChatMessage(ChatRole.ASSISTANT, toolCalls = calls, isFewShot = true))
+            for ((call, step) in calls.zip(batch.toList())) {
+                add(ChatMessage(ChatRole.TOOL, step.receipt, toolCallId = call.id, toolName = call.name, isFewShot = true))
+            }
+            add(ChatMessage(ChatRole.ASSISTANT, reply, isFewShot = true))
+        }
 
-        // 1. Direct snapshot Q&A (0 tools)
+        // 1. Direct snapshot Q&A + live conditional not met (0 tools, never create semantic watch)
         example(
-            "[手机App文字] 快照：甲室23°C，仅台灯开启。甲室几度？哪些灯亮着？",
-            "甲室23°C，只有台灯亮着。",
+            "[手机App文字] 快照：甲室23°C，仅台灯开启。甲室几度？哪些灯亮着？另外如果甲室超过25度就开空调。",
+            "甲室目前23°C未超25度，无需开空调，只有台灯亮着。",
         )
         // 2. Same-room voice AC turn-on (silent direct actuation)
         example(
@@ -129,8 +139,8 @@ internal object ButlerFewShots {
                 "SITUATION_UPDATED(home=demo_home, room=demo_room_a, rooms=1, notes=1)",
             ),
         )
-        // 13. Compound device control + one-shot reminder
-        example(
+        // 13. Compound device control + one-shot reminder (parallel batch in 1 step)
+        parallelExample(
             "[手机App文字] 乙室电视[demo_tv_b]开着。把乙室电视关了，半小时后提醒我浇花。",
             "电视已关，半小时后提醒你浇花。",
             control("demo_tv_b", "on", JsonPrimitive(false), "住户要求关闭电视"),
@@ -140,20 +150,15 @@ internal object ButlerFewShots {
                 "SCHEDULE_CREATED: id=demo_rem_a, title=浇花, cycle=一次性",
             ),
         )
-        // 14. Temporary adjust + delayed restore (set_watch + finish_turn WATCHING)
+        // 14. Temporary adjust + event-driven semantic watch reminder (manage_semantic_watch)
         example(
-            "[手机App文字] 甲室音箱[demo_spk_a]音量40。我要接电话，先调小音量，十分钟后恢复。",
-            "音量已降到10，十分钟后恢复到40。",
+            "[手机App文字] 甲室音箱[demo_spk_a]音量40。我要接电话，先调小音量，持续留意通话结束并提醒我恢复。",
+            "音量已降到10，我已持续留意通话结束，挂断后会提醒您恢复到40。",
             control("demo_spk_a", "volume", JsonPrimitive(10), "接电话临时调小"),
             Exchange(
-                "set_watch",
-                """{"watchGoal":"十分钟后将甲室音箱demo_spk_a音量恢复到40","checkAfterSecs":600,"expiresInSecs":900}""",
-                "WATCH_STAGED: checkAfterSecs=600, expiresInSecs=900",
-            ),
-            Exchange(
-                "finish_turn",
-                """{"decision":"WATCHING","auditSummary":"已调小音量，十分钟后恢复"}""",
-                "TURN_FINISHED: WATCHING",
+                "manage_semantic_watch",
+                """{"action":"create","title":"通话结束提醒恢复音量","conditionText":"甲室住户挂断电话、通话结束，提醒住户调回音量（仅提醒不自动调设备）","keywords":"通话结束,挂断电话","roomId":"demo_room_a","durationSecs":30,"temporaryAutoExpire":true}""",
+                "SEMANTIC_WATCH_CREATED: id=demo_watch_a, title=通话结束提醒恢复音量",
             ),
         )
         // 15. Adult App irreversible lock -> Fail-Closed approval + AWAITING_APPROVAL

@@ -31,6 +31,10 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     maxHeapSize = "4g"
+    if (providers.systemProperty("miloco.e2e100.enabled").orNull == "true") {
+        outputs.upToDateWhen { false }
+        outputs.doNotCacheIf("The CUDA benchmark measures each invocation") { true }
+    }
     val hostJniDir = file("${rootProject.projectDir}/build/host-jni")
     systemProperty("java.library.path", hostJniDir.absolutePath)
     systemProperty("miloco.host.jni.dir", hostJniDir.absolutePath)
@@ -42,12 +46,30 @@ tasks.withType<Test>().configureEach {
         "miloco.test.control.wav",
         "miloco.test.accel",
         "miloco.e2e100.enabled",
-        "miloco.e2e100.effort",
-        "miloco.e2e100.study.jpeg",
+        "miloco.e2e100.mode",
+        "miloco.e2e100.shard",
+        "miloco.e2e100.fixtures",
+        "miloco.e2e100.out",
+        "miloco.e2e100.allowFailures",
         "miloco.e2e100.report.dir",
     ).forEach { prop ->
         System.getProperty(prop)?.takeIf { it.isNotBlank() }?.let {
             systemProperty(prop, it)
         }
+    }
+}
+
+// Resolve/build once. The launcher starts ordinary JUnit JVMs so workers can overlap even
+// when they share a checkout, without racing Gradle's test result and binary output files.
+val e2e100Runtime = sourceSets["test"].runtimeClasspath
+val e2e100ClasspathFile = layout.buildDirectory.file("e2e100/runtime-classpath.txt")
+tasks.register("writeE2e100Classpath") {
+    dependsOn("testClasses", e2e100Runtime)
+    outputs.file(e2e100ClasspathFile)
+    outputs.upToDateWhen { false }
+    doLast {
+        val target = e2e100ClasspathFile.get().asFile
+        target.parentFile.mkdirs()
+        target.writeText(e2e100Runtime.asPath)
     }
 }

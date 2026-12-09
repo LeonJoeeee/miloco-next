@@ -171,7 +171,7 @@ class DirectFastQaExecutor(
         val (cleaned, tools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(raw)
         val promptToks = hwAfter.lastChatPromptTokens?.takeIf { it > 0 } ?: (prompt.length / 3)
         val cachedToks = hwAfter.lastChatCachedTokens?.coerceIn(0, promptToks) ?: 0
-        val compToks = (raw.length / 3).coerceAtLeast(1)
+        val compToks = hwAfter.lastChatGeneratedTokens ?: (raw.length / 3).coerceAtLeast(1)
         ChatCompletionResponse(
             modelUsed = "local:$modelFile",
             content = cleaned,
@@ -184,6 +184,7 @@ class DirectFastQaExecutor(
                 totalTokens = promptToks + compToks,
             ),
             reasoningContent = think,
+            rawOutput = raw,
         )
     }
 }
@@ -797,7 +798,7 @@ class FastQaDecisionRouter(
         const val THRESHOLD_NEED_THINK = 0.50f
 
         const val NEED_THINK_QUESTION_PROMPT =
-            "如果要回复或处理，这个请求是否需要深度多步思考（例如设定时提醒/闹钟、延迟条件回调如「等我打完电话再调回」、跨房间找人传话或执行全屋复杂场景、高风险安全/权限决策；普通查温湿度/查天气/单步开关灯或空调/直接看画面回答/日常闲聊答 NO）？只答 YES 或 NO。"
+            "如果要回复或处理，这个请求是否需要深度多步思考（例如延迟条件回调如「等我打完电话再调回」、实时条件控家如「如果超过X度就开空调」或「看画面如果有人就开灯」、跨房间找人传话或执行全屋复杂场景、高风险安全/门锁/权限决策；普通查温湿度/查天气/单步开关灯或空调/设普通单次或每日定时提醒/直接看画面回答/日常闲聊答 NO）？只答 YES 或 NO。"
 
         const val DIRECT_NEED_VISION_QUESTION_PROMPT =
             "住户是否明确要求查看实时画面、询问某房间现在有几个人/谁在场/在干嘛/东西在哪/环境是否整洁，或疑似安全险情需要调看摄像头确认？（普通查温湿度/查天气/查开关状态/开关灯或空调/设提醒/日常问答答 NO）只答 YES 或 NO。"
