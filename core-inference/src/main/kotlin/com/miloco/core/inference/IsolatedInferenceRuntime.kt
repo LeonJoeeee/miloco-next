@@ -1163,7 +1163,8 @@ class SupervisorIsolatedInferenceClient(
                 text
             }
             val extractedThink = extractThinkBlock(normalizedText)
-            val (cleanedContent, extractedTools) = parseLocalToolOutput(normalizedText)
+            val (cleanedContent, rawExtractedTools) = parseLocalToolOutput(normalizedText)
+            val extractedTools = if (request.tools.isEmpty()) emptyList() else rawExtractedTools
             val hwAfter = resp.hardwareProfile
             val modelTag = hwAfter?.loadedButlerModelFile
                 ?: hwAfter?.loadedJevModelFile

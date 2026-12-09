@@ -613,7 +613,8 @@ class UnifiedLocalChatBackend(
             raw
         }
         val extractedThink = SupervisorIsolatedInferenceClient.extractThinkBlock(normalizedRaw)
-        val (cleanedContent, extractedTools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(normalizedRaw)
+        val (cleanedContent, rawExtractedTools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(normalizedRaw)
+        val extractedTools = if (request.tools.isEmpty()) emptyList() else rawExtractedTools
         val hwAfter = engine.hardwareProfile()
         val modelTag = hwAfter.loadedButlerModelFile ?: hwAfter.loadedJevModelFile ?: backendName
         val realPromptTokens = hwAfter.lastChatPromptTokens?.takeIf { it > 0 } ?: (formattedPrompt.length / 3)

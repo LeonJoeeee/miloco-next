@@ -257,7 +257,7 @@ data class HouseholdWeatherSnapshot(
                 val hourlyStr = hourlyForecasts.take(48).joinToString(" ") { h ->
                     val hh = if (h.time.length >= 13) h.time.substring(11, 13) + "h" else h.time
                     val dayPrefix = if (h.time.length >= 13 && h.time.substring(11, 13) == "00") "${h.time.substring(5, 10)}/" else ""
-                    val rain = h.precipProbPct?.takeIf { it > 0 }?.let { "雨$it%" } ?: ""
+                    val rain = h.precipProbPct?.takeIf { it >= 20 }?.let { "(降水$it%)" } ?: ""
                     "$dayPrefix$hh:${"%.0f".format(h.tempC)}°${h.conditionLabel}$rain"
                 }
                 appendLine("- 未来48小时逐时预报：$hourlyStr")

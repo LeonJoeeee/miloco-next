@@ -212,7 +212,7 @@ class SemanticWatchEvaluator(
 
             val keywords = extractEffectiveKeywords(rule)
             if (keywords.isEmpty()) continue
-            val matched = keywords.any { kw -> kw in searchableText }
+            val matched = keywords.any { kw -> matchesPositiveKeyword(searchableText, kw) }
 
             val state = windows.getOrPut(rule.watchId) { SemanticWatchWindowState() }
             val windowMs = rule.durationSecs.coerceAtLeast(0) * 1_000L
@@ -287,6 +287,40 @@ class SemanticWatchEvaluator(
     }
 
     companion object {
+        private val NEGATION_MARKERS = listOf(
+            "无", "没有", "未见", "未发现", "未观察到", "看不到", "不见", "并非", "不是", "无人",
+            "no ", "not ", "none", "without",
+        )
+
+        internal fun matchesPositiveKeyword(text: String, keyword: String): Boolean {
+            if (keyword.isEmpty()) return false
+            var startIdx = 0
+            while (startIdx < text.length) {
+                val idx = text.indexOf(keyword, startIdx)
+                if (idx < 0) return false
+                val prefixStart = (idx - 6).coerceAtLeast(0)
+                val rawPrefix = text.substring(prefixStart, idx)
+                val clausePrefix = rawPrefix
+                    .substringAfterLast('，')
+                    .substringAfterLast('。')
+                    .substringAfterLast('！')
+                    .substringAfterLast('？')
+                    .substringAfterLast('；')
+                    .substringAfterLast(',')
+                    .substringAfterLast('.')
+                    .substringAfterLast(';')
+                    .substringAfterLast("但是")
+                    .substringAfterLast("但")
+                    .substringAfterLast("不过")
+                    .substringAfterLast("却")
+                    .substringAfterLast("而")
+                val negated = NEGATION_MARKERS.any { neg -> neg in clausePrefix }
+                if (!negated) return true
+                startIdx = idx + keyword.length
+            }
+            return false
+        }
+
         fun extractEffectiveKeywords(rule: SemanticWatchRule): List<String> {
             val explicit = rule.keywords.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
             if (explicit.isNotEmpty()) return explicit

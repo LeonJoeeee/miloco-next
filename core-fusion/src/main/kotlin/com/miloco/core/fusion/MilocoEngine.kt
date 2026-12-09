@@ -1750,8 +1750,38 @@ class MilocoEngine private constructor(
         val scenes = driver.cachedScenesSnapshot().ifEmpty {
             runCatching { driver.listScenes() }.getOrDefault(emptyList())
         }
+        fun normSceneKey(s: String): String = s.trim()
+            .replace(Regex("[「」『』《》\"'\\s]+"), "")
+            .lowercase()
+        val normClean = normSceneKey(cleanId)
+        val exactNameMatches = scenes.filter { normSceneKey(it.name) == normClean }
+        if (exactNameMatches.size > 1) {
+            val dupList = exactNameMatches.joinToString("，") { "${it.name}(${it.sceneId})" }
+            throw IllegalArgumentException("场景名 '$cleanId' 匹配到多个同名场景 [$dupList]，请使用精确的 sceneId 执行")
+        }
+        val fuzzyNameMatches = scenes.filter {
+            normClean.length >= 2 && (normSceneKey(it.name).contains(normClean) || normClean.contains(normSceneKey(it.name)))
+        }
         val target = scenes.firstOrNull { it.sceneId == cleanId }
-            ?: throw IllegalArgumentException("未在当前住宅场景目录中找到场景 '$cleanId'，已拒绝执行未知场景")
+            ?: scenes.firstOrNull { it.sceneId.equals(cleanId, ignoreCase = true) }
+            ?: exactNameMatches.singleOrNull()
+            ?: fuzzyNameMatches.singleOrNull()
+            ?: run {
+                val avail = scenes.take(10).joinToString("，") { "${it.name}(${it.sceneId})" }
+                val hint = if (avail.isNotEmpty()) "；当前可用场景：[$avail]" else ""
+                throw IllegalArgumentException("未在当前住宅场景目录中找到场景 '$cleanId'，已拒绝执行未知场景$hint")
+            }
+        val resolvedSceneId = target.sceneId
+        if (actor is CommandActor.Butler && resolvedSceneId != cleanId) {
+            val prevTs = lastButlerSceneTriggerAtMs[resolvedSceneId]
+            if (prevTs != null && (nowMs - prevTs) < butlerSceneCooldownMs) {
+                throw MilocoException.OverrideCooldownActive(
+                    deviceId = "scene:$resolvedSceneId",
+                    property = "trigger",
+                    untilMs = prevTs + butlerSceneCooldownMs,
+                )
+            }
+        }
 
         // Fail-closed guard: block opaque scenes whose name/ID implies unlocking doors, disarming security, or opening gas valves
         // unless an authorized adult explicitly confirmed them!
@@ -1772,17 +1802,17 @@ class MilocoEngine private constructor(
                     ShadowInterceptedAction(
                         tsMs = nowMs,
                         kind = "scene_trigger",
-                        target = target.sceneId,
+                        target = resolvedSceneId,
                         detail = "name=${target.name} actor=$actor reason=$reason",
                         roomId = target.roomId,
                     ),
                 )
             }
         } else {
-            driver.triggerScene(cleanId, nowMs)
+            driver.triggerScene(resolvedSceneId, nowMs)
         }
         if (actor is CommandActor.Butler) {
-            lastButlerSceneTriggerAtMs[cleanId] = nowMs
+            lastButlerSceneTriggerAtMs[resolvedSceneId] = nowMs
         }
 
         val actorLabel = when (actor) {

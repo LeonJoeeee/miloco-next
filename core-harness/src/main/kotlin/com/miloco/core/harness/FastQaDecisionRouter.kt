@@ -764,7 +764,7 @@ class FastQaDecisionRouter(
                 add(
                     FastQaQuestionSpec(
                         id = "p_need_vision",
-                        prompt = "用户是否明确要求你查看画面/找人找物，或声音疑似跌倒撞击等安全险情需要调看摄像头确认？（普通语音问答、开关设备或无关闲聊答 NO）只答 YES 或 NO。",
+                        prompt = "用户是否明确要求查看画面、询问房间有几个人/谁在场/在干嘛、找人找物，或声音疑似跌倒撞击等安全险情需要调看摄像头确认？（普通温湿度查询、开关设备或无关闲聊答 NO）只答 YES 或 NO。",
                     ),
                 )
             }

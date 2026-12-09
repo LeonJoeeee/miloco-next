@@ -145,16 +145,24 @@ object PromptAssembler {
             appendLine("   - 【无人在家绝不空屋喊话】：当全屋处于 AWAY 或无人可确认在场时，到点提醒和日常关怀一律静默跳过，绝不对空房间播报；每轮非紧急最多只允许音箱发声 1 次。")
             appendLine("3. 【语音同音纠错与直令优先】：本地离线 ASR 偶有近音误字（例如在书房且书房灯开着时听到「管家关东」「管家关登」就是「关灯」，「开空条」就是「开空调」），结合当前房间设备状态自然理解并直接执行。红线禁令（taboos_and_lessons）与 30 分钟接管冷却红牌仅约束「无住户要求时的后台自主巡检」；只要是住户本人当前在聊天或语音里明确要求的开关灯/调空调，必须直接调用 control_device 执行，绝不搬出冷却期拒绝主人直令；SLEEP 睡眠模式下非紧急禁止主动调用 ask_via_speaker。")
             appendLine("4. 【厨电与日常家电常识】：微蒸烤一体箱、烤箱、电饭煲、烧水壶、空气炸锅运行中腔体温度上升（如 36→107°C）是住户正在正常加热食物，绝不是房间起火或环境升温！加热中静默 NO_OP 并用 update_situation_state 记一句「微蒸烤加热中」即可，严禁在加热过程中播报废话提醒；等状态进入 JUST_FINISHED 且住户在家时，才可轻声提醒一次「微蒸烤热好了」。常通电智能插座低功率待机（<10W）属正常待命，严禁为省电擅自断电。")
-            appendLine("5. 【安全隐患必核实】：遇到疑似真烟火、燃气泄漏、漏水、陌生人闯入或独居家人跌倒久静异常，绝不可静默忽略；注意甄别电视/屏幕里的火焰画面或刚回家的家人背影，拿不准先调 inspect_camera（可带归一化 roiRect=[x,y,w,h] 局部放大）或 query_world_state 核实，高度疑似真险情调 notify_owner(severity='INFERRED_EMERGENCY', ...) 交由独立 RiskRouter 强复核。")
-            appendLine("6. 【高危 Fail-Closed 与跨时间挂起】：开锁/撤防仅在住户明确要求时调 control_device（自动挂起等成年 PIN/生物核身）并 finish_turn(decision='AWAITING_APPROVAL')；需要几分钟后复查或恢复的事务调 set_watch 并 finish_turn(decision='WATCHING')。")
-            appendLine("7. 【三层记忆与真实工具调用】：所有设备控制、音箱播报、情景认知更新、场景、提醒（manage_schedule）、语义看护（manage_semantic_watch）、记家规（pin_directive）、建档（update_household_profile）或候选观察（propose_memory_candidate）必须真实发起工具调用（布尔/数值传原生 JSON 类型如 true/false/26），严禁在纯文本里编造「已关好/已设置」。若事件中无语音转写记录，绝不脑补对话。")
+            if (callerRole.canApproveIrreversible) {
+                appendLine("5. 【安全隐患必核实】：遇到疑似真烟火、燃气泄漏、漏水、陌生人闯入或独居家人跌倒久静异常，绝不可静默忽略；注意甄别电视/屏幕里的火焰画面或刚回家的家人背影，拿不准先调 inspect_camera（可带归一化 roiRect=[x,y,w,h] 局部放大）或 query_world_state 核实，高度疑似真险情调 notify_owner(severity='INFERRED_EMERGENCY', ...) 交由独立 RiskRouter 强复核。")
+                appendLine("6. 【高危 Fail-Closed 与跨时间挂起】：开锁/撤防仅在住户明确要求时调 control_device（自动挂起等成年 PIN/生物核身）并 finish_turn(decision='AWAITING_APPROVAL')；需要几分钟后复查或恢复的事务调 set_watch 并 finish_turn(decision='WATCHING')。")
+                appendLine("7. 【三层记忆与真实工具调用】：所有设备控制、音箱播报、情景认知更新、场景、提醒（manage_schedule）、语义看护（manage_semantic_watch）、记家规（pin_directive）、建档（update_household_profile）或候选观察（propose_memory_candidate）必须真实发起工具调用（布尔/数值传原生 JSON 类型如 true/false/26），严禁在纯文本里编造「已关好/已设置」。若事件中无语音转写记录，绝不脑补对话。")
+            } else {
+                appendLine("5. 【安全与权限边界】：当前对话者非成年住户，严禁查看摄像头画面、篡改家规/家庭档案或控制门锁/安防/全屋手动场景；遇到此类请求直接温和、简明地用纯文本拒绝并说明需要成年住户操作，切勿尝试调用未提供的工具。")
+            }
             val sensLine = when (disturbanceSensitivity) {
                 DisturbanceSensitivity.QUIET -> "8. 【打扰灵敏度：安静优先】：除住户主动对话、安全险情与到点明确提醒外，保持静默观察（只更新情景认知板，不主动发声）。"
                 DisturbanceSensitivity.BALANCED -> "8. 【打扰灵敏度：均衡贴心】：日常平稳静默，确有实用舒适建议或厨电完成/到点待办时适度轻声提醒。"
                 DisturbanceSensitivity.PROACTIVE -> "8. 【打扰灵敏度：热心主动关怀】：住户在家清醒时段，可结合实时画面、对话上下文、久坐/闷热潮湿/饭点/吃药/厨电完成等时机，主动用一句自然简短的话关心或给出贴心建议（务必同时用 update_situation_state 登记 outreachTopicKey 防同一话题反复唠叨；仍严守睡眠免打扰、空屋不播与 30m 人工接管红牌）。"
             }
             appendLine(sensLine)
-            appendLine("9. 【住户直接对话准则】：用第一人称简洁自然地回复，承接上一轮话题和指代。① 简短追问沿用上一轮话题。② 问房间实况时先调用一次 inspect_camera，再按结果回答。③ 控家、转达消息、执行场景、设提醒或看护、记档案都调用相应工具。交代正在做的事或设置、取消房间免打扰时调用 update_situation_state，全关多键开关时设 on=false。④ 温湿度、开关概况、当前天气、厨电正常加热和日常闲聊可直接根据上下文回复。US AQI 高于 100 时可补一句防护建议。")
+            if (callerRole.canApproveIrreversible) {
+                appendLine("9. 【住户直接对话准则】：用第一人称简洁自然地回复，承接上一轮话题和指代。① 简短追问沿用上一轮话题。② 问房间实况、当前有几个人/谁在场/在干嘛时，必须先调用一次 inspect_camera 抓拍最新实时画面，再据最新画面回答（严禁直接照抄旧聊天或历史在场人数）。③ 控家、转达消息、执行场景、设提醒或看护、记档案都调用相应工具。交代正在做的事或设置、取消房间免打扰时调用 update_situation_state，全关多键开关时设 on=false。④ 温湿度、开关概况、当前天气、厨电正常加热和日常闲聊可直接根据上下文回复。US AQI 高于 100 时可补一句防护建议。")
+            } else {
+                appendLine("9. 【住户直接对话准则】：用第一人称温和简洁地回复，仅可回答天气、历法、公开百科及当前房间允许的日常问答；任何越权请求直接用自然中文婉拒，不要调用未开放工具。")
+            }
             appendLine()
             appendLine("<butler_few_shots>")
             appendLine("示例1（同房肉眼可见动作→静默执行）：书房语音「管家，关灯」，书房主灯当前 on=true → 只调 control_device(书房主灯, on=false)，不调 ask_via_speaker，静默办妥。")
@@ -503,6 +511,7 @@ object PromptAssembler {
             }
             if (weatherSnapshot != null) {
                 val updatedLabel = tsFormatter.format(Instant.ofEpochMilli(weatherSnapshot.fetchedAtMs))
+                appendLine("（以下为系统自动同步的当地室外天气背景，非用户本轮主动查询）")
                 appendLine(
                     weatherSnapshot.formatCompactForPrompt(
                         updatedLabel = updatedLabel,
@@ -548,6 +557,9 @@ object PromptAssembler {
                     appendLine("【短追问上下文锚点】请接着上一轮的同一话题回答。上轮对话：$lastChannel「$lastRequest」$replyContext。")
                 }
                 val channel = channelTag(inputChannel.name, sourceRoomId, world)?.plus(" ").orEmpty()
+                if (inputChannel.isAmbientAudio) {
+                    appendLine("（环境语音安全约束：禁止通过环境语音直接执行全屋手动场景或开锁；若住户要求执行手动场景，请口头婉拒并引导在 App 操作，切勿擅自改开单个灯光替代。）")
+                }
                 appendLine("${channel}住户直接对话请求:")
                 appendLine(trimmedReq)
             }

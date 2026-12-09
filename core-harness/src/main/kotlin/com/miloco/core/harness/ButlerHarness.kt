@@ -2466,15 +2466,16 @@ class ButlerHarness(
                 }
             }
 
+            val effectiveToolCalls = if (stepTools.isEmpty()) emptyList() else resp.toolCalls
             messages.add(
                 ChatMessage(
                     role = ChatRole.ASSISTANT,
                     content = resp.content,
-                    toolCalls = resp.toolCalls,
+                    toolCalls = effectiveToolCalls,
                 ),
             )
 
-            if (resp.toolCalls.isEmpty()) {
+            if (effectiveToolCalls.isEmpty()) {
                 stepTraces.add(
                     HarnessStepTrace(
                         stepIndex = step,
@@ -2533,9 +2534,7 @@ class ButlerHarness(
                 }
                 val rawProse = resp.content.trim()
                 val fallbackSummary = when {
-                    inputChannel.isAmbientAudio &&
-                        !turnLoopState.lastSpokenPrompt.isNullOrBlank() &&
-                        (rawProse.isEmpty() || isMetaAuditSummaryText(rawProse)) ->
+                    inputChannel.isAmbientAudio && !turnLoopState.lastSpokenPrompt.isNullOrBlank() ->
                         turnLoopState.lastSpokenPrompt!!.trim()
                     rawProse.isNotEmpty() -> rawProse
                     !turnLoopState.lastSpokenPrompt.isNullOrBlank() -> turnLoopState.lastSpokenPrompt!!.trim()
@@ -2553,8 +2552,8 @@ class ButlerHarness(
 
             // Partition tool calls into Category A (parallel read-only) vs Category B/C/D (serial guarded)
             // Execution-side hard enforcement: PASSIVE_OBSERVER NEVER dispatches read-only or actuation tools outside allowlist!
-            val readOnlyCalls = resp.toolCalls.filter { it.name in READ_ONLY_TOOL_NAMES && !isFinalizerStep && !isPassiveObserver }
-            val serialCalls = resp.toolCalls.filter { it !in readOnlyCalls }
+            val readOnlyCalls = effectiveToolCalls.filter { it.name in READ_ONLY_TOOL_NAMES && !isFinalizerStep && !isPassiveObserver }
+            val serialCalls = effectiveToolCalls.filter { it !in readOnlyCalls }
             val resultsByCallId = LinkedHashMap<String, Pair<String, String>>()
             val durationByCallId = LinkedHashMap<String, Long>()
             val evidenceByCallId = LinkedHashMap<String, Triple<String, String, Int>>()
@@ -2706,8 +2705,8 @@ class ButlerHarness(
             }
 
             // Append all tool outputs in original tool_calls order for next step & record full HarnessStepTrace
-            val stepToolTraces = ArrayList<ToolCallTrace>(resp.toolCalls.size)
-            for (tc in resp.toolCalls) {
+            val stepToolTraces = ArrayList<ToolCallTrace>(effectiveToolCalls.size)
+            for (tc in effectiveToolCalls) {
                 val (name, resultText) = resultsByCallId[tc.id] ?: (tc.name to "SKIPPED")
                 val dur = durationByCallId[tc.id] ?: 0L
                 val ok = isToolResultSucceeded(resultText)
@@ -2763,7 +2762,7 @@ class ButlerHarness(
             // stop offering tools on the next step so small local models cannot loop until maxAgentSteps!
             // Waiting for 2 consecutive duplicate steps preserves multi-action turns (e.g. TV on + set volume)
             // where the model accidentally repeats step 1 before invoking the 2nd action!
-            val stepOnlyRepeatedDuplicates = resp.toolCalls.isNotEmpty() && resp.toolCalls.all { tc ->
+            val stepOnlyRepeatedDuplicates = effectiveToolCalls.isNotEmpty() && effectiveToolCalls.all { tc ->
                 val r = resultsByCallId[tc.id]?.second.orEmpty()
                 r.startsWith("ALREADY_EXECUTED_IN_THIS_TURN") ||
                     r.startsWith("ALREADY_QUEUED_FOR_APPROVAL_IN_THIS_TURN") ||
@@ -3321,10 +3320,11 @@ class ButlerHarness(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (!inputChannel.isAmbientAudio) return
-        if (state.routineSpokenInTurn || state.voiceBlockedQuietHours) return
+        if (state.routineSpokenInTurn) return
         if (engine.isPerceptionPaused()) return
         val rawRoom = sourceRoomId ?: primaryRoom ?: "living_room"
         val spokenRoom = resolveCanonicalRoomId(rawRoom, world) ?: rawRoom
+        if (spokenRoom in state.blockedVoiceRooms) return
         val isDirectReply = !directUserRequest.isNullOrBlank()
         if (isRoomVoiceBlocked(spokenRoom, nowMs, allowBusyRoomDirectReply = isDirectReply)) return
         val cleanSummary = finalSummary.trim()
@@ -3341,13 +3341,19 @@ class ButlerHarness(
             act.startsWith("update_situation") || act.startsWith("memory:") || act.startsWith("propose_memory")
         }
         if (onlySilentSituationOrMemory) return
-        // If a reversible device or scene action succeeded and the Butler intentionally skipped ask_via_speaker,
-        // respect SILENT execution (e.g. turning off a visible same-room light right in front of the user)!
-        val performedSilentAction = state.actionsTaken.any { act ->
-            act.startsWith("scene:") ||
-                (act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:"))
+        // If a reversible SAME-ROOM visible device action succeeded and the Butler intentionally skipped ask_via_speaker,
+        // respect SILENT execution (e.g. turning off a visible same-room light right in front of the user);
+        // CROSS-ROOM actions (e.g. turning off bedroom AC from the study) MUST still speak confirmation!
+        val deviceRoomById = world.rooms.flatMap { r -> r.devices.map { it.id to r.roomId } }.toMap()
+        val executedDeviceActions = state.actionsTaken.filter { act ->
+            act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:")
         }
-        if (performedSilentAction) return
+        val performedSameRoomSilentAction = state.actionsTaken.any { it.startsWith("scene:") } ||
+            (executedDeviceActions.isNotEmpty() && executedDeviceActions.all { act ->
+                val devId = act.substringBefore("=").substringBeforeLast(".")
+                deviceRoomById[devId] == spokenRoom
+            })
+        if (performedSameRoomSilentAction) return
 
         val spokenText = truncateForSpokenTts(if (state.ambientLockDenied) AMBIENT_LOCK_GUIDANCE else cleanSummary)
         if (spokenText.isEmpty()) return
@@ -3375,7 +3381,7 @@ class ButlerHarness(
         var escalatedEmergency: Boolean = false,
         var explicitFinish: Pair<TurnDecision, String>? = null,
         var routineSpokenInTurn: Boolean = false,
-        var voiceBlockedQuietHours: Boolean = false,
+        val blockedVoiceRooms: MutableSet<String> = LinkedHashSet(),
         var ambientLockDenied: Boolean = false,
         var lastSpokenPrompt: String? = null,
         var emptyReplyRetried: Boolean = false,
@@ -3438,7 +3444,7 @@ class ButlerHarness(
         return when (tc.name) {
             "control_device" -> {
                 if (isFinalizerStep) {
-                    "FINALIZER_STEP_RESTRICTED: 第 5 步收尾阶段禁止下发设备动作"
+                    "FINALIZER_STEP_RESTRICTED: 收尾阶段禁止下发设备动作"
                 } else {
                     val rawDevInput = args["deviceId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val allDevices = world.rooms.flatMap { it.devices }
@@ -3517,7 +3523,17 @@ class ButlerHarness(
                             return "ALREADY_QUEUED_FOR_APPROVAL_IN_THIS_TURN: $devId.$prop=$rawVal 本轮已弹出安全核身卡片等待成年住户确认，尚未执行，请勿重复调用，直接简洁告知住户确认。"
                         }
                         if (controlDedupKey in state.executedControlKeys) {
-                            return "ALREADY_EXECUTED_IN_THIS_TURN: $devId.$prop=$rawVal 本轮已成功执行，请勿重复调用，直接用简洁中文回复住户或结束本轮。"
+                            val liveDev = engine.worldSummary().rooms.flatMap { it.devices }.firstOrNull { it.id == devId }
+                            val stillOnGangs = liveDev?.properties?.entries
+                                ?.filter { (k, v) -> k.startsWith("switch_") && k != prop && v is JsonPrimitive && v.content.equals("true", ignoreCase = true) }
+                                ?.map { (k, _) -> liveDev.propertyLabels[k]?.let { "$it($k)" } ?: k }
+                                .orEmpty()
+                            val gangHint = if (stillOnGangs.isNotEmpty() && liveDev?.writableProperties?.contains("on") == true) {
+                                "注意：该多键设备仍有其他灯路开启 [${stillOnGangs.joinToString("、")}]，若需全部关闭请传 property=\"on\", value=false。"
+                            } else {
+                                "请勿重复调用，直接用简洁中文回复住户或结束本轮。"
+                            }
+                            return "ALREADY_EXECUTED_IN_THIS_TURN: $devId.$prop=$rawVal 本轮已成功执行，$gangHint"
                         }
                         val reasonText = args["reason"]?.jsonPrimitive?.contentOrNull ?: "管家情景主动调节"
 
@@ -3544,7 +3560,8 @@ class ButlerHarness(
                                     state.executedControlKeys.add(controlDedupKey)
                                     val desc = "$devId.$prop=$rawVal"
                                     actionsTaken.add(desc)
-                                    "EXECUTED: $desc"
+                                    val devLabel = targetDev?.name?.takeIf { it.isNotBlank() }?.let { "$it($devId)" } ?: devId
+                                    "EXECUTED: $devLabel.$prop=$rawVal"
                                 }
                                 is CommandOutcome.QueuedForApproval -> {
                                     state.queuedApprovalControlKeys.add(controlDedupKey)
@@ -3570,7 +3587,7 @@ class ButlerHarness(
 
             "trigger_scene" -> {
                 if (isFinalizerStep) {
-                    "FINALIZER_STEP_RESTRICTED: 第 5 步收尾阶段禁止触发场景"
+                    "FINALIZER_STEP_RESTRICTED: 收尾阶段禁止触发场景"
                 } else if (!callerRole.canApproveIrreversible || inputChannel.isAmbientAudio) {
                     "RBAC_DENIED: 当前调用来源或角色无权通过环境语音触发全屋手动场景"
                 } else {
@@ -3579,9 +3596,18 @@ class ButlerHarness(
                     if (sceneId.isEmpty()) {
                         "INVALID_ARGUMENTS: trigger_scene 必须提供非空的 sceneId"
                     } else {
-                        val existingLedger = engine.store.getActionLedger(baseButlerSeq, "trigger_scene", sceneId)
+                        val normInputScene = sceneId.replace(Regex("[「」『』《》\"'\\s]+"), "").lowercase()
+                        val canonicalSceneId = engine.cachedScenes().let { scs ->
+                            scs.firstOrNull { it.sceneId == sceneId }?.sceneId
+                                ?: scs.firstOrNull { it.sceneId.equals(sceneId, ignoreCase = true) }?.sceneId
+                                ?: scs.filter { it.name.replace(Regex("[「」『』《》\"'\\s]+"), "").lowercase() == normInputScene }
+                                    .singleOrNull()?.sceneId
+                                ?: sceneId
+                        }
+                        val existingLedger = engine.store.getActionLedger(baseButlerSeq, "trigger_scene", canonicalSceneId)
+                            ?: engine.store.getActionLedger(baseButlerSeq, "trigger_scene", sceneId)
                         if (existingLedger != null) {
-                            "DEDUPLICATED_SCENE: 本窗口已触发场景 $sceneId，不重复执行"
+                            "DEDUPLICATED_SCENE: 本窗口已触发场景 $canonicalSceneId，不重复执行"
                         } else {
                             val actionNowMs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
                             try {
@@ -3595,7 +3621,7 @@ class ButlerHarness(
                                     ActionLedgerEntry(
                                         baseButlerSeq = baseButlerSeq,
                                         actionKind = "trigger_scene",
-                                        targetKey = sceneId,
+                                        targetKey = triggered.sceneId,
                                         targetValue = JsonPrimitive(triggered.name),
                                         status = ActionLedgerStatus.SUCCEEDED,
                                         updatedAtMs = actionNowMs,
@@ -3632,7 +3658,7 @@ class ButlerHarness(
                     if (prompt.isEmpty()) {
                         "INVALID_ARGUMENTS: shortPrompt 不能为空"
                     } else if ((isRoomVoiceBlocked(roomId, nowMs, allowBusyRoomDirectReply = isDirectVoiceReplyToSourceRoom)) && priority != TurnPriority.SAFETY) {
-                        state.voiceBlockedQuietHours = true
+                        state.blockedVoiceRooms.add(roomId)
                         "BLOCKED_QUIET_HOURS: 当前房间处于睡眠/不可语音打扰状态或全屋 SLEEP 模式，非紧急场景禁止音箱发声"
                     } else {
                         val actionNowMs = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
