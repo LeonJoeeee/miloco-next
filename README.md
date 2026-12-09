@@ -75,7 +75,7 @@
 ## 五、快速试用
 
 ### 方式 1：直接下载体验 Android APK（最推荐，开箱即用）
-1. 前往本仓库 **[Releases](https://github.com/LeonJoeeee/miloco-next/releases)** 页面下载最新的 `miloco-next-v6.0.0-arm64-v8a.apk` 安装到 Android 10+（推荐骁龙 8 系 16GB 旗舰机或闲置机）。
+1. 前往本仓库 **[Releases](https://github.com/LeonJoeeee/miloco-next/releases)** 页面下载最新的 `miloco-next-v6.0.1-arm64-v8a.apk` 安装到 Android 10+（推荐骁龙 8 系 16GB 旗舰机或闲置机）。
 2. 打开 App，选择「作为家庭主机」，无需命令行即可：
    - **纯本地试用（零 API Key）**：在「我的 → AI 引擎与模型」开启纯本地模式并导入/下载 `Gemma 4 E4B` GGUF 三件套（主模型 + `mmproj` + `mtp`），体验端侧 128K + FastQA 离线推理；
    - **接真实米家体验**：在「我的」扫码登录小米账号自动拉取全屋设备与房间，体验 1:1 米家控制、对话建档、48h/14d 气象、工程透视台与隐私休眠；
