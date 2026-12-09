@@ -1,0 +1,160 @@
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 8443bb7..36b8033 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -724,7 +724,11 @@ static bool htp_matmul_is_hmx_eligible(
+     }
+ 
+     const int m = is_matmul_id ? ne12 : ne11;
+-    if (m <= HTP_MM_HMX_MIN_NROWS) {
++    static const int env_hmx_min_nrows = []() {
++        const char * s = std::getenv("GGML_HEXAGON_HMX_MIN_NROWS");
++        return (s && s[0]) ? std::atoi(s) : 2;
++    }();
++    if (m <= env_hmx_min_nrows) {
+         return false;
+     }
+ 
+@@ -815,7 +819,12 @@ static bool htp_kparams_solve_hmx_mm(
+         m_for_solver          = (int) std::max(m_dev0, m_last);
+         m_for_solver_padded   = hex_round_up(std::max(m_for_solver, 32), 32);
+     }
+-    const bool pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
++    static const int env_hmx_pipe_min = []() {
++        const char * s = std::getenv("GGML_HEXAGON_HMX_PIPE_MIN");
++        return (s && s[0]) ? std::atoi(s) : 2;
++    }();
++    const bool want_pipeline  = is_matmul_id ? false : (m_for_solver > env_hmx_pipe_min);
++    bool       pipeline       = want_pipeline;
+     const bool is_batched_val = is_matmul_id ? false : is_batched;
+     const int  group_size     = (ne02 > 0 ? ne12 / ne02 : 1);
+ 
+@@ -826,14 +835,15 @@ static bool htp_kparams_solve_hmx_mm(
+     int act_hvx_selected = 0;
+ 
+     const uint8_t  f16_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_F16_BATCHED : HTP_MM_KERNEL_HMX_F16_2D;
+-    uint8_t        kernel_type     = f16_kernel_type;
++    uint8_t        init_kernel_type = f16_kernel_type;
+     const uint32_t min_k           = htp_hmx_w8a8_min_k((int) wtype);
+     const bool     needs_scale     = ggml_needs_scale((ggml_type) wtype);
+     const bool     allow_w8a8      = (opt_mm_select >= 3) && (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
+     if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 &&
+         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
+-        kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
++        init_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
+     }
++    uint8_t kernel_type = init_kernel_type;
+ 
+     // unscaled NVFP4/F8_E4M3 weights can overflow FP16 HMX accumulation
+     const bool has_fused_scale = (scale_size > 0);
+@@ -849,54 +859,74 @@ static bool htp_kparams_solve_hmx_mm(
+     }
+ 
+     const size_t norm_size = has_norm ? htp_mm_fused_norm_vtcm_bytes((uint32_t) ne00_padded) : 0;
+-    size_t bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
++    const size_t init_bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
++    size_t bias_size = init_bias_size;
+     const size_t res_out_elem_size = dst ? ggml_type_size(dst->type) : sizeof(float);
+-    if (!is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
+-        if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, m_for_solver, group_size, n_hvx, pipeline, bias_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+-            use_grouped = true;
+-        }
+-    }
+ 
+-    if (!use_grouped) {
+-        // HMX 2D DMA-writes output slices per (mc, nc) chunk and streams 2D residual slices when pipelined.
+-        const size_t res_in_elem_size  = (pipeline && !is_matmul_id && bias_is_2d) ? ggml_type_size(bias->type) : 0;
+-        if (res_in_elem_size > 0) {
+-            bias_size = 0;
++    auto try_solve = [&](bool use_pipe) -> bool {
++        pipeline = use_pipe;
++        kernel_type = init_kernel_type;
++        bias_size = init_bias_size;
++        m_chunk = 0;
++        n_chunk = 0;
++        vtcm_size = 0;
++        use_grouped = false;
++        act_hvx_selected = 0;
++
++        if (!is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
++            if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, m_for_solver, group_size, n_hvx, use_pipe, bias_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
++                use_grouped = true;
++            }
+         }
+ 
+-        int m_id_rows = 0;
+-        if (dst && is_matmul_id) {
+-            const int n_experts = ne02 > 0 ? ne02 : 1;
+-            const size_t total_expert_rows = (size_t) dst->ne[1] * dst->ne[2];
+-            int m_per_expert = (int) ((total_expert_rows + n_experts - 1) / n_experts);
+-            if (mdev_count > 1) {
+-                m_per_expert = (m_per_expert + (int) mdev_count - 1) / (int) mdev_count;
++        if (!use_grouped) {
++            // HMX 2D DMA-writes output slices per (mc, nc) chunk and streams 2D residual slices when pipelined.
++            const size_t res_in_elem_size  = (use_pipe && !is_matmul_id && bias_is_2d) ? ggml_type_size(bias->type) : 0;
++            if (res_in_elem_size > 0) {
++                bias_size = 0;
+             }
+-            m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
+-        }
+-        const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
+-        // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
+-        const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
+-        if (is_glu) {
+-            if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
++
++            int m_id_rows = 0;
++            if (dst && is_matmul_id) {
++                const int n_experts = ne02 > 0 ? ne02 : 1;
++                const size_t total_expert_rows = (size_t) dst->ne[1] * dst->ne[2];
++                int m_per_expert = (int) ((total_expert_rows + n_experts - 1) / n_experts);
++                if (mdev_count > 1) {
++                    m_per_expert = (m_per_expert + (int) mdev_count - 1) / (int) mdev_count;
++                }
++                m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
++            }
++            const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
++            // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
++            const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
++            if (is_glu) {
++                if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, use_pipe, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
++                    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
++                        kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
++                        if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, use_pipe, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
++                            return false;
++                        }
++                    } else {
++                        return false;
++                    }
++                }
++            } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, use_pipe, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                 if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+-                    kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
+-                    if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
++                    kernel_type = f16_kernel_type;
++                    if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, use_pipe, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                         return false;
+                     }
+                 } else {
+                     return false;
+                 }
+             }
+-        } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+-            if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+-                kernel_type = f16_kernel_type;
+-                if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+-                    return false;
+-                }
+-            } else {
+-                return false;
+-            }
++        }
++        return true;
++    };
++
++    if (!try_solve(want_pipeline)) {
++        if (!want_pipeline || !try_solve(false)) {
++            return false;
+         }
+     }
+ 

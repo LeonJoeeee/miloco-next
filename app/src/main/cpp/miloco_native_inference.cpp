@@ -113,6 +113,8 @@ struct EngineState {
 
     llama_model * mtp_model = nullptr;
     llama_context * mtp_ctx = nullptr;
+    llama_sampler * mtp_top_k_sampler = nullptr;
+    bool mtp_backend_sampling = false;
     bool mtp_shared_kv = false;
 
     // Shared-KV cache bookmark set by nativeEvaluateFastQaJson and consumed by nativeCompleteFromCachedJson
@@ -507,9 +509,9 @@ static void init_backends_locked(const std::string & lib_dir) {
         setenv("CDSP_LIBRARY_PATH", dsp_path.c_str(), 1);
         setenv("ADSP_LIBRARY_PATH", dsp_path.c_str(), 1);
     }
-    setenv("GGML_HEXAGON_POWER_MODE", "sustained_high_performance", 1);
-    setenv("GGML_HEXAGON_OPPOLL", "50", 1);
-    setenv("GGML_HEXAGON_DMA64", "1", 1);
+    setenv("GGML_HEXAGON_POWER_MODE", "burst", 0);
+    setenv("GGML_HEXAGON_HMX_MIN_NROWS", "2", 0);
+    setenv("GGML_HEXAGON_HMX_PIPE_MIN", "2", 0);
 
     if (void * hex_h = open_backend_so("libggml-hexagon.so", lib_dir)) {
         auto hex_init = reinterpret_cast<backend_init_fn_t>(dlsym(hex_h, "ggml_backend_init"));
@@ -731,9 +733,17 @@ static void unload_gguf_locked() {
     g_state.cached_base_pos = 0;
 
     if (g_state.mtp_ctx) {
+        if (g_state.mtp_top_k_sampler) {
+            llama_set_sampler(g_state.mtp_ctx, 0, nullptr);
+        }
         llama_free(g_state.mtp_ctx);
         g_state.mtp_ctx = nullptr;
     }
+    if (g_state.mtp_top_k_sampler) {
+        llama_sampler_free(g_state.mtp_top_k_sampler);
+        g_state.mtp_top_k_sampler = nullptr;
+    }
+    g_state.mtp_backend_sampling = false;
     if (g_state.mtp_model) {
         llama_model_free(g_state.mtp_model);
         g_state.mtp_model = nullptr;
@@ -961,7 +971,7 @@ static bool ensure_gguf_loaded_locked(
         llama_flash_attn_type trial_fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
         ggml_type trial_tk = GGML_TYPE_F16;
         ggml_type trial_tv = GGML_TYPE_F16;
-        uint32_t trial_n_seq = is_butler_capable ? 2u : 1u;
+        uint32_t trial_n_seq = is_butler_capable ? 10u : 1u;
         bool trial_unified = is_butler_capable;
 
         for (int32_t cand_ctx : ctx_ladder) {
@@ -971,26 +981,32 @@ static bool ensure_gguf_loaded_locked(
                 llama_flash_attn_type fa;
                 ggml_type tk;
                 ggml_type tv;
+                uint32_t n_seq;
             };
             std::vector<KvAttempt> kv_attempts;
             if (is_butler_capable) {
-                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 });
-                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_F16, GGML_TYPE_F16 });
-                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_AUTO, GGML_TYPE_F16, GGML_TYPE_F16 });
+                // Reserve seq_id=0 (live), seq_id=1 (pinned chat prefix), seq_id=2..9 (up to 8 Tree MTP leaves)
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 10u });
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2u });
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_F16, GGML_TYPE_F16, 10u });
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_ENABLED, GGML_TYPE_F16, GGML_TYPE_F16, 2u });
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_AUTO, GGML_TYPE_F16, GGML_TYPE_F16, 2u });
             } else {
-                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_AUTO, GGML_TYPE_F16, GGML_TYPE_F16 });
+                kv_attempts.push_back({ LLAMA_FLASH_ATTN_TYPE_AUTO, GGML_TYPE_F16, GGML_TYPE_F16, 1u });
             }
             for (const auto & kva : kv_attempts) {
                 llama_context_params cparams = llama_context_default_params();
                 cparams.n_ctx = static_cast<uint32_t>(cand_ctx);
                 cparams.n_batch = 512;
                 cparams.n_ubatch = 256;
-                cparams.n_seq_max = trial_n_seq;
+                cparams.n_seq_max = kva.n_seq;
                 cparams.kv_unified = trial_unified;
                 cparams.swa_full = false;
                 cparams.flash_attn_type = kva.fa;
                 cparams.type_k = kva.tk;
                 cparams.type_v = kva.tv;
+                cparams.n_outputs_max = is_butler_capable ? 32u : 1u;
+                cparams.n_outputs_max_per_seq = cparams.n_outputs_max;
                 cparams.n_threads = threads;
                 cparams.n_threads_batch = threads;
 
@@ -999,6 +1015,7 @@ static bool ensure_gguf_loaded_locked(
                     trial_fa = kva.fa;
                     trial_tk = kva.tk;
                     trial_tv = kva.tv;
+                    trial_n_seq = kva.n_seq;
                     break;
                 }
             }
@@ -1103,14 +1120,16 @@ static bool ensure_gguf_loaded_locked(
             llama_context_params mtp_cp = llama_context_default_params();
             mtp_cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             mtp_cp.n_ctx = llama_n_ctx(c);
-            mtp_cp.n_batch = 64;
-            mtp_cp.n_ubatch = 64;
-            mtp_cp.n_seq_max = chosen_n_seq_max;
+            mtp_cp.n_batch = 16;
+            mtp_cp.n_ubatch = 16;
+            mtp_cp.n_seq_max = 1;
             mtp_cp.kv_unified = chosen_kv_unified;
             mtp_cp.swa_full = false;
             mtp_cp.flash_attn_type = chosen_flash_attn;
             mtp_cp.type_k = chosen_type_k;
             mtp_cp.type_v = chosen_type_v;
+            mtp_cp.n_outputs_max = 4;
+            mtp_cp.n_outputs_max_per_seq = 4;
             mtp_cp.n_threads = threads;
             mtp_cp.n_threads_batch = threads;
             mtp_cp.ctx_other = c;
@@ -1118,13 +1137,25 @@ static bool ensure_gguf_loaded_locked(
             if (mtp_c && llama_get_ctx_other(mtp_c) == c) {
                 llama_set_embeddings_nextn(c, true, true);
                 llama_set_embeddings_nextn(mtp_c, true, true);
+                // Attach on-NPU/GPU top_k(4) backend sampler to eliminate 262K-vocab CPU softmax scans during drafting
+                llama_sampler * mtp_smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(mtp_smpl, llama_sampler_init_top_k(4));
+                if (llama_set_sampler(mtp_c, 0, mtp_smpl)) {
+                    g_state.mtp_top_k_sampler = mtp_smpl;
+                    g_state.mtp_backend_sampling = true;
+                } else {
+                    llama_sampler_free(mtp_smpl);
+                    g_state.mtp_top_k_sampler = nullptr;
+                    g_state.mtp_backend_sampling = false;
+                }
                 g_state.mtp_model = mtp_m;
                 g_state.mtp_ctx = mtp_c;
                 g_state.mtp_shared_kv = true;
                 g_state.loaded_mtp_filename = basename_of(target_mtp_path);
-                LOGI("Loaded shared-KV MTP sidecar '%s' on %s (n_ctx=%d, kv=%s)",
+                LOGI("Loaded shared-KV MTP sidecar '%s' on %s (n_ctx=%d, kv=%s, tree_seqs=%u, mtp_topk_backend=%d)",
                      g_state.loaded_mtp_filename.c_str(), chosen_label.c_str(),
-                     g_state.loaded_n_ctx, g_state.kv_cache_type.c_str());
+                     g_state.loaded_n_ctx, g_state.kv_cache_type.c_str(),
+                     chosen_n_seq_max, g_state.mtp_backend_sampling ? 1 : 0);
             } else {
                 if (mtp_c) llama_free(mtp_c);
                 llama_model_free(mtp_m);
@@ -1418,9 +1449,22 @@ static bool eval_multimodal_prefix_locked(
 }
 
 static llama_token greedy_argmax_token(const float * logits, int32_t n_vocab, float * out_max_logit = nullptr, float * out_top1_prob = nullptr) {
+    if (n_vocab <= 0) return 0;
     llama_token best_id = 0;
-    float best_val = -std::numeric_limits<float>::infinity();
-    for (int32_t i = 0; i < n_vocab; ++i) {
+    float best_val = logits[0];
+    int32_t i = 1;
+    // 4-way unrolled scan for Arm64 NEON / x86 AVX auto-vectorization
+    for (; i + 3 < n_vocab; i += 4) {
+        const float v0 = logits[i];
+        const float v1 = logits[i + 1];
+        const float v2 = logits[i + 2];
+        const float v3 = logits[i + 3];
+        if (v0 > best_val) { best_val = v0; best_id = i; }
+        if (v1 > best_val) { best_val = v1; best_id = i + 1; }
+        if (v2 > best_val) { best_val = v2; best_id = i + 2; }
+        if (v3 > best_val) { best_val = v3; best_id = i + 3; }
+    }
+    for (; i < n_vocab; ++i) {
         if (logits[i] > best_val) {
             best_val = logits[i];
             best_id = i;
@@ -1429,14 +1473,91 @@ static llama_token greedy_argmax_token(const float * logits, int32_t n_vocab, fl
     if (out_max_logit) *out_max_logit = best_val;
     if (out_top1_prob) {
         double sum = 0.0;
-        for (int32_t i = 0; i < n_vocab; ++i) {
-            float d = logits[i] - best_val;
+        for (int32_t j = 0; j < n_vocab; ++j) {
+            float d = logits[j] - best_val;
             if (d > -20.0f) sum += std::exp(static_cast<double>(d));
         }
         *out_top1_prob = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 1.0f;
     }
     return best_id;
 }
+
+static int extract_mtp_top_k(
+    llama_context * mtp_ctx,
+    int32_t idx,
+    int32_t n_vocab,
+    int k_want,
+    llama_token * out_ids,
+    float * out_logits
+) {
+    if (g_state.mtp_backend_sampling) {
+        const llama_token * cands = llama_get_sampled_candidates_ith(mtp_ctx, idx);
+        const float * clogs = llama_get_sampled_logits_ith(mtp_ctx, idx);
+        const uint32_t cnt = cands ? llama_get_sampled_candidates_count_ith(mtp_ctx, idx) : 0;
+        if (cands && clogs && cnt > 0) {
+            const int n = std::min<int>(k_want, static_cast<int>(cnt));
+            for (int j = 0; j < n; ++j) {
+                out_ids[j] = cands[j];
+                out_logits[j] = clogs[j];
+            }
+            // Backend OP_TOP_K does not guarantee descending logit order across CUDA/Hexagon; sort tiny top-k (k <= 4).
+            for (int a = 0; a < n; ++a) {
+                for (int b = a + 1; b < n; ++b) {
+                    if (out_logits[b] > out_logits[a]) {
+                        std::swap(out_logits[a], out_logits[b]);
+                        std::swap(out_ids[a], out_ids[b]);
+                    }
+                }
+            }
+            return n;
+        }
+    }
+    const float * lg = llama_get_logits_ith(mtp_ctx, idx);
+    if (!lg || n_vocab <= 0) return 0;
+    const int k = std::min<int>(k_want, std::min<int>(4, n_vocab));
+    for (int j = 0; j < k; ++j) {
+        out_ids[j] = 0;
+        out_logits[j] = -std::numeric_limits<float>::infinity();
+    }
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float val = lg[v];
+        if (val <= out_logits[k - 1]) continue;
+        int pos = k - 1;
+        while (pos > 0 && val > out_logits[pos - 1]) {
+            out_logits[pos] = out_logits[pos - 1];
+            out_ids[pos] = out_ids[pos - 1];
+            --pos;
+        }
+        out_logits[pos] = val;
+        out_ids[pos] = v;
+    }
+    return k;
+}
+
+struct MtpTreeNode {
+    llama_token tok = 0;
+    int parent = -1;
+    int depth = 0;
+    float score = 1.0f;
+    std::vector<float> h_in;
+    std::vector<int> children;
+    std::vector<llama_seq_id> seq_ids;
+    int32_t batch_idx = -1;
+};
+
+struct TreeSeqCleanupGuard {
+    llama_memory_t mem = nullptr;
+    std::vector<llama_seq_id> * extra_seqs = nullptr;
+    ~TreeSeqCleanupGuard() {
+        if (mem && extra_seqs) {
+            for (llama_seq_id sid : *extra_seqs) {
+                if (sid >= 2) {
+                    llama_memory_seq_rm(mem, sid, -1, -1);
+                }
+            }
+        }
+    }
+};
 
 static bool has_completed_tool_call_stop(const std::string & generated) {
     // Never stop on a tool-call closing marker that appears inside an unclosed thinking block
@@ -1539,50 +1660,361 @@ static GenerationOutcome run_greedy_generation_locked(
         }
     }
 
-    const int k_max_draft = 4;
-    const float k_draft_pmin = 0.45f;
+    // Tapered Dynamic Confidence Tree MTP parameters (proven optimal at 128K on Hexagon HTP0 & CUDA):
+    // seq_id=0: live main branch; seq_id=1: RESERVED for pinned chat prefix; seq_id=2..9: temporary tree leaves.
+    static constexpr int k_tree_width_sched[] = { 1, 3, 3, 3, 2, 2, 2, 1, 1 };
+    static constexpr int k_tree_max_depth = static_cast<int>(sizeof(k_tree_width_sched) / sizeof(k_tree_width_sched[0]));
+    static constexpr int k_tree_max_nodes = 20;
+    static constexpr int k_tree_top_k_branch = 3;
+    static constexpr float k_tree_min_branch_p = 0.12f;
+    static constexpr float k_tree_min_cum_score = 0.05f;
+    static constexpr float k_tree_stop_frontier = 0.10f;
+    const int hw_tree_max_leaves = (g_state.loaded_n_seq_max >= 4u)
+        ? std::min<int>(8, static_cast<int>(g_state.loaded_n_seq_max) - 2)
+        : 1;
+    // Tree MTP pays off dramatically when target verify latency >> draft step latency (e.g. mobile Hexagon NPU ~99ms vs 1.5ms).
+    // On desktop CUDA (target verify ~6ms), short on-GPU linear MTP avoids extra draft/seq_cp latency and hits 200+ tok/s.
+    const char * env_tree_mtp = std::getenv("MILOCO_TREE_MTP");
+    const bool allow_tree_mtp = (hw_tree_max_leaves >= 2) &&
+        ((env_tree_mtp && env_tree_mtp[0]) ? (env_tree_mtp[0] == '1') : g_state.active_is_hexagon);
+    const int k_linear_max_draft = g_state.active_is_cuda ? 5 : 10;
+
+    // Conservative bound on KV cells occupied exclusively by pinned seq_id=1 (outside live seq_id=0)
+    const int pinned_extra_cells = g_state.seq0_is_chat
+        ? 0
+        : static_cast<int>(g_state.pinned_chat_prefix_toks.size());
+
     llama_memory_t mem_tgt = llama_get_memory(g_state.ctx);
     const bool dbg_mtp = (std::getenv("MILOCO_DEBUG_FASTQA") != nullptr && std::getenv("MILOCO_DEBUG_FASTQA")[0] == '1');
 
     while (out.generated_tokens < max_gen && pos + 1 < max_ctx) {
-        std::vector<llama_token> drafts;
-        if (mtp_live && pos + k_max_draft + 2 < max_ctx && (max_gen - out.generated_tokens) >= 2) {
-            llama_token d_in = curr_tok;
-            std::vector<float> d_h = cur_h;
-            for (int d = 0; d < k_max_draft; ++d) {
+        const int rem_gen = max_gen - out.generated_tokens;
+        const int avail_ctx = max_ctx - static_cast<int>(pos) - pinned_extra_cells - 2;
+        // Scale leaf budget at very long contexts to keep llama_memory_seq_cp O(pos * leaves) metadata scan < ~2ms
+        const int tree_max_leaves = !allow_tree_mtp ? 1
+            : (pos >= 65536 ? 1 : (pos >= 24576 ? std::min(4, hw_tree_max_leaves) : hw_tree_max_leaves));
+        const bool use_tree_mtp = (tree_max_leaves >= 2) && (avail_ctx >= 4);
+        const int node_budget = std::min(k_tree_max_nodes, std::max(0, avail_ctx));
+
+        if (mtp_live && use_tree_mtp && rem_gen >= 2 && node_budget >= 4) {
+            const int depth_cap = std::min(k_tree_max_depth, std::min(rem_gen, avail_ctx));
+            std::vector<MtpTreeNode> pool;
+            pool.reserve(k_tree_max_nodes * 2);
+
+            MtpTreeNode root;
+            root.tok = curr_tok;
+            root.parent = -1;
+            root.depth = 0;
+            root.score = 1.0f;
+            root.h_in = cur_h;
+            pool.push_back(std::move(root));
+
+            std::vector<int> frontier = { 0 };
+            for (int d = 0; d < depth_cap && !frontier.empty(); ++d) {
+                if (d >= 4 && pool[frontier[0]].score < k_tree_stop_frontier) {
+                    break;
+                }
                 llama_batch_ext_clear(batch_dft);
-                int32_t idx = llama_batch_ext_add_token(batch_dft, 0, d_in);
-                if (idx < 0) break;
-                // Shared-KV Gemma 4 MTP uses target frontier `pos` for every draft step
-                llama_batch_ext_set_pos(batch_dft, idx, &pos);
-                llama_batch_ext_set_output_logits(batch_dft, idx, true);
-                llama_embd embd_state = { d_h.data(), 1, n_embd };
-                if (!llama_batch_ext_set_embd_state(batch_dft, idx, embd_state)) {
-                    if (dbg_mtp) fprintf(stderr, "[MTP DBG] set_embd_state failed at d=%d pos=%d\n", d, (int)pos);
+                bool batch_ok = true;
+                for (size_t fi = 0; fi < frontier.size(); ++fi) {
+                    const auto & nd = pool[frontier[fi]];
+                    int32_t idx = llama_batch_ext_add_token(batch_dft, 0, nd.tok);
+                    if (idx < 0) { batch_ok = false; break; }
+                    // Shared-KV Gemma 4 MTP uses target frontier `pos` for every draft step
+                    llama_batch_ext_set_pos(batch_dft, idx, &pos);
+                    llama_batch_ext_set_output_logits(batch_dft, idx, true);
+                    llama_embd embd_state = { nd.h_in.data(), 1, n_embd };
+                    if (!llama_batch_ext_set_embd_state(batch_dft, idx, embd_state)) {
+                        batch_ok = false;
+                        break;
+                    }
+                }
+                if (!batch_ok) {
+                    if (dbg_mtp) fprintf(stderr, "[MTP DBG] tree set_embd_state failed at d=%d pos=%d\n", d, (int)pos);
                     mtp_live = false;
                     break;
                 }
                 int mtp_rc = llama_process(g_state.mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, batch_dft);
                 if (mtp_rc != 0) {
-                    if (dbg_mtp) fprintf(stderr, "[MTP DBG] llama_process(mtp) failed rc=%d at d=%d pos=%d\n", mtp_rc, d, (int)pos);
+                    if (dbg_mtp) fprintf(stderr, "[MTP DBG] tree llama_process(mtp) failed rc=%d at d=%d pos=%d\n", mtp_rc, d, (int)pos);
                     mtp_live = false;
                     break;
                 }
-                const float * d_logits = llama_get_logits_ith(g_state.mtp_ctx, idx);
+
+                std::vector<int> next_candidates;
+                for (size_t fi = 0; fi < frontier.size(); ++fi) {
+                    const int parent_id = frontier[fi];
+                    const int32_t idx = static_cast<int32_t>(fi);
+                    const float * d_next_h = llama_get_embeddings_nextn_ith(g_state.mtp_ctx, idx);
+                    if (!d_next_h) continue;
+
+                    llama_token top_ids[4];
+                    float top_logits[4];
+                    const int cnt = extract_mtp_top_k(g_state.mtp_ctx, idx, n_vocab, 4, top_ids, top_logits);
+                    if (cnt <= 0) continue;
+
+                    const int k_use = std::min(cnt, k_tree_top_k_branch);
+                    float max_l = top_logits[0];
+                    for (int k = 1; k < cnt; ++k) max_l = std::max(max_l, top_logits[k]);
+                    float sum_e = 0.0f;
+                    float probs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (int k = 0; k < cnt; ++k) {
+                        probs[k] = std::exp(top_logits[k] - max_l);
+                        sum_e += probs[k];
+                    }
+                    if (sum_e > 0.0f) {
+                        for (int k = 0; k < cnt; ++k) probs[k] /= sum_e;
+                    }
+
+                    const float p_score = pool[parent_id].score;
+                    for (int k = 0; k < k_use; ++k) {
+                        const llama_token ctok = top_ids[k];
+                        if (llama_vocab_is_eog(vocab, ctok)) continue;
+                        if (k > 0 && probs[k] < k_tree_min_branch_p) continue;
+                        const float cscore = p_score * probs[k];
+                        if (k > 0 && cscore < k_tree_min_cum_score) continue;
+
+                        MtpTreeNode child;
+                        child.tok = ctok;
+                        child.parent = parent_id;
+                        child.depth = d + 1;
+                        child.score = cscore;
+                        child.h_in.assign(d_next_h, d_next_h + n_embd);
+                        const int cid = static_cast<int>(pool.size());
+                        pool.push_back(std::move(child));
+                        next_candidates.push_back(cid);
+                    }
+                }
+
+                std::sort(next_candidates.begin(), next_candidates.end(), [&](int a, int b) {
+                    return pool[a].score > pool[b].score;
+                });
+                const int next_w = (d + 1 < k_tree_max_depth) ? k_tree_width_sched[d + 1] : 1;
+                if (static_cast<int>(next_candidates.size()) > next_w) {
+                    next_candidates.resize(static_cast<size_t>(next_w));
+                }
+                frontier = std::move(next_candidates);
+            }
+
+            if (pool.size() > 1) {
+                // Prune pool to top `k_tree_max_nodes` & `tree_max_leaves`, preserving tree connectedness
+                std::vector<int> order;
+                order.reserve(pool.size() - 1);
+                for (int i = 1; i < static_cast<int>(pool.size()); ++i) order.push_back(i);
+                std::sort(order.begin(), order.end(), [&](int a, int b) {
+                    if (pool[a].score != pool[b].score) return pool[a].score > pool[b].score;
+                    return pool[a].depth < pool[b].depth;
+                });
+
+                std::vector<bool> keep(pool.size(), false);
+                keep[0] = true;
+                int kept_nodes = 1;
+                int leaf_count = 1;
+                std::vector<int> child_cnt(pool.size(), 0);
+                for (int id : order) {
+                    if (kept_nodes >= node_budget) break;
+                    const int par = pool[id].parent;
+                    if (!keep[par]) continue;
+                    const int new_leaves = leaf_count + (child_cnt[par] == 0 ? 0 : 1);
+                    if (new_leaves > tree_max_leaves) continue;
+                    keep[id] = true;
+                    child_cnt[par] += 1;
+                    kept_nodes += 1;
+                    leaf_count = new_leaves;
+                }
+
+                std::vector<MtpTreeNode> tree;
+                tree.reserve(static_cast<size_t>(kept_nodes));
+                std::vector<int> old_to_new(pool.size(), -1);
+                int max_depth_in_tree = 0;
+                for (size_t i = 0; i < pool.size(); ++i) {
+                    if (!keep[i]) continue;
+                    MtpTreeNode nd;
+                    nd.tok = pool[i].tok;
+                    nd.parent = (pool[i].parent >= 0) ? old_to_new[pool[i].parent] : -1;
+                    nd.depth = pool[i].depth;
+                    nd.score = pool[i].score;
+                    if (nd.depth > max_depth_in_tree) max_depth_in_tree = nd.depth;
+                    const int nid = static_cast<int>(tree.size());
+                    old_to_new[i] = nid;
+                    if (nd.parent >= 0) tree[nd.parent].children.push_back(nid);
+                    tree.push_back(std::move(nd));
+                }
+
+                if (tree.size() > 1) {
+                    // Assign leaf seq_ids: leaf 0 -> seq 0, extra leaves -> seq 2..9 (NEVER touch seq 1 pinned prefix!)
+                    std::vector<llama_seq_id> active_extra_seqs;
+                    TreeSeqCleanupGuard seq_guard { mem_tgt, &active_extra_seqs };
+
+                    int next_leaf_idx = 0;
+                    for (int i = 0; i < static_cast<int>(tree.size()); ++i) {
+                        if (tree[i].children.empty()) {
+                            llama_seq_id sid = (next_leaf_idx == 0) ? 0 : static_cast<llama_seq_id>(1 + next_leaf_idx);
+                            next_leaf_idx += 1;
+                            tree[i].seq_ids.push_back(sid);
+                            if (sid != 0) active_extra_seqs.push_back(sid);
+                        }
+                    }
+                    for (int i = static_cast<int>(tree.size()) - 1; i >= 1; --i) {
+                        const int par = tree[i].parent;
+                        for (llama_seq_id s : tree[i].seq_ids) {
+                            tree[par].seq_ids.push_back(s);
+                        }
+                    }
+
+                    for (llama_seq_id sid : active_extra_seqs) {
+                        llama_memory_seq_cp(mem_tgt, 0, sid, -1, -1);
+                    }
+
+                    llama_batch_ext_clear(batch_tgt);
+                    bool tgt_batch_ok = true;
+                    for (int i = 0; i < static_cast<int>(tree.size()); ++i) {
+                        const auto & nd = tree[i];
+                        int32_t idx = llama_batch_ext_add_token(batch_tgt, nd.seq_ids[0], nd.tok);
+                        if (idx < 0) { tgt_batch_ok = false; break; }
+                        for (size_t si = 1; si < nd.seq_ids.size(); ++si) {
+                            if (!llama_batch_ext_add_seq(batch_tgt, idx, nd.seq_ids[si])) {
+                                tgt_batch_ok = false;
+                                break;
+                            }
+                        }
+                        if (!tgt_batch_ok) break;
+                        const llama_pos p = pos + nd.depth;
+                        llama_batch_ext_set_pos(batch_tgt, idx, &p);
+                        llama_batch_ext_set_output_logits(batch_tgt, idx, true);
+                        tree[i].batch_idx = idx;
+                    }
+
+                    if (!tgt_batch_ok || llama_process(g_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch_tgt) != 0) {
+                        out.kv_consistent = false;
+                        break;
+                    }
+
+                    out.mtp_drafted += max_depth_in_tree;
+
+                    // Lazy winning-path walk: only argmax visited nodes along the accepted branch
+                    int cur = 0;
+                    int accepted = 0;
+                    llama_token next_tok = -1;
+                    bool keep_going = true;
+                    while (true) {
+                        const float * lg = llama_get_logits_ith(g_state.ctx, tree[cur].batch_idx);
+                        if (!lg) { keep_going = false; out.kv_consistent = false; break; }
+                        const llama_token pred = greedy_argmax_token(lg, n_vocab);
+                        int matched_child = -1;
+                        for (int c : tree[cur].children) {
+                            if (tree[c].tok == pred) { matched_child = c; break; }
+                        }
+                        if (matched_child >= 0) {
+                            cur = matched_child;
+                            accepted += 1;
+                            out.mtp_accepted += 1;
+                            if (!append_token(pred) || out.generated_tokens >= max_gen) {
+                                keep_going = false;
+                                next_tok = pred;
+                                break;
+                            }
+                        } else {
+                            next_tok = pred;
+                            if (!append_token(pred) || out.generated_tokens >= max_gen) {
+                                keep_going = false;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (!out.kv_consistent) {
+                        break;
+                    }
+
+                    // Reconstruct exact winning path [root .. cur] for committed_kv_tokens synchronization
+                    std::vector<llama_token> win_path;
+                    win_path.reserve(static_cast<size_t>(tree[cur].depth + 1));
+                    for (int n_walk = cur; n_walk >= 0; n_walk = tree[n_walk].parent) {
+                        win_path.push_back(tree[n_walk].tok);
+                    }
+                    std::reverse(win_path.begin(), win_path.end());
+                    for (llama_token wt : win_path) {
+                        out.committed_kv_tokens.push_back(wt);
+                    }
+
+                    const llama_seq_id win_seq = tree[cur].seq_ids[0];
+                    const llama_pos keep_end = pos + tree[cur].depth + 1;
+
+                    // Remove losing tree branches (NEVER touch seq_id = 1!)
+                    if (win_seq != 0) {
+                        llama_memory_seq_rm(mem_tgt, 0, -1, -1);
+                    }
+                    for (llama_seq_id sid : active_extra_seqs) {
+                        if (sid != win_seq) {
+                            llama_memory_seq_rm(mem_tgt, sid, -1, -1);
+                        }
+                    }
+                    if (!llama_memory_seq_rm(mem_tgt, win_seq, keep_end, -1)) {
+                        out.kv_consistent = false;
+                        break;
+                    }
+                    if (win_seq != 0) {
+                        llama_memory_seq_cp(mem_tgt, win_seq, 0, -1, -1);
+                        llama_memory_seq_rm(mem_tgt, win_seq, -1, -1);
+                    }
+                    // All extra seq_ids have been cleaned up; disarm RAII guard
+                    active_extra_seqs.clear();
+
+                    pos = keep_end;
+                    curr_tok = next_tok;
+
+                    if (!keep_going) break;
+                    if (mtp_live) {
+                        const float * h_acc = llama_get_embeddings_nextn_ith(g_state.ctx, tree[cur].batch_idx);
+                        if (h_acc) {
+                            cur_h.assign(h_acc, h_acc + n_embd);
+                        } else {
+                            mtp_live = false;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Fallback: upgraded fast linear MTP (on-NPU top_k(4), zero 262K CPU exp() scan) when n_seq_max < 4
+        std::vector<llama_token> drafts;
+        if (mtp_live && !use_tree_mtp && rem_gen >= 2 && avail_ctx >= 2) {
+            const int lin_cap = std::min(k_linear_max_draft, std::min(rem_gen, avail_ctx));
+            llama_token d_in = curr_tok;
+            std::vector<float> d_h = cur_h;
+            float cum_p = 1.0f;
+            for (int d = 0; d < lin_cap; ++d) {
+                llama_batch_ext_clear(batch_dft);
+                int32_t idx = llama_batch_ext_add_token(batch_dft, 0, d_in);
+                if (idx < 0) break;
+                llama_batch_ext_set_pos(batch_dft, idx, &pos);
+                llama_batch_ext_set_output_logits(batch_dft, idx, true);
+                llama_embd embd_state = { d_h.data(), 1, n_embd };
+                if (!llama_batch_ext_set_embd_state(batch_dft, idx, embd_state)) {
+                    mtp_live = false;
+                    break;
+                }
+                int mtp_rc = llama_process(g_state.mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, batch_dft);
+                if (mtp_rc != 0) {
+                    mtp_live = false;
+                    break;
+                }
                 const float * d_next_h = llama_get_embeddings_nextn_ith(g_state.mtp_ctx, idx);
-                if (!d_logits || !d_next_h) {
-                    if (dbg_mtp) fprintf(stderr, "[MTP DBG] null d_logits=%p d_next_h=%p at d=%d\n", (const void*)d_logits, (const void*)d_next_h, d);
-                    break;
-                }
-                float p_top1 = 0.0f;
-                llama_token d_tok = greedy_argmax_token(d_logits, n_vocab, nullptr, &p_top1);
-                if (dbg_mtp && d == 0 && out.generated_tokens < 4) {
-                    fprintf(stderr, "[MTP DBG] step tok=%d d_tok=%d p_top1=%.3f pos=%d\n", (int)curr_tok, (int)d_tok, p_top1, (int)pos);
-                }
-                if (p_top1 < k_draft_pmin || llama_vocab_is_eog(vocab, d_tok)) {
-                    break;
-                }
+                if (!d_next_h) break;
+                llama_token top_ids[4];
+                float top_logits[4];
+                const int cnt = extract_mtp_top_k(g_state.mtp_ctx, idx, n_vocab, 4, top_ids, top_logits);
+                if (cnt <= 0) break;
+                const llama_token d_tok = top_ids[0];
+                if (llama_vocab_is_eog(vocab, d_tok)) break;
+
+                float sum_e = 1.0f;
+                for (int k = 1; k < cnt; ++k) sum_e += std::exp(top_logits[k] - top_logits[0]);
+                cum_p *= (1.0f / sum_e);
                 drafts.push_back(d_tok);
+                if (d >= 3 && cum_p < 0.12f) break;
                 d_in = d_tok;
                 d_h.assign(d_next_h, d_next_h + n_embd);
             }

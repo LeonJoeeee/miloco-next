@@ -22,6 +22,17 @@ mkdir -p "$DEPS_DIR"
 if [ ! -d "$LLAMA_SRC/.git" ]; then
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_SRC"
 fi
+HEX_PIPE_PATCH="$REPO_ROOT/patches/llama-hexagon-speculative-hmx-pipeline.patch"
+if [ -f "$HEX_PIPE_PATCH" ]; then
+  if git -C "$LLAMA_SRC" apply --check "$HEX_PIPE_PATCH" 2>/dev/null; then
+    echo "Applying Hexagon speculative HMX pipeline patch to llama.cpp..."
+    git -C "$LLAMA_SRC" apply "$HEX_PIPE_PATCH"
+  elif git -C "$LLAMA_SRC" apply --reverse --check "$HEX_PIPE_PATCH" 2>/dev/null; then
+    echo "Hexagon speculative HMX pipeline patch already applied."
+  else
+    echo "Warning: $HEX_PIPE_PATCH did not apply cleanly against cached llama.cpp; continuing with current source."
+  fi
+fi
 if [ ! -f "$REPO_ROOT/app/src/main/cpp/sherpa-onnx-c-api.h" ]; then
   if [ ! -f "$DEPS_DIR/sherpa-onnx-c-api.h" ]; then
     curl -sL --fail -o "$DEPS_DIR/sherpa-onnx-c-api.h" \
@@ -127,6 +138,10 @@ if command -v docker >/dev/null 2>&1 && docker image inspect "$SNAPDRAGON_IMAGE"
           -j"$(nproc)"
       else
         echo "Reusing prebuilt Snapdragon llama/mtmd/ggml/Hexagon HTP/OpenCL/Vulkan libs in /build-llama"
+        if [ /llama-src/ggml/src/ggml-hexagon/htp-kparams.cpp -nt /build-llama/bin/libggml-hexagon.so ]; then
+          echo "Detected updated htp-kparams.cpp; incrementally rebuilding libggml-hexagon.so..."
+          cmake --build /build-llama --target ggml-hexagon -j"$(nproc)"
+        fi
       fi
 
       find /build-llama -type f -name "lib*.so" -exec cp -f {} /stage/ \;
