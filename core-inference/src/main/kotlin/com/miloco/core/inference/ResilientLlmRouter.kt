@@ -308,8 +308,9 @@ object ProviderDialects {
             out.add(
                 buildJsonObject {
                     put("role", roleStr)
+                    val msgAudio = msg.audio
                     val hasImgParts = includeImages && msg.images.isNotEmpty()
-                    val hasAudioPart = includeAudio && msg.audio != null
+                    val hasAudioPart = includeAudio && msgAudio != null && !msgAudio.localOnly
                     if (msg.role == ChatRole.USER && (hasImgParts || hasAudioPart)) {
                         put(
                             "content",

@@ -234,14 +234,18 @@ object PromptAssembler {
             }
             appendLine("</house_atlas>")
             appendLine()
-            // Codex #3: Isolate adult family bio, emergency contacts, directives, and routines from CHILD / GUEST roles!
+            // Slice A: Keep pinned Layer-1b `<family_profiles>` strictly audience-safe (member IDs/names/roles only)
+            // so adult `TEXT_CHAT` and `AMBIENT_AUDIO` share a byte-identical `seq_id=1` prefix without ever exposing
+            // private household bios or emergency contacts to unauthenticated ambient room mics. Full household profile
+            // details are projected strictly into Layer-3b when `privateAppChat == true`.
             if (callerRole.canApproveIrreversible) {
                 appendLine("<family_profiles>")
                 for (m in membersSorted) {
                     appendLine("- ${m.id}: ${m.name} (role=${m.role})")
                 }
-                if (householdProfile != null && !householdProfile.isEffectivelyEmpty()) {
-                    appendLine(householdProfile.renderMarkdownForPrompt())
+                val publicProfile = householdProfile?.renderPublicHomeProfileForPrompt().orEmpty()
+                if (publicProfile.isNotBlank()) {
+                    appendLine(publicProfile)
                 }
                 appendLine("</family_profiles>")
                 appendLine()
@@ -452,14 +456,15 @@ object PromptAssembler {
         val privateAppChat = callerRole.canApproveIrreversible && inputChannel.isAppChat
         val liveSitBlock = visibleSituation?.renderForPrompt(nowMs, includePrivateConversations = privateAppChat).orEmpty()
         val privateMemory = if (privateAppChat) buildString {
+            val privateProfile = householdProfile?.renderPrivateProfileForAppPrompt().orEmpty()
+            if (privateProfile.isNotBlank()) {
+                appendLine(privateProfile)
+            }
             val active = memories.filter { (it.expiresAtMs ?: Long.MAX_VALUE) > nowMs && it.category != MemoryCategory.EPISODE_ARCHIVE }
             val confirmed = active.filter { it.tier == MemoryTier.CONFIRMED && it.adultOnly }
             val working = active.filter { it.tier == MemoryTier.WORKING && it.consolidatedByDreamingAtMs == null &&
                 (sourceRoomId == null || it.roomId == null || it.roomId == sourceRoomId) }.sortedByDescending { it.updatedAtMs }.take(8)
             for (e in confirmed + working) appendLine("- [${e.tier} ${e.memoryId}] ${e.content}")
-            for (member in householdProfile?.members.orEmpty()) {
-                for (trait in member.preferences) appendLine("- ${member.name}：$trait")
-            }
         }.trimEnd() else ""
         // Layer 3b: Newly appended live delta for THIS wakeup
         val isDirectChat = !directUserRequest.isNullOrBlank()
@@ -668,10 +673,14 @@ object PromptAssembler {
             if (isDirectChat) {
                 val trimmedReq = directUserRequest!!.trim()
                 val rawReq = persistedDirectUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: trimmedReq
+                val isAmbientRawVoice = inputChannel.isAmbientAudio &&
+                    (rawReq.startsWith("🎤") || trimmedReq.startsWith("【") && "麦克风" in trimmedReq)
                 val lastTurn = replayTurns.lastOrNull()
                 val lastRequest = lastTurn?.directRequestForReplay()?.take(60)
-                val isShortFollowUp = rawReq.length <= 6 ||
-                    (rawReq.length <= 12 && listOf("它", "这个", "那个", "这盏", "那盏", "这台", "那台").any { it in rawReq })
+                val isShortFollowUp = !isAmbientRawVoice && (
+                    rawReq.length <= 6 ||
+                        (rawReq.length <= 12 && listOf("它", "这个", "那个", "这盏", "那盏", "这台", "那台").any { it in rawReq })
+                    )
                 if (isShortFollowUp && lastTurn != null && !lastRequest.isNullOrBlank()) {
                     val priorReply = historyForChannel.last().assistantSummaryText.trim().take(80)
                     val replyContext = if (priorReply.isBlank()) "" else "，管家回复「$priorReply」"
@@ -682,7 +691,7 @@ object PromptAssembler {
                 if (driftedSettings.isNotEmpty()) {
                     appendLine("【前序管家设定与现状对照】${driftedSettings.joinToString("；")}（若住户问“刚才/之前设了多少”请明确答出管家曾设值，可附带说明当前面板值；问“现在状态”按当前面板答）。")
                 }
-                val isLiveConditionalControl = Regex("""(?:如果|若|要是)[^。！？\n]{1,24}(?:超过|高于|低于|大于|小于|达到)[^。！？\n]{1,16}(?:就|帮我|把)""")
+                val isLiveConditionalControl = !isAmbientRawVoice && Regex("""(?:如果|若|要是)[^。！？\n]{1,24}(?:超过|高于|低于|大于|小于|达到)[^。！？\n]{1,16}(?:就|帮我|把)""")
                     .containsMatchIn(rawReq) &&
                     !Regex("""持续|留意|盯着|监控|监测|看护|提醒|通知|以后|每当|只要""").containsMatchIn(rawReq)
                 if (isLiveConditionalControl) {
@@ -692,8 +701,12 @@ object PromptAssembler {
                 if (inputChannel.isAmbientAudio) {
                     appendLine("（现场语音未核身：开锁、撤防、手动场景、常驻家规、修改成员档案或周期/暂停/删除提醒请住户在 App 操作，用一句简短口语拒绝并引导去 App，勿自行替换或试调受限工具。）")
                 }
-                appendLine("${channel}住户直接对话请求:")
-                appendLine(trimmedReq)
+                if (isAmbientRawVoice) {
+                    appendLine(trimmedReq)
+                } else {
+                    appendLine("${channel}住户直接对话请求:")
+                    appendLine(trimmedReq)
+                }
             }
         }.trim()
 

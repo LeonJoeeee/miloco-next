@@ -128,6 +128,7 @@ private fun fmtEngLatency(ms: Long?): String {
 }
 
 private fun humanEpisodeOutcome(ep: EpisodeRecord): String = when (ep.decision) {
+    TurnDecision.IGNORED -> "已静默忽略"
     TurnDecision.NO_OP -> {
         val reply = ep.auditSummary
         val hasCameraNoFrameTool = ep.stepTraces.any { st ->

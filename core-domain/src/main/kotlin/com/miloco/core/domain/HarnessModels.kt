@@ -35,6 +35,8 @@ data class ChatAudioAttachment(
     val format: String = "wav",
     val base64Data: String,
     val durationMs: Long = 0L,
+    /** Defense-in-depth egress constraint: local-only audio MUST NEVER be serialized to cloud requests. */
+    val localOnly: Boolean = false,
 )
 
 @Serializable
@@ -574,12 +576,26 @@ enum class EpisodeState {
 
 @Serializable
 enum class TurnDecision {
+    IGNORED,
     NO_OP,
     ACTED,
     WATCHING,
     AWAITING_APPROVAL,
     ESCALATED,
 }
+
+/**
+ * Structured ambient voice turn metadata replacing placeholder `directUserRequest` strings so addressee confidence,
+ * cooldown-override eligibility, and active follow-up context remain decoupled from tool execution and TTS delivery.
+ */
+@Serializable
+data class AmbientTurnEnvelope(
+    val sourceRoomId: String,
+    val addresseeConfidence: Float = 0f,
+    val isConfirmedDirectWake: Boolean = false,
+    val transcriptHint: String? = null,
+    val openFollowUpPrompt: String? = null,
+)
 
 @Serializable
 enum class TurnPriority(val level: Int) {
@@ -725,6 +741,8 @@ data class SessionTurnEntry(
     val audioTranscriptHint: String? = null,
     /** The model could paraphrase private live context in its response without issuing a recall tool call. */
     val usedPrivateContext: Boolean = false,
+    /** Capture-time egress constraint persisted with the turn (defaults fail-closed to local-only for legacy rows). */
+    val capturedLocalOnlyAudio: Boolean = true,
 )
 
 /** Includes historical card wording and the actual tool receipts; an ambient denial issues no card. */

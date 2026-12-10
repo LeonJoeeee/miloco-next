@@ -512,9 +512,19 @@ class AdaptiveAcousticGate(
  * Suppresses host mic capture while the Butler speaks over a room speaker so Miloco never answers itself.
  */
 class HostSpeakerEchoGuard(private val clockMs: () -> Long = System::currentTimeMillis) {
+    data class ActiveFollowUpContext(
+        val roomId: String,
+        val spokenText: String,
+        val spokenAtMs: Long,
+        val expectsReply: Boolean,
+    )
+
     private data class FollowUpWindow(
         val startMs: Long,
         val untilMs: Long,
+        val spokenText: String,
+        val spokenAtMs: Long,
+        val expectsReply: Boolean,
     )
 
     @Volatile
@@ -566,6 +576,7 @@ class HostSpeakerEchoGuard(private val clockMs: () -> Long = System::currentTime
         roomId: String? = null,
         openFollowUpWindow: Boolean = true,
         nowMs: Long = clockMs(),
+        expectsReply: Boolean? = null,
     ) {
         val clean = text.trim()
         val estimatedDurationMs = (1_600L + (clean.length.coerceAtMost(80) * 195L)).coerceIn(2_400L, 12_000L)
@@ -577,10 +588,16 @@ class HostSpeakerEchoGuard(private val clockMs: () -> Long = System::currentTime
             globalMuteUntilMs = maxOf(globalMuteUntilMs, muteEnd)
         }
         lastSpokenText = clean
-        if (openFollowUpWindow && cleanRoom != null) {
+        if (openFollowUpWindow && cleanRoom != null && clean.isNotEmpty()) {
+            val inferredExpects = expectsReply ?: (
+                '？' in clean || '?' in clean || "请问" in clean || "吗" in clean || "哪" in clean || "需要我" in clean
+                )
             followUpByRoom[cleanRoom] = FollowUpWindow(
                 startMs = muteEnd,
                 untilMs = muteEnd + FOLLOW_UP_WINDOW_MS,
+                spokenText = clean.take(100),
+                spokenAtMs = nowMs,
+                expectsReply = inferredExpects,
             )
         }
     }
@@ -606,11 +623,20 @@ class HostSpeakerEchoGuard(private val clockMs: () -> Long = System::currentTime
         return muteUntilByRoom.values.any { nowMs < it }
     }
 
-    fun isInFollowUpWindow(roomId: String?, nowMs: Long = clockMs()): Boolean {
-        if (roomId.isNullOrBlank()) return false
-        val win = followUpByRoom[roomId] ?: return false
-        return nowMs in (win.startMs - 1_500L)..win.untilMs
+    fun activeFollowUp(roomId: String?, nowMs: Long = clockMs()): ActiveFollowUpContext? {
+        if (roomId.isNullOrBlank()) return null
+        val win = followUpByRoom[roomId] ?: return null
+        if (nowMs < win.spokenAtMs || nowMs !in (win.startMs - 1_500L)..win.untilMs) return null
+        return ActiveFollowUpContext(
+            roomId = roomId,
+            spokenText = win.spokenText,
+            spokenAtMs = win.spokenAtMs,
+            expectsReply = win.expectsReply,
+        )
     }
+
+    fun isInFollowUpWindow(roomId: String?, nowMs: Long = clockMs()): Boolean =
+        activeFollowUp(roomId, nowMs) != null
 
     fun clearFollowUpWindow(roomId: String?) {
         if (!roomId.isNullOrBlank()) followUpByRoom.remove(roomId)

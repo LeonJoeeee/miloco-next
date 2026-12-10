@@ -138,7 +138,7 @@ class HarnessChannelRegressionTest {
                     requests.add(request)
                     when {
                         request.messages.last().content.startsWith("RBAC_DENIED") -> reply(refusal)
-                        request.messages.last().content.contains("的现场语音指令") ->
+                        request.messages.last().content.contains("的环境语音") ->
                             tool("trigger_scene", """{"sceneId":"scene_away","reason":"住户请求"}""")
                         else -> reply("我在 App 帮您核对场景。")
                     }

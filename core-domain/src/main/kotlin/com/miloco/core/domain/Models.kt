@@ -382,6 +382,77 @@ data class HouseholdProfile(
             appendLine("其他家庭备忘: ${customNotes.trim()}")
         }
     }.trim()
+
+    /**
+     * Audience-safe home layout, switch mappings, routines, and protection rules pinned in Layer-1b (`seq_id=1`)
+     * so adult `TEXT_CHAT` and `AMBIENT_AUDIO` share a byte-identical prefix without exposing private bios or
+     * emergency contacts to unauthenticated room microphones.
+     */
+    fun renderPublicHomeProfileForPrompt(): String = buildString {
+        val locLabel = formattedLocationLabel()
+        if (locLabel.isNotBlank()) {
+            appendLine("家庭所在城市/位置: $locLabel")
+        }
+        if (members.isNotEmpty()) {
+            appendLine("家庭成员称呼:")
+            for (m in members.sortedBy { it.id }) {
+                val nick = if (m.nickname.isNotBlank()) "（称呼: ${m.nickname}）" else ""
+                val rel = if (m.relationTag.isNotBlank()) "·${m.relationTag.trim()}" else ""
+                val photoTag = if (!m.referencePhotoId.isNullOrBlank() || !m.avatarPath.isNullOrBlank()) " | 已建参考人像" else ""
+                appendLine("- ${m.name}$nick [${m.role}$rel]$photoTag")
+            }
+        }
+        if (homeLayoutSummary.isNotBlank()) {
+            appendLine("房屋格局概况: ${homeLayoutSummary.trim()}")
+        }
+        if (roomConnections.isNotEmpty()) {
+            appendLine("房间连通拓扑:")
+            for (c in roomConnections) {
+                val notePart = if (c.note.isNotBlank()) "（${c.note.trim()}）" else ""
+                appendLine("- ${c.fromRoom.trim()} ↔ ${c.toRoom.trim()}$notePart")
+            }
+        }
+        val nonEmptyRoomNotes = roomNotes.entries.filter { it.value.isNotBlank() }.sortedBy { it.key }
+        if (nonEmptyRoomNotes.isNotEmpty()) {
+            appendLine("房间备注与物理开关映射:")
+            for ((room, note) in nonEmptyRoomNotes) {
+                appendLine("- $room: ${note.trim()}")
+            }
+        }
+        if (dailyRoutines.isNotBlank()) {
+            appendLine("日常作息与免打扰节律: ${dailyRoutines.trim()}")
+        }
+        if (deviceProtectionRules.isNotBlank()) {
+            appendLine("设备禁断电与保护白名单: ${deviceProtectionRules.trim()}")
+        }
+        if (petsAndCareNotes.isNotBlank()) {
+            appendLine("宠物、绿植与特殊看护: ${petsAndCareNotes.trim()}")
+        }
+    }.trim()
+
+    /**
+     * Private member bios, linked device tags, appearance details, emergency contacts, and custom notes
+     * projected strictly into authenticated adult App chats (`privateAppChat == true`).
+     */
+    fun renderPrivateProfileForAppPrompt(): String = buildString {
+        for (m in members.sortedBy { it.id }) {
+            val parts = buildList {
+                if (m.linkedDeviceTag.isNotBlank()) add("手机标识=${m.linkedDeviceTag.trim()}")
+                if (m.appearanceNotes.isNotBlank()) add("外貌特征: ${m.appearanceNotes.trim()}")
+                if (m.bio.isNotBlank()) add("个人备注: ${m.bio.trim()}")
+                if (m.preferences.isNotEmpty()) add("偏好: ${m.preferences.joinToString("；")}")
+            }
+            if (parts.isNotEmpty()) {
+                appendLine("- ${m.name}: ${parts.joinToString(" | ")}")
+            }
+        }
+        if (emergencyContacts.isNotBlank()) {
+            appendLine("紧急联系人与应急预案: ${emergencyContacts.trim()}")
+        }
+        if (customNotes.isNotBlank()) {
+            appendLine("其他家庭备忘: ${customNotes.trim()}")
+        }
+    }.trim()
 }
 
 @Serializable

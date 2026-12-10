@@ -31,7 +31,9 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     maxHeapSize = "4g"
-    if (providers.systemProperty("miloco.e2e100.enabled").orNull == "true") {
+    if (providers.systemProperty("miloco.e2e100.enabled").orNull == "true" ||
+        providers.systemProperty("miloco.homebench.enabled").orNull == "true"
+    ) {
         outputs.upToDateWhen { false }
         outputs.doNotCacheIf("The CUDA benchmark measures each invocation") { true }
     }
@@ -52,6 +54,11 @@ tasks.withType<Test>().configureEach {
         "miloco.e2e100.out",
         "miloco.e2e100.allowFailures",
         "miloco.e2e100.report.dir",
+        "miloco.homebench.enabled",
+        "miloco.homebench.strict",
+        "miloco.homebench.label",
+        "miloco.homebench.fixtures",
+        "miloco.homebench.report",
     ).forEach { prop ->
         System.getProperty(prop)?.takeIf { it.isNotBlank() }?.let {
             systemProperty(prop, it)

@@ -298,6 +298,7 @@ class MilocoEngine private constructor(
         val durationMs: Long,
         val capturedAtMs: Long,
         val audioNormalized: Boolean = false,
+        val capturedLocalOnlyAudio: Boolean = true,
         @Volatile var ingestSeq: Long = 0L,
     )
 
@@ -325,6 +326,7 @@ class MilocoEngine private constructor(
         val latestAudioCapturedAtMs: Long? = null,
         val latestAudioDurationMs: Long? = null,
         val latestAudioNormalized: Boolean = false,
+        val latestAudioCapturedLocalOnly: Boolean = true,
     )
 
     @Volatile
@@ -841,6 +843,7 @@ class MilocoEngine private constructor(
                 val oldest = inMemoryAudioOrder.pollFirst() ?: break
                 inMemoryAudioById.remove(oldest)?.let { droppedEntries.add(it) }
             }
+            val capturedLocalOnly = !cachedEgressPolicy.canSendAudioAsr
             inMemoryAudioById[segId] = InMemoryAudioEntry(
                 segmentId = segId,
                 roomId = roomId,
@@ -850,6 +853,7 @@ class MilocoEngine private constructor(
                 durationMs = segment.durationMs,
                 capturedAtMs = nowMs,
                 audioNormalized = segment.audioNormalized,
+                capturedLocalOnlyAudio = capturedLocalOnly,
             )
             inMemoryAudioOrder.addLast(segId)
         }
@@ -1069,6 +1073,7 @@ class MilocoEngine private constructor(
                 latestAudioCapturedAtMs = audioEntry?.capturedAtMs ?: latestAudioEv?.eventTimeMs,
                 latestAudioDurationMs = audioEntry?.durationMs,
                 latestAudioNormalized = audioEntry?.audioNormalized == true,
+                latestAudioCapturedLocalOnly = audioEntry?.capturedLocalOnlyAudio ?: true,
             )
         }
 

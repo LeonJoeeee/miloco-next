@@ -3,6 +3,7 @@ package com.miloco.core.harness
 import com.miloco.core.domain.ActionLedgerEntry
 import com.miloco.core.domain.ActionLedgerStatus
 import com.miloco.core.domain.ActuationRisk
+import com.miloco.core.domain.AmbientTurnEnvelope
 import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.classifyActuationRisk
 import com.miloco.core.domain.CameraSource
@@ -1085,6 +1086,7 @@ class ButlerHarness(
         val durationMs: Long,
         val generation: Long,
         val transcriptHint: String? = null,
+        val capturedLocalOnly: Boolean = true,
     )
 
     private fun retainTurnAudio(
@@ -1093,23 +1095,39 @@ class ButlerHarness(
         generation: Long,
         transcriptHint: String? = null,
         refId: String = "aud_${nowMs}_${UUID.randomUUID().toString().take(6)}",
+        capturedLocalOnly: Boolean = true,
     ): RetainedTurnAudio? {
         val durationMs = pcm.size / 32L
         if (engine.isPerceptionPaused() ||
-            !volatileAudioCache.retainAudio(refId, pcm, durationMs, nowMs, expectedGeneration = generation)
+            !volatileAudioCache.retainAudio(
+                audioId = refId,
+                pcm16LeBytes = pcm,
+                durationMs = durationMs,
+                nowMs = nowMs,
+                expectedGeneration = generation,
+                capturedLocalOnly = capturedLocalOnly,
+            )
         ) return null
-        return RetainedTurnAudio(refId, durationMs, generation, transcriptHint)
+        return RetainedTurnAudio(refId, durationMs, generation, transcriptHint, capturedLocalOnly = capturedLocalOnly)
     }
 
-    private fun pcmAttachment(pcm: ByteArray, durationMs: Long) =
-        ChatAudioAttachment(format = "pcm16", base64Data = Base64.getEncoder().encodeToString(pcm), durationMs = durationMs)
+    private fun pcmAttachment(pcm: ByteArray, durationMs: Long, localOnly: Boolean = false) =
+        ChatAudioAttachment(
+            format = "pcm16",
+            base64Data = Base64.getEncoder().encodeToString(pcm),
+            durationMs = durationMs,
+            localOnly = localOnly,
+        )
 
     private fun compactionAudioLookup(nowMs: Long): (SessionTurnEntry) -> ChatAudioAttachment? {
         val generation = volatileAudioCache.currentGeneration()
         return { turn ->
             turn.audioRefId?.takeIf {
                 !engine.isPerceptionPaused() && volatileAudioCache.currentGeneration() == generation
-            }?.let { volatileAudioCache.readAudioPcm(it, nowMs) }?.let { pcmAttachment(it, turn.audioDurationMs) }
+            }?.let { id ->
+                val localOnly = turn.capturedLocalOnlyAudio || volatileAudioCache.isClipLocalOnly(id, nowMs)
+                volatileAudioCache.readAudioPcm(id, nowMs)?.let { pcmAttachment(it, turn.audioDurationMs, localOnly = localOnly) }
+            }
         }
     }
 
@@ -1137,6 +1155,7 @@ class ButlerHarness(
             val preCapturedFrame: PreCapturedCameraFrame? = null,
             val capturedLocalOnlyAudio: Boolean = false,
             val capturedLocalOnlyImage: Boolean = false,
+            val ambientEnvelope: AmbientTurnEnvelope? = null,
         ) : FastQaDispatchPlan
         data class HandoffToCloudNativeAudio(
             val router: FastQaDecisionRouter,
@@ -1233,6 +1252,7 @@ class ButlerHarness(
                 preCapturedFrame = plan.preCapturedFrame,
                 capturedLocalOnlyAudio = plan.capturedLocalOnlyAudio,
                 capturedLocalOnlyImage = plan.capturedLocalOnlyImage,
+                ambientEnvelope = plan.ambientEnvelope,
             )
             plan.trace
         }
@@ -1403,7 +1423,9 @@ class ButlerHarness(
             emptyList()
         }
 
-        val inFollowUp = echoGuardProvider()?.isInFollowUpWindow(roomId, nowMs) == true
+        val followUpLookupMs = bundle.latestAudioCapturedAtMs ?: nowMs
+        val activeFollowUp = echoGuardProvider()?.activeFollowUp(roomId, followUpLookupMs)
+        val inFollowUp = activeFollowUp != null
         val sourceChannel = when {
             bundle.latestAudioPcm16Le != null -> ButlerInputChannel.AMBIENT_AUDIO.name
             roomImages.isNotEmpty() -> "VISION_FRAME"
@@ -1426,6 +1448,8 @@ class ButlerHarness(
                 hasPhysicalHardAlarm = bundle.hasPhysicalHardAlarm,
                 roomHasAuthorizedCamera = roomHasCamera,
                 inFollowUpWindow = inFollowUp,
+                activeFollowUpPrompt = activeFollowUp?.spokenText,
+                activeFollowUpExpectsReply = activeFollowUp?.expectsReply == true,
                 isDirectUser = false,
             ),
             egressPolicy = if (llmBackend.isLocalOnDevice) {
@@ -1691,9 +1715,19 @@ class ButlerHarness(
                     engine.commitGateOnlyCursor(bundle.toSeq)
                     return FastQaDispatchPlan.Done(trace)
                 }
+                val audioCapturedLocalOnly = bundle.latestAudioCapturedLocalOnly || !world.egressPolicy.canSendAudioAsr
+                val confirmedDirectWake = vec.pNeedReact >= CONFIRMED_DIRECT_WAKE_THRESHOLD
+                val envelope = AmbientTurnEnvelope(
+                    sourceRoomId = roomId,
+                    addresseeConfidence = vec.pNeedReact,
+                    isConfirmedDirectWake = confirmedDirectWake,
+                    openFollowUpPrompt = activeFollowUp?.spokenText,
+                )
                 val isLocalSystem2 = llmBackend.prefersLocalInference
                 if (llmBackend.isLocalOnDevice && llmBackend.supportsAudio && trace.hasAudio) {
-                    val audio = consumedPcm?.let { retainTurnAudio(it, nowMs, audioGen) }
+                    val audio = consumedPcm?.let {
+                        retainTurnAudio(it, nowMs, audioGen, capturedLocalOnly = audioCapturedLocalOnly)
+                    }
                     engine.commitGateOnlyCursor(bundle.toSeq)
                     if (audio == null || engine.currentPerceptionGeneration() != perceptionGenBefore) {
                         return FastQaDispatchPlan.Done(trace)
@@ -1705,16 +1739,17 @@ class ButlerHarness(
                     router.recordTrace(directTrace)
                     return FastQaDispatchPlan.HandoffToAskButler(
                         trace = directTrace,
-                        userRequest = "🎤 ${world.topology.roomName(roomId)}现场语音",
+                        userRequest = "",
                         roomId = roomId,
                         perceptionGenBefore = perceptionGenBefore,
                         nowMs = nowMs,
-                        audioAttachment = pcmAttachment(consumedPcm, audio.durationMs),
+                        audioAttachment = pcmAttachment(consumedPcm, audio.durationMs, localOnly = audioCapturedLocalOnly),
                         turnAudio = audio,
                         reasoningEffort = if (FastQaDecisionRouter.shouldEnableThinking(vec)) "medium" else "low",
                         preCapturedFrame = preCapturedPass2Frame,
-                        capturedLocalOnlyAudio = !world.egressPolicy.canSendAudioAsr,
+                        capturedLocalOnlyAudio = audioCapturedLocalOnly,
                         capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                        ambientEnvelope = envelope,
                     )
                 }
                 // A text-only local model or local-only failover can still consume the warm FastQA transcript.
@@ -1724,7 +1759,10 @@ class ButlerHarness(
                     val handoff = router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 160)
                     val transcript = FastQaDecisionRouter.sanitizeVerbatimTranscript(handoff?.text)
                     if (transcript != null && consumedPcm != null) {
-                        val audio = retainTurnAudio(consumedPcm, nowMs, audioGen, transcript)
+                        val audio = retainTurnAudio(
+                            consumedPcm, nowMs, audioGen, transcript,
+                            capturedLocalOnly = audioCapturedLocalOnly,
+                        )
                         engine.commitGateOnlyCursor(bundle.toSeq)
                         if (audio == null || engine.currentPerceptionGeneration() != perceptionGenBefore) {
                             return FastQaDispatchPlan.Done(trace)
@@ -1745,7 +1783,9 @@ class ButlerHarness(
                             nowMs = nowMs,
                             turnAudio = audio,
                             preCapturedFrame = preCapturedPass2Frame,
+                            capturedLocalOnlyAudio = audioCapturedLocalOnly,
                             capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                            ambientEnvelope = envelope.copy(transcriptHint = transcript),
                         )
                     }
                 }
@@ -1764,11 +1804,55 @@ class ButlerHarness(
             }
 
             DecisionRoute.CLOUD_NATIVE_AUDIO -> {
-                val audio = consumedPcm?.let { retainTurnAudio(it, nowMs, audioGen) }
+                val audioCapturedLocalOnly = bundle.latestAudioCapturedLocalOnly || !world.egressPolicy.canSendAudioAsr
+                val audio = consumedPcm?.let {
+                    retainTurnAudio(it, nowMs, audioGen, capturedLocalOnly = audioCapturedLocalOnly)
+                }
                 if (audio == null) {
                     // Perception paused or audio expired mid-flight: do NOT transmit unattached audio!
                     engine.commitGateOnlyCursor(bundle.toSeq)
                     return FastQaDispatchPlan.Done(trace)
+                }
+                if (audioCapturedLocalOnly) {
+                    // Captured while cloud audio egress was disabled: NEVER upload retroactively!
+                    engine.commitGateOnlyCursor(bundle.toSeq)
+                    val localOnlyTrace = trace.copy(
+                        route = DecisionRoute.LOCAL_SHARED_KV,
+                        cloudAudioMode = "capture_time_local_only_guarded",
+                        note = "${trace.note} (采集时仅本地音频，禁止云端上传，已改走本地处理)",
+                    )
+                    router.recordTrace(localOnlyTrace)
+                    val eval = outcome.evaluation
+                    val handoff = if (eval != null && eval.ok) router.generateCachedLocalHandoff(eval.cacheEpochId, maxTokens = 128) else null
+                    val transcript = FastQaDecisionRouter.sanitizeVerbatimTranscript(handoff?.text)
+                    val localAudioDirect = llmBackend.isLocalOnDevice && llmBackend.supportsAudio
+                    if (!localAudioDirect && transcript.isNullOrBlank()) {
+                        return FastQaDispatchPlan.Done(
+                            localOnlyTrace.copy(note = "${localOnlyTrace.note}（本地转写为空且远端禁止传原声，已安全跳过）"),
+                        )
+                    }
+                    val envelope = AmbientTurnEnvelope(
+                        sourceRoomId = roomId,
+                        addresseeConfidence = vec.pNeedReact,
+                        isConfirmedDirectWake = vec.pNeedReact >= CONFIRMED_DIRECT_WAKE_THRESHOLD,
+                        transcriptHint = transcript,
+                        openFollowUpPrompt = activeFollowUp?.spokenText,
+                    )
+                    return FastQaDispatchPlan.HandoffToAskButler(
+                        trace = localOnlyTrace,
+                        userRequest = transcript.orEmpty(),
+                        roomId = roomId,
+                        perceptionGenBefore = perceptionGenBefore,
+                        nowMs = nowMs,
+                        audioAttachment = if (localAudioDirect) {
+                            pcmAttachment(consumedPcm, audio.durationMs, localOnly = true)
+                        } else null,
+                        turnAudio = audio.copy(transcriptHint = transcript),
+                        preCapturedFrame = preCapturedPass2Frame,
+                        capturedLocalOnlyAudio = true,
+                        capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                        ambientEnvelope = envelope,
+                    )
                 }
                 val prompt = buildString {
                     append("【来自").append(world.topology.roomName(roomId)).append("的环境原声请求，已由本地 FastQA 路由至云端原生音频】\n")
@@ -1780,7 +1864,7 @@ class ButlerHarness(
                     trace = trace,
                     prompt = prompt,
                     roomId = roomId,
-                    wavAttachment = FastQaDecisionRouter.buildCloudAudioAttachment(consumedPcm),
+                    wavAttachment = FastQaDecisionRouter.buildCloudAudioAttachment(consumedPcm).copy(localOnly = false),
                     turnAudio = audio,
                     cacheEpochId = outcome.evaluation?.takeIf { it.ok }?.cacheEpochId,
                     renderedContextFallback = bundle.renderedContextText.take(1_200),
@@ -1821,8 +1905,20 @@ class ButlerHarness(
                 }
                 return if (handoffChannel == ButlerInputChannel.AMBIENT_AUDIO) {
                     engine.commitGateOnlyCursor(bundle.toSeq)
-                    val audio = consumedPcm?.let { retainTurnAudio(it, nowMs, audioGen, transcript) }
+                    val audio = consumedPcm?.let {
+                        retainTurnAudio(
+                            it, nowMs, audioGen, transcript,
+                            capturedLocalOnly = bundle.latestAudioCapturedLocalOnly || !world.egressPolicy.canSendAudioAsr,
+                        )
+                    }
                         ?: return FastQaDispatchPlan.Done(finalTrace)
+                    val envelope = AmbientTurnEnvelope(
+                        sourceRoomId = roomId,
+                        addresseeConfidence = vec.pNeedReact,
+                        isConfirmedDirectWake = vec.pNeedReact >= CONFIRMED_DIRECT_WAKE_THRESHOLD,
+                        transcriptHint = transcript,
+                        openFollowUpPrompt = activeFollowUp?.spokenText,
+                    )
                     FastQaDispatchPlan.HandoffToAskButler(
                         turnAudio = audio,
                         trace = finalTrace,
@@ -1831,7 +1927,9 @@ class ButlerHarness(
                         perceptionGenBefore = perceptionGenBefore,
                         nowMs = nowMs,
                         preCapturedFrame = preCapturedPass2Frame,
+                        capturedLocalOnlyAudio = bundle.latestAudioCapturedLocalOnly || !world.egressPolicy.canSendAudioAsr,
                         capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
+                        ambientEnvelope = envelope,
                     )
                 } else {
                     // Non-audio background observations (vision/IoT) MUST NOT acquire direct-user command authority!
@@ -1952,16 +2050,37 @@ class ButlerHarness(
         val actionsTaken = ArrayList<String>()
         val isSensitive = baseTrace.vector.pSensitive >= FastQaDecisionRouter.THRESHOLD_SENSITIVE
         val episodeId = "ep_local_${UUID.randomUUID().toString().take(8)}"
-        val directVoiceReply = baseTrace.hasAudio && (
-            finalTrace.vector.pNeedReact >= FastQaDecisionRouter.THRESHOLD_NEED_REACT ||
-                (finalTrace.vector.pContinuation ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_REACT
-            )
+        val directVoiceReply = baseTrace.hasAudio &&
+            finalTrace.vector.pNeedReact >= FastQaDecisionRouter.THRESHOLD_NEED_REACT
+        val confirmedDirectWake = baseTrace.hasAudio &&
+            finalTrace.vector.pNeedReact >= CONFIRMED_DIRECT_WAKE_THRESHOLD
         val voiceAllowed = (directVoiceReply || finalTrace.vector.voiceInterruptAllowed) &&
             !isRoomVoiceBlocked(roomId, nowMs, allowBusyRoomDirectReply = directVoiceReply)
         var explicitSpokenReply: String? = null
         var explicitFinishSummary: String? = null
         var spokeExplicitly = false
         var ambientLockDenied = false
+
+        // Whole-batch pre-validation: if model requests IGNORED and proposes zero side-effect tools, exit silently!
+        val requestedIgnored = toolCalls.any { tc ->
+            tc.name == "finish_turn" &&
+                parseArgs(tc.argumentsJson)["decision"]?.jsonPrimitive?.contentOrNull.equals("IGNORED", ignoreCase = true)
+        }
+        val batchHasSideEffect = toolCalls.any { it.name != "finish_turn" }
+        val plainIgnoredText = toolCalls.isEmpty() && isExplicitIgnoredText(cleanedReply)
+        if ((requestedIgnored && !batchHasSideEffect) || plainIgnoredText) {
+            saveFastQaEpisode(
+                roomId = roomId,
+                decision = TurnDecision.IGNORED,
+                auditSummary = "",
+                actionsTaken = emptyList(),
+                modelUsed = "local:${router.hardwareProfile()?.loadedButlerModelFile ?: "gemma-4-E4B"}",
+                trace = finalTrace,
+                nowMs = nowMs,
+            )
+            engine.commitButlerCursorUpTo(bundle.toSeq, WakeReason.ImmediateWake(listOf(bundle.toSeq)), nowMs)
+            return FastQaDispatchPlan.Done(finalTrace)
+        }
 
         val executedDeviceRooms = ArrayList<String?>()
         for (tc in toolCalls) {
@@ -1992,10 +2111,7 @@ class ButlerHarness(
                                     ),
                                     baseButlerSeq = bundle.butlerFromSeq,
                                     wakeToSeq = bundle.toSeq,
-                                    directUserOverride = baseTrace.hasAudio && (
-                                        baseTrace.vector.pNeedReact >= FastQaDecisionRouter.THRESHOLD_NEED_REACT ||
-                                            (baseTrace.vector.pContinuation ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_REACT
-                                    ),
+                                    directUserOverride = confirmedDirectWake,
                                     nowMs = actionNowMs,
                                 )
                                 when (outcome) {
@@ -2253,6 +2369,7 @@ class ButlerHarness(
         decisionTraceOverride: DecisionTrace? = null,
         audioRefId: String? = null,
         audioTranscriptHint: String? = null,
+        ambientEnvelope: AmbientTurnEnvelope? = null,
     ): EpisodeRecord {
         // Manual maintenance shares the job mutex with the nightly/API triggers. It must not queue
         // behind another slash command on the foreground inference lane.
@@ -2261,11 +2378,18 @@ class ButlerHarness(
         }
         val generation = volatileAudioCache.currentGeneration()
         val perceptionGen = expectedPerceptionGen ?: engine.currentPerceptionGeneration()
+        val capturedLocalOnlyAudio = (audioAttachment?.localOnly == true) || !engine.worldSummary().egressPolicy.canSendAudioAsr
         val turnAudio = when {
-            audioRefId != null -> RetainedTurnAudio(audioRefId, audioAttachment?.durationMs ?: 0L, generation, audioTranscriptHint)
+            audioRefId != null -> RetainedTurnAudio(
+                audioRefId,
+                audioAttachment?.durationMs ?: 0L,
+                generation,
+                audioTranscriptHint,
+                capturedLocalOnly = capturedLocalOnlyAudio,
+            )
             audioAttachment != null && !engine.isPerceptionPaused() && engine.currentPerceptionGeneration() == perceptionGen ->
                 SupervisorIsolatedInferenceClient.decodeAudioAttachmentToPcm16k(audioAttachment)?.let {
-                    retainTurnAudio(it, nowMs, generation, audioTranscriptHint)
+                    retainTurnAudio(it, nowMs, generation, audioTranscriptHint, capturedLocalOnly = capturedLocalOnlyAudio)
                 }
             else -> null
         }
@@ -2277,11 +2401,13 @@ class ButlerHarness(
             inputChannel = inputChannel,
             sourceRoomId = sourceRoomId,
             clientRequestId = clientRequestId,
-            audioAttachment = audioAttachment,
+            audioAttachment = audioAttachment?.copy(localOnly = capturedLocalOnlyAudio),
             turnAudio = turnAudio,
             expectedAudioGeneration = generation,
             expectedPerceptionGen = perceptionGen,
             decisionTraceOverride = decisionTraceOverride,
+            capturedLocalOnlyAudio = capturedLocalOnlyAudio,
+            ambientEnvelope = ambientEnvelope,
         )
     }
 
@@ -2301,6 +2427,7 @@ class ButlerHarness(
         preCapturedFrame: PreCapturedCameraFrame? = null,
         capturedLocalOnlyAudio: Boolean = false,
         capturedLocalOnlyImage: Boolean = false,
+        ambientEnvelope: AmbientTurnEnvelope? = null,
     ): EpisodeRecord = runWithPriorityPreemption(TurnPriority.DIRECT_USER) {
         val slashResult = tryHandleSessionSlashCommand(
             rawRequest = userRequest,
@@ -2347,6 +2474,7 @@ class ButlerHarness(
             preCapturedFrame = preCapturedFrame,
             capturedLocalOnlyAudio = capturedLocalOnlyAudio,
             capturedLocalOnlyImage = capturedLocalOnlyImage,
+            ambientEnvelope = ambientEnvelope,
             nowMs = nowMs,
         )
         if (packet != null) {
@@ -2401,6 +2529,7 @@ class ButlerHarness(
         preCapturedFrame: PreCapturedCameraFrame? = null,
         capturedLocalOnlyAudio: Boolean = false,
         capturedLocalOnlyImage: Boolean = false,
+        ambientEnvelope: AmbientTurnEnvelope? = null,
         nowMs: Long,
     ): EpisodeRecord {
         val sessionAudioGeneration = expectedAudioGeneration ?: volatileAudioCache.currentGeneration()
@@ -2457,24 +2586,54 @@ class ButlerHarness(
 
         val canAttachAudioDirectlyToLlm = llmBackend.supportsAudio &&
             !engine.isPerceptionPaused() && (llmBackend.isLocalOnDevice || world.egressPolicy.canSendAudioAsr)
+        val rawDirectText = directUserRequest?.trim().orEmpty()
+        val isPlaceholderAmbientString = inputChannel.isAmbientAudio &&
+            (rawDirectText.isEmpty() || rawDirectText.startsWith("🎤"))
+        val effectiveAmbientEnvelope = when {
+            ambientEnvelope != null -> ambientEnvelope
+            inputChannel.isAmbientAudio && (audioAttachment != null || rawDirectText.isNotEmpty()) ->
+                AmbientTurnEnvelope(
+                    sourceRoomId = sourceRoomId ?: "living_room",
+                    addresseeConfidence = decisionTraceOverride?.vector?.pNeedReact ?: 0f,
+                    // Unverified/placeholder ambient handoffs NEVER automatically receive confirmed-direct cooldown bypass!
+                    isConfirmedDirectWake = !isPlaceholderAmbientString &&
+                        (decisionTraceOverride == null || decisionTraceOverride.vector.pNeedReact >= CONFIRMED_DIRECT_WAKE_THRESHOLD),
+                    transcriptHint = turnAudio?.transcriptHint ?: rawDirectText.takeUnless { isPlaceholderAmbientString },
+                )
+            else -> null
+        }
         val effectiveDirectPrompt = when {
-            inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank() -> {
+            inputChannel.isAmbientAudio && (effectiveAmbientEnvelope != null || rawDirectText.isNotEmpty()) -> {
                 val roomLabel = sourceRoomId?.let { world.topology.roomName(it) } ?: "当前房间"
-                val request = directUserRequest.trim()
+                val followUpNote = effectiveAmbientEnvelope?.openFollowUpPrompt?.takeIf { it.isNotBlank() }?.let {
+                    "（几秒前管家刚在${roomLabel}说：「${it.take(60)}」）"
+                }.orEmpty()
                 when {
-                    audioAttachment == null || !canAttachAudioDirectlyToLlm -> "【来自${roomLabel}的现场语音指令】\n${turnAudio?.transcriptHint ?: request}"
-                    request.startsWith("【来自") -> request
-                    else -> "【来自${roomLabel}的现场原声指令】请听下方语音：若住户要求开关/调节设备，第一步立刻调用 control_device（开空调/开灯未提参数直接 on=true，勿先寒暄、反问温度或只更新情景）；查画面或设提醒同样直接调工具，执行完再简短回复。"
+                    audioAttachment != null && canAttachAudioDirectlyToLlm && isPlaceholderAmbientString ->
+                        "【${roomLabel}麦克风刚录到的环境语音】$followUpNote\n请先听清这段语音是否在对管家说话：如果是在对电脑语音输入、技术讨论、打电话、看电视或家人彼此闲聊而非叫管家，请立刻调用 finish_turn(decision=\"IGNORED\") 静默退出，不要调用其他工具也不要回复；如果是对管家提问或下达操作要求，再按需处理并简短回复。"
+                    audioAttachment == null || !canAttachAudioDirectlyToLlm -> {
+                        val spokenText = turnAudio?.transcriptHint?.takeIf { it.isNotBlank() } ?: rawDirectText
+                        if (spokenText.isBlank()) null
+                        else "【来自${roomLabel}的环境语音】$followUpNote\n$spokenText"
+                    }
+                    rawDirectText.startsWith("【来自") -> rawDirectText
+                    else -> "【${roomLabel}麦克风刚录到的环境语音】$followUpNote\n$rawDirectText"
                 }
             }
-            !directUserRequest.isNullOrBlank() -> expandSlashCommandIfNeeded(
-                rawPrompt = directUserRequest,
+            rawDirectText.isNotEmpty() -> expandSlashCommandIfNeeded(
+                rawPrompt = rawDirectText,
                 world = world,
                 householdProfile = householdProfile,
                 callerRole = callerRole,
                 inputChannel = inputChannel,
             )
-            else -> directUserRequest
+            else -> null
+        }
+        val persistedUserPromptForTurn = when {
+            inputChannel.isAmbientAudio && isPlaceholderAmbientString ->
+                turnAudio?.transcriptHint?.takeIf { it.isNotBlank() } ?: "🎤 ${sourceRoomId?.let { world.topology.roomName(it) } ?: "房间"}现场语音"
+            rawDirectText.isNotEmpty() -> rawDirectText
+            else -> null
         }
         val activeSchedules = runCatching { engine.store.listScheduledReminders() }.getOrDefault(emptyList())
         val activeSemanticWatches = runCatching { engine.store.listSemanticWatches() }.getOrDefault(emptyList())
@@ -2487,7 +2646,7 @@ class ButlerHarness(
             resumedWatchEpisode = resumedWatch,
             packet = packet,
             directUserRequest = effectiveDirectPrompt,
-            persistedDirectUserRequest = directUserRequest,
+            persistedDirectUserRequest = persistedUserPromptForTurn,
             visionCaptions = visionCaptions,
             activeCooldowns = ov.activeCooldowns,
             nowMs = nowMs,
@@ -2507,11 +2666,19 @@ class ButlerHarness(
                 val id = turn.audioRefId
                 when {
                     id == null || engine.isPerceptionPaused() || volatileAudioCache.currentGeneration() != sessionAudioGeneration -> null
-                    llmBackend.isLocalOnDevice -> volatileAudioCache.readAudioPcm(id, nowMs)?.let { pcmAttachment(it, turn.audioDurationMs) }
-                    world.egressPolicy.canSendAudioAsr -> volatileAudioCache.readAudioWav(id, nowMs)?.let {
-                        ChatAudioAttachment("wav", Base64.getEncoder().encodeToString(it), turn.audioDurationMs)
+                    else -> {
+                        val clipLocalOnly = turn.capturedLocalOnlyAudio || volatileAudioCache.isClipLocalOnly(id, nowMs)
+                        when {
+                            llmBackend.isLocalOnDevice -> volatileAudioCache.readAudioPcm(id, nowMs)?.let {
+                                pcmAttachment(it, turn.audioDurationMs, localOnly = clipLocalOnly)
+                            }
+                            !clipLocalOnly && world.egressPolicy.canSendAudioAsr ->
+                                volatileAudioCache.readAudioWavIfCloudAllowed(id, nowMs)?.let {
+                                    ChatAudioAttachment("wav", Base64.getEncoder().encodeToString(it), turn.audioDurationMs, localOnly = false)
+                                }
+                            else -> null
+                        }
                     }
-                    else -> null
                 }?.also { historicalAudioTurns[it] = turn }
             } else null,
         )
@@ -2527,6 +2694,9 @@ class ButlerHarness(
         // can NEVER upload frames/audio that were captured/admitted strictly for on-device execution!
         var forceNoCloudKeyframesForTurn = capturedLocalOnlyImage
         var forceNoCloudAudioForTurn = capturedLocalOnlyAudio ||
+            (audioAttachment?.localOnly == true) ||
+            (turnAudio?.capturedLocalOnly == true) ||
+            messages.any { it.audio?.localOnly == true } ||
             (!world.egressPolicy.canSendAudioAsr && messages.any { it.audio != null })
         var proactiveFramesAttachedToLlm = false
         if (canAttachImagesDirectlyToLlm &&
@@ -2801,15 +2971,16 @@ class ButlerHarness(
                 )
             }
         }
-        // Ambient camera voice NEVER receives adult RBAC/profile privilege (unauthenticated room microphone!),
-        // but an explicit wake-word comfort command ("小爱帮我关灯") can bypass passive 30m manual-override cooldown
-        // on reversible devices while keeping Stage 3 Irreversible approvals 100% Fail-Closed!
-        val isAuthenticatedAdultChat = !directUserRequest.isNullOrBlank() &&
+        // Ambient room voice NEVER receives adult RBAC/profile privilege (unauthenticated room microphone!).
+        // Cooldown override on reversible devices requires independent upstream evidence of a confirmed direct wake
+        // (never granted merely because a placeholder string is non-empty or because the model generated a target device).
+        val isAuthenticatedAdultChat = rawDirectText.isNotEmpty() &&
             callerRole.canApproveIrreversible &&
             !inputChannel.isAmbientAudio
+        val hasResidentInteraction = rawDirectText.isNotEmpty() || effectiveAmbientEnvelope != null || audioAttachment != null
         val isDirectAdultCommand = isAuthenticatedAdultChat
         val allowSpokenOrAdultCooldownBypass = isDirectAdultCommand ||
-            (inputChannel.isAmbientAudio && !directUserRequest.isNullOrBlank())
+            (inputChannel.isAmbientAudio && effectiveAmbientEnvelope?.isConfirmedDirectWake == true)
 
         val initialStepTools = when {
             isPassiveObserver && !callerRole.canApproveIrreversible -> LIMITED_ROLE_OBSERVER_TOOLS
@@ -3091,7 +3262,7 @@ class ButlerHarness(
                     stepTools.any { it.name == "recall_memory" } && !hasExecutedAnyTool
                 if ((unbackedDeviceOrAck || unbackedMutationClaim || unbackedSearchClaim) &&
                     !isPassiveObserver &&
-                    !directUserRequest.isNullOrBlank() &&
+                    hasResidentInteraction &&
                     !turnLoopState.forceTextFinalization &&
                     !turnLoopState.awaitingApprovalQueued
                 ) {
@@ -3170,7 +3341,18 @@ class ButlerHarness(
                 } else {
                     rawProse
                 }
+                val hasCommittedSideEffects = turnLoopState.routineSpokenInTurn ||
+                    turnLoopState.executedControlKeys.isNotEmpty() ||
+                    turnLoopState.awaitingApprovalQueued ||
+                    turnLoopState.escalatedEmergency ||
+                    turnLoopState.pendingWatch != null ||
+                    actionsTaken.size > (resumedWatch?.actionsTaken?.size ?: 0)
+                if (inputChannel.isAmbientAudio && !hasCommittedSideEffects && isExplicitIgnoredText(rawProse)) {
+                    turnLoopState.explicitFinish = TurnDecision.IGNORED to ""
+                    break
+                }
                 val fallbackSummary = when {
+                    turnLoopState.ambientLockDenied -> AMBIENT_LOCK_GUIDANCE
                     inputChannel.isAmbientAudio &&
                         !turnLoopState.hadResidentSpeakerReply &&
                         !turnLoopState.lastSpokenPrompt.isNullOrBlank() ->
@@ -3199,6 +3381,65 @@ class ButlerHarness(
             val durationByCallId = LinkedHashMap<String, Long>()
             val evidenceByCallId = LinkedHashMap<String, Triple<String, String, Int>>()
             val stepFollowUpImages = ArrayList<Pair<String, ChatImageAttachment>>()
+
+            // Whole-batch pre-validation for IGNORED:
+            //   - If model cleanly requests IGNORED with zero committed side effects and zero side-effect calls in this batch,
+            //     exit silently immediately (0 actions, 0 speaker delivery, 0 fake chat history).
+            //   - If ANY side effect already committed earlier OR is requested in the same batch (e.g. [control_device, finish_turn(IGNORED)]),
+            //     IGNORED is strictly disallowed so it can NEVER conceal an executed action!
+            val ignoredFinishCall = if (inputChannel.isAmbientAudio) {
+                serialCalls.firstOrNull { tc ->
+                    tc.name == "finish_turn" &&
+                        parseArgs(tc.argumentsJson)["decision"]?.jsonPrimitive?.contentOrNull.equals("IGNORED", ignoreCase = true)
+                }
+            } else {
+                null
+            }
+            val priorCommittedSideEffects = turnLoopState.routineSpokenInTurn ||
+                turnLoopState.executedControlKeys.isNotEmpty() ||
+                turnLoopState.awaitingApprovalQueued ||
+                turnLoopState.escalatedEmergency ||
+                turnLoopState.pendingWatch != null ||
+                actionsTaken.any { act ->
+                    !act.startsWith("RBAC_DENIED:") &&
+                        !act.startsWith("BLOCKED:") &&
+                        !act.startsWith("SPEECH_BLOCKED")
+                }
+            val batchHasSideEffectCalls = serialCalls.any { it.name != "finish_turn" }
+            if (ignoredFinishCall != null && !priorCommittedSideEffects && !batchHasSideEffectCalls) {
+                val ignoredTrace = ToolCallTrace(
+                    toolName = ignoredFinishCall.name,
+                    argumentsJson = ignoredFinishCall.argumentsJson.take(1_200),
+                    resultText = "TURN_IGNORED_SILENTLY",
+                    durationMs = 1L,
+                    succeeded = true,
+                )
+                stepTraces.add(
+                    HarnessStepTrace(
+                        stepIndex = step,
+                        modelUsed = resp.modelUsed,
+                        reasoningEffort = actualStepEffort,
+                        llmLatencyMs = llmStepElapsedMs,
+                        finishReason = resp.finishReason,
+                        promptTokens = resp.usage.promptTokens,
+                        cachedPromptTokens = resp.usage.cachedPromptTokens,
+                        completionTokens = resp.usage.completionTokens,
+                        reasoningContent = resp.reasoningContent?.take(2_400),
+                        assistantContent = resp.content.take(2_000),
+                        toolCalls = listOf(ignoredTrace),
+                        rawModelOutput = currentStepRawOutput,
+                    ),
+                )
+                turnLoopState.explicitFinish = TurnDecision.IGNORED to ""
+                break
+            }
+            // Reject mixed-batch [finish_turn(IGNORED), control_device] BEFORE dispatch regardless of tool order,
+            // so IGNORED never overwrites explicitFinish with an empty summary while a side-effect tool executes!
+            val rejectedIgnoredCallIds = if (ignoredFinishCall != null && (priorCommittedSideEffects || batchHasSideEffectCalls)) {
+                setOf(ignoredFinishCall.id)
+            } else {
+                emptySet()
+            }
 
             var hadSuccessfulCameraInspect = false
             if (readOnlyCalls.isNotEmpty()) {
@@ -3302,6 +3543,11 @@ class ButlerHarness(
 
             for (tc in serialCalls) {
                 revokedVoiceEpisode()?.let { return it }
+                if (tc.id in rejectedIgnoredCallIds) {
+                    resultsByCallId[tc.id] = tc.name to "IGNORED_REJECTED_SIDE_EFFECT_PRESENT: 同批或前序存在已提交动作，禁止以 IGNORED 静默收尾"
+                    durationByCallId[tc.id] = 1L
+                    continue
+                }
                 // Prevent premature conclusion before the model actually sees freshly inspected camera frames!
                 if (tc.name == "finish_turn" && (stepFollowUpImages.isNotEmpty() || hadSuccessfulCameraInspect) && !isFinalizerStep) {
                     resultsByCallId[tc.id] = tc.name to "DEFERRED_FINISH_TURN: 本步刚抓拍摄像头画面，请先基于真实视觉结果在下一步再完成回复"
@@ -3336,7 +3582,7 @@ class ButlerHarness(
                     turnHomeScopeId = turnHomeScopeId,
                     world = world,
                     packet = packet,
-                    directUserRequest = directUserRequest,
+                    directUserRequest = persistedUserPromptForTurn,
                     resumedWatch = resumedWatch,
                     triggeredReminder = triggeredReminder,
                     triggeredSemanticWatch = triggeredSemanticWatch,
@@ -3510,7 +3756,7 @@ class ButlerHarness(
         }
 
         revokedVoiceEpisode()?.let { return it }
-        val (finalDecision, finalSummary) = turnLoopState.explicitFinish ?: (
+        val (rawFinalDecision, rawFinalSummary) = turnLoopState.explicitFinish ?: (
             inferDefaultDecision(
                 pendingWatch = turnLoopState.pendingWatch,
                 awaitingApproval = turnLoopState.awaitingApprovalQueued,
@@ -3518,9 +3764,34 @@ class ButlerHarness(
                 acted = actionsTaken.isNotEmpty(),
             ) to "已达有界步数上限，自动安全结案"
             )
+        val hasAnySideEffectForFinal = turnLoopState.routineSpokenInTurn ||
+            turnLoopState.executedControlKeys.isNotEmpty() ||
+            turnLoopState.awaitingApprovalQueued ||
+            turnLoopState.escalatedEmergency ||
+            turnLoopState.pendingWatch != null ||
+            actionsTaken.any { act ->
+                !act.startsWith("RBAC_DENIED:") &&
+                    !act.startsWith("BLOCKED:") &&
+                    !act.startsWith("SPEECH_BLOCKED")
+            }
+        val finalDecision = if (rawFinalDecision == TurnDecision.IGNORED && hasAnySideEffectForFinal) {
+            inferDefaultDecision(
+                pendingWatch = turnLoopState.pendingWatch,
+                awaitingApproval = turnLoopState.awaitingApprovalQueued,
+                escalated = turnLoopState.escalatedEmergency,
+                acted = true,
+            )
+        } else {
+            rawFinalDecision
+        }
+        val finalSummary = when {
+            finalDecision == TurnDecision.IGNORED -> ""
+            turnLoopState.ambientLockDenied -> AMBIENT_LOCK_GUIDANCE
+            else -> rawFinalSummary
+        }
 
         // Autonomous speech outcome for AMBIENT_AUDIO:
-        // - NEVER speak on synthetic silence fallback, NO_OP background observation, or situation-only silent turns!
+        // - NEVER speak on IGNORED, synthetic silence fallback, NO_OP background observation, or situation-only silent turns!
         // - If Butler executed a visible device/scene action in the SAME room WITHOUT calling ask_via_speaker -> stay SILENT!
         // - Only speak a quiet fallback reply if NOT yet spoken AND user actually expects a spoken answer (query / cross-room / blocked).
         maybeDeliverVoiceQueryFallback(
@@ -3529,7 +3800,7 @@ class ButlerHarness(
             primaryRoom = primaryRoom,
             finalDecision = finalDecision,
             finalSummary = finalSummary,
-            directUserRequest = directUserRequest,
+            directUserRequest = persistedUserPromptForTurn,
             world = world,
             state = turnLoopState,
             nowMs = nowMs,
@@ -3547,7 +3818,7 @@ class ButlerHarness(
                 retainedEvidenceRefs.add(ref)
             }
         }
-        val isHighValueTurn = finalDecision != TurnDecision.NO_OP || priority == TurnPriority.SAFETY
+        val isHighValueTurn = (finalDecision != TurnDecision.NO_OP && finalDecision != TurnDecision.IGNORED) || priority == TurnPriority.SAFETY
         // Codex #32: Only retain/report pre-turn packet frames that were ACTUALLY consumed by the LLM or VLM describer!
         if (isHighValueTurn && preTurnFramesConsumed && preTurnEvidenceSnapshots.isNotEmpty()) {
             val cache = keyframeDiskCache
@@ -3605,10 +3876,10 @@ class ButlerHarness(
             stepsUsed = stepsUsed,
             createdAtMs = resumedWatch?.createdAtMs ?: nowMs,
             updatedAtMs = nowMs,
-            userPrompt = directUserRequest?.trim()?.takeIf { it.isNotEmpty() } ?: resumedWatch?.userPrompt,
-            audioRefId = turnAudio?.refId ?: resumedWatch?.audioRefId,
-            audioDurationMs = turnAudio?.durationMs ?: resumedWatch?.audioDurationMs ?: 0L,
-            audioTranscriptHint = turnAudio?.transcriptHint ?: resumedWatch?.audioTranscriptHint,
+            userPrompt = if (finalDecision == TurnDecision.IGNORED) null else persistedUserPromptForTurn ?: resumedWatch?.userPrompt,
+            audioRefId = if (finalDecision == TurnDecision.IGNORED) null else turnAudio?.refId ?: resumedWatch?.audioRefId,
+            audioDurationMs = if (finalDecision == TurnDecision.IGNORED) 0L else turnAudio?.durationMs ?: resumedWatch?.audioDurationMs ?: 0L,
+            audioTranscriptHint = if (finalDecision == TurnDecision.IGNORED) null else turnAudio?.transcriptHint ?: resumedWatch?.audioTranscriptHint,
             latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
             evidenceFrameRefs = retainedEvidenceRefs.takeLast(4),
             reasoningEffortUsed = resolvedEpisodeEffort(),
@@ -3625,56 +3896,62 @@ class ButlerHarness(
             engine.store.saveEpisode(record)
         }
 
-        // Append turn into Layer-3 continuous Append-Only session stream (images slimmed to pure text,
-        // while preserving compact REAL structured tool calls + tool responses so local Gemma 4 & cloud models
-        // never suffer multi-turn tool-call imitation poisoning and always invoke real tools on follow-up turns!).
-        val turnToolExchanges = ArrayList<SessionToolExchange>()
-        var exSeq = 0
-        for (st in stepTraces) {
-            for (tc in st.toolCalls) {
-                if (tc.toolName == "finish_turn") continue
-                if (tc.resultText.startsWith("ALREADY_") || tc.resultText.startsWith("DEDUPLICATED_") || tc.resultText == "SKIPPED") continue
-                exSeq += 1
-                val validArgs = compactValidJsonArguments(tc.argumentsJson)
-                turnToolExchanges.add(
-                    SessionToolExchange(
-                        callId = "hist_${episodeId.takeLast(8)}_$exSeq",
-                        toolName = tc.toolName,
-                        argumentsJson = validArgs,
-                        resultSummary = tc.resultText.trim().take(220),
-                    ),
-                )
+        if (finalDecision != TurnDecision.IGNORED) {
+            // Append turn into Layer-3 continuous Append-Only session stream (images slimmed to pure text,
+            // while preserving compact REAL structured tool calls + tool responses so local Gemma 4 & cloud models
+            // never suffer multi-turn tool-call imitation poisoning and always invoke real tools on follow-up turns!).
+            val turnToolExchanges = ArrayList<SessionToolExchange>()
+            var exSeq = 0
+            for (st in stepTraces) {
+                for (tc in st.toolCalls) {
+                    if (tc.toolName == "finish_turn") continue
+                    if (tc.resultText.startsWith("ALREADY_") || tc.resultText.startsWith("DEDUPLICATED_") || tc.resultText == "SKIPPED") continue
+                    exSeq += 1
+                    val validArgs = compactValidJsonArguments(tc.argumentsJson)
+                    turnToolExchanges.add(
+                        SessionToolExchange(
+                            callId = "hist_${episodeId.takeLast(8)}_$exSeq",
+                            toolName = tc.toolName,
+                            argumentsJson = validArgs,
+                            resultSummary = tc.resultText.trim().take(220),
+                        ),
+                    )
+                }
             }
-        }
-        val assistantSlimText = buildString {
-            append(record.auditSummary)
-            if (record.state == EpisodeState.WATCHING && record.goal != null) {
-                append("（已挂起追踪：${record.goal}）")
+            val assistantSlimText = buildString {
+                append(record.auditSummary)
+                if (record.state == EpisodeState.WATCHING && record.goal != null) {
+                    append("（已挂起追踪：${record.goal}）")
+                }
             }
+            val toolEstTokens = turnToolExchanges.sumOf {
+                PromptAssembler.estimateTokens(it.argumentsJson) + PromptAssembler.estimateTokens(it.resultSummary) + 12
+            }
+            val estTurnTokens = PromptAssembler.estimateTokens(assembled.persistedTurnUserDelta) +
+                PromptAssembler.estimateTokens(assistantSlimText) +
+                toolEstTokens
+            val turnAudioLocalOnly = capturedLocalOnlyAudio ||
+                (audioAttachment?.localOnly == true) ||
+                (turnAudio?.capturedLocalOnly ?: true)
+            engine.store.appendSessionTurn(
+                episodeId = episodeId,
+                createdAtMs = nowMs,
+                estimatedTokens = estTurnTokens,
+                userDeltaText = assembled.persistedTurnUserDelta,
+                usedPrivateContext = turnLoopState.privateMemoryContext,
+                assistantSummaryText = assistantSlimText,
+                toolExchanges = turnToolExchanges,
+                audioRefId = turnAudio?.refId,
+                audioDurationMs = turnAudio?.durationMs ?: 0L,
+                audioTranscriptHint = turnAudio?.transcriptHint,
+                inputChannel = inputChannel.name,
+                sourceRoomId = sourceRoomId,
+                capturedLocalOnlyAudio = turnAudioLocalOnly,
+            )
+            val updatedWorld = engine.worldSummary()
+            val updatedOv = engine.overview(nowMs)
+            compactIfOverBudget(updatedWorld, updatedOv.activeCooldowns, nowMs)
         }
-        val toolEstTokens = turnToolExchanges.sumOf {
-            PromptAssembler.estimateTokens(it.argumentsJson) + PromptAssembler.estimateTokens(it.resultSummary) + 12
-        }
-        val estTurnTokens = PromptAssembler.estimateTokens(assembled.persistedTurnUserDelta) +
-            PromptAssembler.estimateTokens(assistantSlimText) +
-            toolEstTokens
-        engine.store.appendSessionTurn(
-            episodeId = episodeId,
-            createdAtMs = nowMs,
-            estimatedTokens = estTurnTokens,
-            userDeltaText = assembled.persistedTurnUserDelta,
-            usedPrivateContext = turnLoopState.privateMemoryContext,
-            assistantSummaryText = assistantSlimText,
-            toolExchanges = turnToolExchanges,
-            audioRefId = turnAudio?.refId,
-            audioDurationMs = turnAudio?.durationMs ?: 0L,
-            audioTranscriptHint = turnAudio?.transcriptHint,
-            inputChannel = inputChannel.name,
-            sourceRoomId = sourceRoomId,
-        )
-        val updatedWorld = engine.worldSummary()
-        val updatedOv = engine.overview(nowMs)
-        compactIfOverBudget(updatedWorld, updatedOv.activeCooldowns, nowMs)
         return record
     }
 
@@ -4006,6 +4283,7 @@ class ButlerHarness(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (!inputChannel.isAmbientAudio) return
+        if (finalDecision == TurnDecision.IGNORED) return
         if (state.routineSpokenInTurn) return
         if (engine.isPerceptionPaused()) return
         val rawRoom = sourceRoomId ?: primaryRoom ?: "living_room"
@@ -4015,10 +4293,9 @@ class ButlerHarness(
         if (isRoomVoiceBlocked(spokenRoom, nowMs, allowBusyRoomDirectReply = isDirectReply)) return
         val cleanSummary = finalSummary.trim()
         if (cleanSummary.isBlank()) return
-        // NEVER speak synthetic silence placeholders, passive NO_OP summaries, or silent situation/memory updates!
+        // Structural silent-exit guard: NEVER rely on fragile Chinese phrase blacklists!
         if (cleanSummary == "全屋态势平稳，管家保持静默守候" ||
-            "保持静默" in cleanSummary ||
-            "感知已暂停" in cleanSummary ||
+            cleanSummary == "感知已暂停或会话已更换，现场语音已撤回。" ||
             (finalDecision == TurnDecision.NO_OP && directUserRequest.isNullOrBlank())
         ) {
             return
@@ -4690,6 +4967,37 @@ class ButlerHarness(
                         act.startsWith("voice_reply_speaker(") ||
                         act.startsWith("scene:") ||
                         (act.contains(".") && act.contains("=") && !act.startsWith("QUEUED_APPROVAL:"))
+                }
+                val hasCommittedSideEffects = performedVisibleAction ||
+                    state.executedControlKeys.isNotEmpty() ||
+                    state.awaitingApprovalQueued ||
+                    state.escalatedEmergency ||
+                    state.pendingWatch != null ||
+                    actionsTaken.any { act ->
+                        !act.startsWith("RBAC_DENIED:") &&
+                            !act.startsWith("BLOCKED:") &&
+                            !act.startsWith("SPEECH_BLOCKED")
+                    }
+                if (parsedRawDec == TurnDecision.IGNORED) {
+                    if (!inputChannel.isAmbientAudio || hasCommittedSideEffects) {
+                        val fallbackDec = inferDefaultDecision(
+                            pendingWatch = state.pendingWatch,
+                            awaitingApproval = state.awaitingApprovalQueued,
+                            escalated = state.escalatedEmergency,
+                            acted = hasCommittedSideEffects,
+                        )
+                        val fallbackSummary = state.lastSpokenPrompt?.takeIf { it.isNotBlank() }
+                            ?: assistantProse.takeIf { it.isNotBlank() }
+                            ?: if (!inputChannel.isAmbientAudio) "已完成本轮处理。" else "本轮已执行操作，不能以 IGNORED 静默收尾。"
+                        state.explicitFinish = fallbackDec to fallbackSummary
+                        return if (!inputChannel.isAmbientAudio) {
+                            "IGNORED_REJECTED_NON_AMBIENT: 非环境语音通道不允许 IGNORED 静默丢弃，已按 $fallbackDec 结案。"
+                        } else {
+                            "IGNORED_REJECTED_SIDE_EFFECT_PRESENT: 本轮已有已提交动作或播报，已按 $fallbackDec 结案。"
+                        }
+                    }
+                    state.explicitFinish = TurnDecision.IGNORED to ""
+                    return "TURN_IGNORED_SILENTLY"
                 }
                 val parsedDec = if (parsedRawDec == TurnDecision.NO_OP && performedVisibleAction) {
                     TurnDecision.ACTED
@@ -5632,9 +5940,20 @@ class ButlerHarness(
     }
 
     companion object {
-        private const val AMBIENT_LOCK_GUIDANCE = "请打开手机 App 或用密码开锁。"
+        private const val AMBIENT_LOCK_GUIDANCE = "环境语音无法直接开锁，请打开手机 App 操作。"
+        private const val CONFIRMED_DIRECT_WAKE_THRESHOLD = 0.75f
         private val jsonParser = Json { ignoreUnknownKeys = true }
         private val READ_ONLY_TOOL_NAMES = setOf("inspect_camera", "query_world_state", "recall_memory", "get_weather", "search_public_info")
+
+        private fun isExplicitIgnoredText(text: String): Boolean {
+            val clean = text.trim().trim('。', '.', '！', '!', ' ', '\n', '\r')
+            return clean.isNotEmpty() && (
+                clean.equals("IGNORED", ignoreCase = true) ||
+                    clean == "忽略" ||
+                    clean == "静默忽略" ||
+                    clean == "已忽略"
+                )
+        }
 
         fun parseOptionalExpiryIsoOrEpoch(expiresAt: String?, nowMs: Long = System.currentTimeMillis()): Long? {
             if (expiresAt.isNullOrBlank()) return null
@@ -5690,7 +6009,7 @@ class ButlerHarness(
 
         val TOOL_FINISH_TURN = ChatToolSpec(
             name = "finish_turn",
-            description = "显式终结本轮管家判断。日常舒适把握不足或全屋平稳时必须传 decision='NO_OP' 静默收尾。",
+            description = "显式终结本轮管家判断。环境语音确认并非对管家说话时传 decision='IGNORED' 静默退出；全屋平稳无需操作时传 decision='NO_OP'。",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put(
@@ -5699,14 +6018,14 @@ class ButlerHarness(
                         put(
                             "decision",
                             stringProp(
-                                "本轮终结结论",
-                                listOf("NO_OP", "ACTED", "WATCHING", "AWAITING_APPROVAL", "ESCALATED"),
+                                "本轮终结结论：IGNORED=非对管家说话直接静默忽略；NO_OP=无需操作；ACTED=已执行；WATCHING=挂起追踪；AWAITING_APPROVAL=待核身；ESCALATED=安防告警",
+                                listOf("IGNORED", "NO_OP", "ACTED", "WATCHING", "AWAITING_APPROVAL", "ESCALATED"),
                             ),
                         )
-                        put("auditSummary", stringProp("用第一人称写一句简洁自然的中文，告诉住户处理结果。"))
+                        put("auditSummary", stringProp("可选：用第一人称写一句简洁自然的中文说明结果；decision='IGNORED' 时留空。"))
                     },
                 )
-                put("required", buildJsonArray { add(JsonPrimitive("decision")); add(JsonPrimitive("auditSummary")) })
+                put("required", buildJsonArray { add(JsonPrimitive("decision")) })
             },
         )
 

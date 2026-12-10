@@ -81,7 +81,10 @@ class Slice2MultiTurnAudioContractTest {
                     sourceRoomId = "living_room", audioAttachment = audio, audioTranscriptHint = "语音 $index",
                     nowMs = baseNow + index * 1_000L,
                 )
-                assertEquals(clips.take(index + 1), backend.requests.last().messages.mapNotNull { it.audio })
+                assertEquals(
+                    clips.take(index + 1).map { it.copy(localOnly = true) },
+                    backend.requests.last().messages.mapNotNull { it.audio },
+                )
                 val turn = store.listSessionTurns().last()
                 assertEquals(record.audioRefId, turn.audioRefId)
                 assertEquals(3L, turn.audioDurationMs)
@@ -92,7 +95,10 @@ class Slice2MultiTurnAudioContractTest {
             harness.askButler("回忆一下")
             val request = backend.requests.last()
             val pin = assertNotNull(request.persistentPrefixEndMessageIndex)
-            assertEquals(clips, request.messages.take(pin + 1).mapNotNull { it.audio })
+            assertEquals(
+                clips.map { it.copy(localOnly = true) },
+                request.messages.take(pin + 1).mapNotNull { it.audio },
+            )
             assertEquals(request.messages.lastIndex - 1, pin)
             assertTrue(request.messages.last().audio == null)
             assertEquals(4, ids.distinct().size)

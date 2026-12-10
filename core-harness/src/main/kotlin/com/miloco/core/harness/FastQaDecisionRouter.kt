@@ -256,6 +256,9 @@ data class FastQaInputBundle(
     val hasPhysicalHardAlarm: Boolean = false,
     val roomHasAuthorizedCamera: Boolean = false,
     val inFollowUpWindow: Boolean = false,
+    /** Concrete recent Butler utterance in this room when an open follow-up window is active. */
+    val activeFollowUpPrompt: String? = null,
+    val activeFollowUpExpectsReply: Boolean = false,
     val isDirectUser: Boolean = false,
 )
 
@@ -470,6 +473,8 @@ class FastQaDecisionRouter(
             hasAudio = effectiveAudio != null,
             isDirectUser = input.isDirectUser,
             roomLabel = input.roomName ?: input.roomId,
+            activeFollowUpPrompt = input.activeFollowUpPrompt?.takeIf { input.inFollowUpWindow },
+            activeFollowUpExpectsReply = input.activeFollowUpExpectsReply,
         )
 
         var eval = executor.evaluateFastQa(
@@ -509,11 +514,8 @@ class FastQaDecisionRouter(
         var totalFastQaMs = eval.fastQaMs
 
         // 4. Audio-only on-demand vision pull (only when danger is suspected OR an actionable spoken request needs vision)!
-        val effectiveReactBeforeVision = if (input.inFollowUpWindow && vector.pContinuation != null) {
-            maxOf(vector.pNeedReact, vector.pContinuation!!)
-        } else {
-            vector.pNeedReact
-        }
+        // Slice A: Stop using unanchored max(pNeedReact, pContinuation) to amplify false wakes!
+        val effectiveReactBeforeVision = vector.pNeedReact
         val wantOnDemandVision = effectiveAudio != null &&
             currentImages.isEmpty() &&
             input.roomHasAuthorizedCamera &&
@@ -545,6 +547,8 @@ class FastQaDecisionRouter(
                     hasAudio = true,
                     isDirectUser = input.isDirectUser,
                     roomLabel = input.roomName ?: input.roomId,
+                    activeFollowUpPrompt = input.activeFollowUpPrompt?.takeIf { input.inFollowUpWindow },
+                    activeFollowUpExpectsReply = input.activeFollowUpExpectsReply,
                 )
                 val reEval = executor.evaluateFastQa(
                     systemPrompt = FAST_QA_SYSTEM_PROMPT,
@@ -820,6 +824,8 @@ class FastQaDecisionRouter(
             hasAudio: Boolean,
             isDirectUser: Boolean,
             roomLabel: String? = null,
+            activeFollowUpPrompt: String? = null,
+            activeFollowUpExpectsReply: Boolean = false,
         ): String = buildString {
             if (sceneImageCount > 0) {
                 append("前 ").append(sceneImageCount).append(" 张图为房间实时画面")
@@ -834,6 +840,11 @@ class FastQaDecisionRouter(
                 append("以上是室内麦克风刚刚录到的一段房间人声。\n")
             } else if (isDirectUser) {
                 append("媒体说明：下方是主人在对话界面亲手打字发来的主动消息。\n")
+            }
+            if (hasAudio && !isDirectUser && !activeFollowUpPrompt.isNullOrBlank()) {
+                val roomTag = roomLabel?.trim()?.takeIf { it.isNotEmpty() } ?: "本房"
+                val waitHint = if (activeFollowUpExpectsReply) "（正在等住户回应）" else "（已完成回复）"
+                append("几秒前管家刚在").append(roomTag).append("说：「").append(activeFollowUpPrompt.trim().take(80)).append("」").append(waitHint).append("\n")
             }
             if (hasAudio && !isDirectUser) {
                 // Keep real causal events (safety/state/override/vision) while stripping passive sensor telemetry
@@ -980,15 +991,8 @@ class FastQaDecisionRouter(
                 )
             }
 
-            // 4. Follow-up continuation probe within 20s after Butler spoke
-            if (hasAudio && inFollowUpWindow && !isDirectUser) {
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_continuation",
-                        prompt = "管家刚才在这个房间刚说完话，现在这段声音是否是对管家上一句话的直接追问或回应？只答 YES 或 NO。",
-                    ),
-                )
-            }
+            // 4. Stateful follow-up context is injected directly into the shared prefix above;
+            // no longer mount an unanchored p_continuation probe that blindly amplifies false wakes via max().
         }
 
         fun parseDecisionVector(
@@ -1005,7 +1009,8 @@ class FastQaDecisionRouter(
             val pcAns = eval.answers["people_count"]
             val rawDanger = eval.positiveProb("p_danger", 0f)
             return DecisionVector(
-                pNeedReact = eval.answers["p_need_react"]?.positiveProb ?: 1.0f,
+                // Fail-closed: missing p_need_react defaults to 0f (silent), never 1.0f!
+                pNeedReact = eval.answers["p_need_react"]?.positiveProb ?: 0f,
                 pDanger = if (hasPhysicalHardAlarm) 1.0f else rawDanger,
                 pMemorize = eval.positiveProb("p_memorize", 0f),
                 pSensitive = eval.positiveProb("p_sensitive", 0f),
@@ -1059,11 +1064,7 @@ class FastQaDecisionRouter(
                 }
             }
 
-            val effectiveReact = if (inFollowUpWindow && vector.pContinuation != null) {
-                maxOf(vector.pNeedReact, vector.pContinuation!!)
-            } else {
-                vector.pNeedReact
-            }
+            val effectiveReact = vector.pNeedReact
 
             if (effectiveReact < THRESHOLD_NEED_REACT) {
                 return if (vector.pMemorize >= THRESHOLD_MEMORIZE) {

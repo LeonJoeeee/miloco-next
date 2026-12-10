@@ -554,7 +554,8 @@ class MilocoStore private constructor(
                 audio_ref_id TEXT,
                 audio_duration_ms INTEGER NOT NULL DEFAULT 0,
                 audio_transcript_hint TEXT,
-                used_private_context INTEGER NOT NULL DEFAULT 0
+                used_private_context INTEGER NOT NULL DEFAULT 0,
+                captured_local_only_audio INTEGER NOT NULL DEFAULT 1
             );
             """.trimIndent(),
         )
@@ -572,6 +573,7 @@ class MilocoStore private constructor(
                 "audio_duration_ms" to "INTEGER NOT NULL DEFAULT 0",
                 "audio_transcript_hint" to "TEXT",
                 "used_private_context" to "INTEGER NOT NULL DEFAULT 0",
+                "captured_local_only_audio" to "INTEGER NOT NULL DEFAULT 1",
             )
             for ((column, type) in migrations) {
                 if (column !in columns) {
@@ -1469,6 +1471,7 @@ class MilocoStore private constructor(
         audioDurationMs: Long = 0L,
         audioTranscriptHint: String? = null,
         usedPrivateContext: Boolean = false,
+        capturedLocalOnlyAudio: Boolean = true,
     ): SessionTurnEntry = dbMutex.withLock {
         var seq = 0L
         val toolJson = if (toolExchanges.isNotEmpty()) {
@@ -1481,8 +1484,9 @@ class MilocoStore private constructor(
                 """
                 INSERT INTO session_turns (
                     episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                    tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint, used_private_context
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms,
+                    audio_transcript_hint, used_private_context, captured_local_only_audio
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, episodeId)
@@ -1497,6 +1501,7 @@ class MilocoStore private constructor(
                 stmt.bindLong(10, audioDurationMs)
                 if (audioTranscriptHint != null) stmt.bindText(11, audioTranscriptHint) else stmt.bindNull(11)
                 stmt.bindLong(12, if (usedPrivateContext) 1L else 0L)
+                stmt.bindLong(13, if (capturedLocalOnlyAudio) 1L else 0L)
                 stmt.step()
             }
             connection.prepare("SELECT last_insert_rowid()").use { stmt ->
@@ -1518,6 +1523,7 @@ class MilocoStore private constructor(
             audioDurationMs = audioDurationMs,
             audioTranscriptHint = audioTranscriptHint,
             usedPrivateContext = usedPrivateContext,
+            capturedLocalOnlyAudio = capturedLocalOnlyAudio,
         )
     }
 
@@ -1525,7 +1531,8 @@ class MilocoStore private constructor(
         connection.prepare(
             """
             SELECT turn_seq, episode_id, created_at_ms, est_tokens, user_delta_text, assistant_summary_text,
-                   tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms, audio_transcript_hint, used_private_context
+                   tool_exchanges_json, input_channel, source_room_id, audio_ref_id, audio_duration_ms,
+                   audio_transcript_hint, used_private_context, captured_local_only_audio
             FROM session_turns
             ORDER BY turn_seq ASC
             """.trimIndent(),
@@ -1553,6 +1560,7 @@ class MilocoStore private constructor(
                         audioDurationMs = stmt.getLong(10),
                         audioTranscriptHint = if (stmt.isNull(11)) null else stmt.getText(11),
                         usedPrivateContext = stmt.getLong(12) != 0L,
+                        capturedLocalOnlyAudio = stmt.isNull(13) || stmt.getLong(13) != 0L,
                     ),
                 )
             }

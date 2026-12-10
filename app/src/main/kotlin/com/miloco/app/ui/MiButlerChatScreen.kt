@@ -1659,6 +1659,7 @@ fun MiActivityLogView(
 }
 
 private fun activityDecisionLabel(decision: TurnDecision): String = when (decision) {
+    TurnDecision.IGNORED -> "已静默忽略"
     TurnDecision.ACTED -> "已执行"
     TurnDecision.WATCHING -> "关注中"
     TurnDecision.ESCALATED -> "安全提醒"
