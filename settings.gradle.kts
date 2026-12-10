@@ -21,6 +21,7 @@ include(
     ":core-storage",
     ":core-fusion",
     ":core-inference",
+    ":core-ear",
     ":core-harness",
     ":core-miot",
     ":core-server",

@@ -4,6 +4,12 @@ import com.miloco.core.domain.ButlerInputChannel
 import com.miloco.core.domain.DisturbanceSensitivity
 import com.miloco.core.domain.MemberRole
 import com.miloco.core.domain.NotificationChannel
+import com.miloco.core.ear.EarAgent
+import com.miloco.core.ear.EarGate
+import com.miloco.core.ear.EarMemoryStore
+import com.miloco.core.ear.EarRoute
+import com.miloco.core.ear.NativeEarFastQaExecutor
+import com.miloco.core.fusion.AcousticSegment
 import com.miloco.core.fusion.AdaptiveAcousticGate
 import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.harness.ButlerHarness
@@ -18,6 +24,8 @@ import com.miloco.core.inference.NativeAcceleratorPreference
 import com.miloco.core.inference.ResilientLlmRouter
 import com.miloco.core.inference.UnifiedNativeInferenceEngine
 import com.miloco.core.server.AiEngineSettingsDto
+import com.miloco.core.server.EarHomeContextProvider
+import com.miloco.core.server.EarServerAdapter
 import com.miloco.core.server.MilocoHttpServer
 import com.miloco.core.server.MiotBridgeManager
 import com.miloco.core.storage.KeyframeDiskCache
@@ -80,6 +88,7 @@ fun main(args: Array<String>) = runBlocking {
     val legacyCameraAsr = optValue("legacy-camera-asr", "MILOCO_LEGACY_CAMERA_ASR")?.equals("true", ignoreCase = true) == true
     val observeOnly = optValue("observe-only", "MILOCO_OBSERVE_ONLY")?.equals("true", ignoreCase = true) == true
     val localOnly = optValue("local-only", "MILOCO_LOCAL_ONLY")?.equals("true", ignoreCase = true) == true
+    val earOnly = optValue("ear-only", "MILOCO_EAR_ONLY")?.equals("true", ignoreCase = true) == true
     val auditDirPath = optValue("audit-dir", "MILOCO_AUDIT_DIR")
     val hostMicDevice = optValue("mic-device", "MILOCO_MIC_DEVICE")
     val hostMicRoom = optValue("mic-room", "MILOCO_MIC_ROOM") ?: "living_room"
@@ -441,11 +450,95 @@ fun main(args: Array<String>) = runBlocking {
         runCatching { store.setKv(KV_V5_SENSITIVITY_PROACTIVE_MIGRATED, true) }
     }
 
+    val earVoiceEpisodesByEntryId = java.util.concurrent.ConcurrentHashMap<String, com.miloco.core.domain.EpisodeRecord>()
+    val earBackfilledTranscripts = java.util.concurrent.ConcurrentHashMap<String, String>()
+    val earAgent: EarAgent? = if (earOnly) {
+        val earStore = EarMemoryStore(store)
+        val earExec = localNativeEngine?.let { eng ->
+            NativeEarFastQaExecutor(eng, thermalStageProvider = { engine.currentThermalStage() })
+        }
+        val staleRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+        val earContextProvider = EarHomeContextProvider(
+            engine = engine,
+            weatherService = weatherService,
+            onStaleDevicesHint = {
+                if (staleRefreshInFlight.compareAndSet(false, true)) {
+                    hostScope.launch {
+                        try {
+                            miotBridge.syncActiveDriverLive()
+                        } finally {
+                            staleRefreshInFlight.set(false)
+                        }
+                    }
+                }
+            },
+        )
+        EarAgent(
+            memoryStore = earStore,
+            gate = EarGate(earExec),
+            chatBackendProvider = { llmBackend },
+            localAudioBackendProvider = { localChatBackend ?: llmBackend },
+            roomNameResolver = { rId ->
+                engine.worldSummary().topology.roomName(rId).ifBlank { rId }
+            },
+            onDemandContextProvider = { needs, rId, uText, ts ->
+                earContextProvider.resolve(needs, rId, uText, ts)
+            },
+            onWorkingTranscriptBackfilled = { entry ->
+                val existingEp = earVoiceEpisodesByEntryId.remove(entry.id)
+                if (existingEp != null) {
+                    runCatching { engine.store.saveEpisode(existingEp.copy(userPrompt = entry.text)) }
+                } else {
+                    if (earBackfilledTranscripts.size > 32) {
+                        earBackfilledTranscripts.keys.firstOrNull()?.let { earBackfilledTranscripts.remove(it) }
+                    }
+                    earBackfilledTranscripts[entry.id] = entry.text
+                }
+            },
+        ).also { agent ->
+            agent.launchBackgroundMaintenance(hostScope)
+            println("[MilocoEar] 纯听觉语音管家核心已启用（--ear-only，跳过摄像头拉流与旧版管家轮询，支持 Decisions 按需天气/设备上下文）")
+        }
+    } else {
+        null
+    }
+    val earAudioQueue = if (earAgent != null) kotlinx.coroutines.channels.Channel<Pair<String, AcousticSegment>>(32) else null
+    if (earAgent != null && earAudioQueue != null) {
+        hostScope.launch {
+            for ((rId, seg) in earAudioQueue) {
+                if (engine.isPerceptionPaused()) continue
+                val res = runCatching {
+                    earAgent.processAmbientAudio(rId, seg.pcm16LeBytes, seg.capturedAtMs, backgroundScope = hostScope)
+                }.getOrNull() ?: continue
+                if (res.route == EarRoute.REPLY && res.replyText.isNotBlank()) {
+                    println("[MilocoEar] [$rId] REPLY (${res.totalMs}ms): ${res.replyText}")
+                    val earlyTranscript = res.userWorkingEntryId?.let { earBackfilledTranscripts.remove(it) }
+                    val ep = EarServerAdapter.toEpisodeRecord(
+                        result = res,
+                        userPrompt = earlyTranscript ?: "（现场语音 ${"%.1f".format(seg.durationMs / 1000.0)}s）",
+                        nowMs = seg.capturedAtMs,
+                        accelerator = localNativeEngine?.hardwareProfile()?.activeAccelerator.orEmpty(),
+                    )
+                    if (earlyTranscript == null) {
+                        res.userWorkingEntryId?.let { uId ->
+                            if (earVoiceEpisodesByEntryId.size > 32) {
+                                earVoiceEpisodesByEntryId.keys.firstOrNull()?.let { earVoiceEpisodesByEntryId.remove(it) }
+                            }
+                            earVoiceEpisodesByEntryId[uId] = ep
+                        }
+                    }
+                    runCatching { engine.store.saveEpisode(ep) }
+                }
+            }
+        }
+    }
+
     // Launch ButlerHarness supervisor BEFORE live Mi Home sync so physical smoke/gas/water alarms
     // discovered during initial sync can never miss the replay-free safety fast-track subscription!
-    butlerHarness.launchHarnessSupervisor(scope = hostScope, gateModel = CalibratedHeuristicGateModel())
-
-    cameraHub.syncStreamsWithTopology()
+    if (!earOnly) {
+        butlerHarness.launchHarnessSupervisor(scope = hostScope, gateModel = CalibratedHeuristicGateModel())
+        cameraHub.syncStreamsWithTopology()
+    }
 
     // Background live Mi Home sync + unified Gemma 4 E4B model load + optional legacy ASR warmup
     if (localNativeEngine != null && resolvedTriad != null && nativeAccelPref != null) {
@@ -469,20 +562,22 @@ fun main(args: Array<String>) = runBlocking {
             }
         }
     }
-    hostScope.launch {
-        val synced = miotBridge.syncActiveDriverLive()
-        if (synced) {
-            cameraHub.syncStreamsWithTopology()
-            miotBridge.activeMiotDriverRef()?.activeHomeSummary()?.let { h ->
-                runCatching {
-                    weatherService.syncHomeLocationFromMiot(
-                        store = store,
-                        homeName = h.homeName,
-                        latitude = h.latitude,
-                        longitude = h.longitude,
-                        rawAddress = h.address,
-                        egressPolicy = engine.worldSummary().egressPolicy,
-                    )
+    if (!earOnly) {
+        hostScope.launch {
+            val synced = miotBridge.syncActiveDriverLive()
+            if (synced) {
+                cameraHub.syncStreamsWithTopology()
+                miotBridge.activeMiotDriverRef()?.activeHomeSummary()?.let { h ->
+                    runCatching {
+                        weatherService.syncHomeLocationFromMiot(
+                            store = store,
+                            homeName = h.homeName,
+                            latitude = h.latitude,
+                            longitude = h.longitude,
+                            rawAddress = h.address,
+                            egressPolicy = engine.worldSummary().egressPolicy,
+                        )
+                    }
                 }
             }
         }
@@ -500,15 +595,21 @@ fun main(args: Array<String>) = runBlocking {
             perceptionPausedProvider = { engine.isPerceptionPaused() },
             thermalStageProvider = { engine.currentThermalStage() },
             onAcousticSegment = { rId, srcId, seg ->
-                cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
-                engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                if (earAudioQueue != null) {
+                    earAudioQueue.trySend(rId to seg)
+                } else {
+                    cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
+                    engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                }
             },
         ).also { it.launch(hostScope) }
     }
-    hostScope.launch {
-        while (isActive) {
-            delay(15_000L)
-            runCatching { cameraHub.syncStreamsWithTopology() }
+    if (!earOnly) {
+        hostScope.launch {
+            while (isActive) {
+                delay(15_000L)
+                runCatching { cameraHub.syncStreamsWithTopology() }
+            }
         }
     }
     if (shadowRecorder != null) {
@@ -640,10 +741,16 @@ fun main(args: Array<String>) = runBlocking {
         },
         sharedAcousticGate = hostAcousticGate,
         ambientAudioSegmentHandler = { rId, srcId, seg ->
-            cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
-            engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+            if (earAudioQueue != null) {
+                earAudioQueue.trySend(rId to seg)
+            } else {
+                cameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
+                engine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+            }
         },
         enableDebugAudio = enableDebugAudio,
+        earAgent = earAgent,
+        earBackgroundScope = hostScope,
         aiSettingsProvider = {
             val curCfg = llmRouterRef.get()?.currentConfig()
             val savedCustom = runCatching { store.getKv<PersistedAiHostSettings>(KV_V4_AI_SETTINGS) }.getOrNull()

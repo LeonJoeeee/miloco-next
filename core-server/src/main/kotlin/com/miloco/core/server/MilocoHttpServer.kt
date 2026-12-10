@@ -19,6 +19,9 @@ import com.miloco.core.domain.ScheduledReminder
 import com.miloco.core.domain.SemanticWatchRule
 import com.miloco.core.domain.SpeakerSpeakResult
 import com.miloco.core.domain.WakeReason
+import com.miloco.core.ear.EarAgent
+import com.miloco.core.ear.EarRoute
+import com.miloco.core.ear.EarTurnResult
 import com.miloco.core.fusion.AcousticMeterSnapshot
 import com.miloco.core.fusion.AcousticSegment
 import com.miloco.core.fusion.AcousticTriggerKind
@@ -276,6 +279,8 @@ class MilocoHttpServer(
     private val memberPhotoWriter: (suspend (memberId: String, rawBytes: ByteArray) -> String)? = null,
     private val memberPhotoDeleter: (suspend (memberId: String) -> Boolean)? = null,
     private val onActiveWsCountChanged: ((Int) -> Unit)? = null,
+    private val earAgent: EarAgent? = null,
+    private val earBackgroundScope: kotlinx.coroutines.CoroutineScope? = null,
     private val host: String = "127.0.0.1",
     private val port: Int = 1830,
     private val enableLanTls: Boolean = false,
@@ -342,6 +347,8 @@ class MilocoHttpServer(
                 memberPhotoWriter = memberPhotoWriter,
                 memberPhotoDeleter = memberPhotoDeleter,
                 onActiveWsCountChanged = onActiveWsCountChanged,
+                earAgent = earAgent,
+                earBackgroundScope = earBackgroundScope,
                 requireApiBearerAuth = requireApiBearerAuth,
             )
         }.start(wait = wait)
@@ -392,6 +399,8 @@ fun Application.configureMilocoModule(
     memberPhotoWriter: (suspend (memberId: String, rawBytes: ByteArray) -> String)? = null,
     memberPhotoDeleter: (suspend (memberId: String) -> Boolean)? = null,
     onActiveWsCountChanged: ((Int) -> Unit)? = null,
+    earAgent: EarAgent? = null,
+    earBackgroundScope: kotlinx.coroutines.CoroutineScope? = null,
     requireApiBearerAuth: Boolean = false,
 ) {
     val activeWsClients = AtomicInteger(0)
@@ -740,14 +749,35 @@ fun Application.configureMilocoModule(
                 return@post
             }
             respondGuarded(call) {
-                val ep = harness.askButler(
-                    userRequest = req.request,
-                    callerRole = principal.role,
-                    reasoningEffortOverride = req.reasoningEffort,
-                    inputChannel = req.inputChannel,
-                    sourceRoomId = req.sourceRoomId,
-                    clientRequestId = req.clientRequestId,
-                )
+                val ep = if (earAgent != null) {
+                    val roomId = req.sourceRoomId?.trim()?.takeIf { it.isNotEmpty() } ?: "room_default"
+                    val isAdult = principal.role.canApproveIrreversible
+                    val res = earAgent.chat(
+                        userText = req.request,
+                        roomId = roomId,
+                        backgroundScope = earBackgroundScope,
+                        allowAdminCommands = principal.role == MemberRole.ADMIN,
+                        includePrivateMemory = isAdult,
+                    )
+                    val record = EarServerAdapter.toEpisodeRecord(
+                        result = res,
+                        userPrompt = req.request,
+                        accelerator = harness.fastQaHardwareProfile()?.activeAccelerator.orEmpty(),
+                    )
+                    if (isAdult) {
+                        engine.store.saveEpisode(record)
+                    }
+                    record
+                } else {
+                    harness.askButler(
+                        userRequest = req.request,
+                        callerRole = principal.role,
+                        reasoningEffortOverride = req.reasoningEffort,
+                        inputChannel = req.inputChannel,
+                        sourceRoomId = req.sourceRoomId,
+                        clientRequestId = req.clientRequestId,
+                    )
+                }
                 // Enforce adult-only audit/engineering trace boundary: CHILD/GUEST never receive household event
                 // snapshots, internal reasoning traces, raw tool outputs, or evidence frame references!
                 if (principal.role.canApproveIrreversible) {
@@ -1134,10 +1164,15 @@ fun Application.configureMilocoModule(
         get("/api/decisions/recent") {
             respondGuarded(call) {
                 val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 24).coerceIn(1, 64)
-                val traces = harness.recentFastQaTraces(limit)
                 val hw = harness.fastQaHardwareProfile()
+                val traces = if (earAgent != null) {
+                    val accel = hw?.activeAccelerator.orEmpty()
+                    earAgent.memoryStore.recentGateDecisions(limit).map { EarServerAdapter.toDecisionTrace(it, accel) }
+                } else {
+                    harness.recentFastQaTraces(limit)
+                }
                 DecisionsOverviewDto(
-                    fastQaEnabled = harness.isFastQaAvailable(),
+                    fastQaEnabled = earAgent != null || harness.isFastQaAvailable(),
                     hardware = hw,
                     acousticMeter = sharedAcousticGate.meterSnapshot(),
                     traces = traces,
@@ -1197,13 +1232,75 @@ fun Application.configureMilocoModule(
         get("/api/dreaming/last") {
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             respondGuarded(call) {
-                engine.store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT)
-                    ?: DreamingReport(ran = false, skipReason = "尚未运行过记忆整理", summaryNarrative = "尚未运行过记忆整理")
+                if (earAgent != null) {
+                    earAgent.memoryStore.lastDreamingReport()?.let(EarServerAdapter::toDreamingReport)
+                        ?: DreamingReport(ran = false, skipReason = "尚未运行过记忆整理", summaryNarrative = "尚未运行过记忆整理")
+                } else {
+                    engine.store.getKv<DreamingReport>(KV_LAST_DREAMING_REPORT)
+                        ?: DreamingReport(ran = false, skipReason = "尚未运行过记忆整理", summaryNarrative = "尚未运行过记忆整理")
+                }
             }
         }
 
         post("/api/dreaming/run") {
-            respondGuarded(call) { harness.runManualDreaming(triggerSource = "MANUAL_API") }
+            respondGuarded(call) {
+                if (earAgent != null) {
+                    val flushed = earAgent.flushAmbientDigests(forceFlush = true, preemptible = false)
+                    if (flushed.entriesAdded.isNotEmpty()) {
+                        earAgent.compactNow(keepTailEntries = 0)
+                    }
+                    EarServerAdapter.toDreamingReport(earAgent.runDreamingNow(triggerSource = "MANUAL_API"))
+                } else {
+                    harness.runManualDreaming(triggerSource = "MANUAL_API")
+                }
+            }
+        }
+
+        get("/api/ear/state") {
+            respondGuarded(call) {
+                val agent = earAgent ?: throw MilocoException.InvalidSnapshot("当前未启用纯听觉模式")
+                val roomId = call.request.queryParameters["roomId"]?.trim()?.takeIf { it.isNotEmpty() } ?: "room_default"
+                agent.stateSnapshot(roomId)
+            }
+        }
+
+        post("/api/ear/mode") {
+            respondGuarded(call) {
+                val agent = earAgent ?: throw MilocoException.InvalidSnapshot("当前未启用纯听觉模式")
+                val req = call.receive<EarModeUpdateRequest>()
+                val mode = agent.setMode(req.mode)
+                buildJsonObject {
+                    put("ok", true)
+                    put("mode", mode.name)
+                }
+            }
+        }
+
+        post("/api/ear/flush") {
+            respondGuarded(call) {
+                val agent = earAgent ?: throw MilocoException.InvalidSnapshot("当前未启用纯听觉模式")
+                val req = runCatching { call.receive<EarFlushRequest>() }.getOrDefault(EarFlushRequest())
+                val flushed = agent.flushAmbientDigests(forceFlush = true, preemptible = false)
+                val compacted = if (req.compactNow) agent.compactNow(keepTailEntries = 2) else null
+                buildJsonObject {
+                    put("ok", true)
+                    put("distilledNotes", flushed.entriesAdded.size)
+                    put("discardedBatches", flushed.discardedBatches)
+                    put("compactedEntries", compacted?.compactedEntryCount ?: 0)
+                    put("activeCompacts", agent.memoryStore.listActiveCompacts().size)
+                }
+            }
+        }
+
+        post("/api/ear/reset") {
+            respondGuarded(call) {
+                val agent = earAgent ?: throw MilocoException.InvalidSnapshot("当前未启用纯听觉模式")
+                val res = agent.chat("/reset", allowAdminCommands = true)
+                buildJsonObject {
+                    put("ok", true)
+                    put("message", res.replyText)
+                }
+            }
         }
 
         post("/api/dreaming/suggestions/{suggestionId}/resolve") {
@@ -1393,6 +1490,9 @@ fun Application.configureMilocoModule(
             respondGuarded(call) {
                 val req = call.receive<PerceptionPausedRequest>()
                 engine.setPerceptionPaused(req.paused)
+                if (req.paused) {
+                    earAgent?.memoryStore?.purgeVolatileAudio()
+                }
                 buildJsonObject { put("ok", true); put("paused", req.paused) }
             }
         }
@@ -1639,7 +1739,32 @@ fun Application.configureMilocoModule(
 
             val runSync = call.request.queryParameters["sync"]?.equals("true", ignoreCase = true) == true
             var lastIngestedSeq: Long? = null
-            val syncTrace = if (runSync && harness.isFastQaAvailableForAudio()) {
+            var earSyncResult: EarTurnResult? = null
+            val syncTrace = if (runSync && earAgent != null) {
+                var lastRes: EarTurnResult? = null
+                for (seg in segments) {
+                    val res = earAgent.processAmbientAudio(
+                        roomId = roomId,
+                        pcm16k = seg.pcm16LeBytes,
+                        nowMs = seg.capturedAtMs,
+                        backgroundScope = earBackgroundScope,
+                    )
+                    if (res.route == EarRoute.REPLY && res.replyText.isNotBlank()) {
+                        val ep = EarServerAdapter.toEpisodeRecord(
+                            result = res,
+                            userPrompt = "（调试语音注入 ${seg.durationMs}ms）",
+                            nowMs = seg.capturedAtMs,
+                            accelerator = harness.fastQaHardwareProfile()?.activeAccelerator.orEmpty(),
+                        )
+                        engine.store.saveEpisode(ep)
+                    }
+                    lastRes = res
+                }
+                earSyncResult = lastRes
+                lastRes?.gateDecision?.let {
+                    EarServerAdapter.toDecisionTrace(it, harness.fastQaHardwareProfile()?.activeAccelerator.orEmpty())
+                }
+            } else if (runSync && harness.isFastQaAvailableForAudio()) {
                 harness.ingestAndProcessFastQaCycle(
                     ingestBlock = {
                         for (seg in segments) {
@@ -1672,6 +1797,9 @@ fun Application.configureMilocoModule(
                     lastIngestedSeq?.let { put("ingestedSeq", it) }
                     syncTrace?.let { tr ->
                         put("decisionTrace", MilocoStore.json.encodeToJsonElement(DecisionTrace.serializer(), tr))
+                    }
+                    earSyncResult?.let { er ->
+                        put("earResult", MilocoStore.json.encodeToJsonElement(EarTurnResult.serializer(), er))
                     }
                 },
             )
@@ -1837,6 +1965,9 @@ private fun isRouteAllowedForRole(path: String, method: HttpMethod, role: Member
         path.startsWith("/api/miot/") ||
         path.startsWith("/api/flywheel/") ||
         path.startsWith("/api/debug/") ||
+        path == "/api/ear/mode" ||
+        path == "/api/ear/flush" ||
+        path == "/api/ear/reset" ||
         path == "/api/notifications/delegation" ||
         path == "/api/thermal" ||
         path == "/api/simulate" ||
@@ -1859,6 +1990,7 @@ private fun isRouteAllowedForRole(path: String, method: HttpMethod, role: Member
         path.startsWith("/api/cameras/") ||
         path == "/api/settings/ai" ||
         path == "/api/decisions/recent" ||
+        path == "/api/ear/state" ||
         path.startsWith("/api/audio/") ||
         path == "/ws/audio-in" ||
         path == "/api/profile" ||

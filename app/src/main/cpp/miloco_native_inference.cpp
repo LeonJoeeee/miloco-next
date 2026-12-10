@@ -3590,7 +3590,9 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
     const bool preserve_nothink = think && pin_usable && !g_state.pinned_prefix_is_think && room_for_both;
     const bool same_pin = pin_pos == old_pin && (pin_pos == 0 ||
         (pin_usable && match1 >= pin_pos && think == g_state.pinned_prefix_is_think));
-    const bool change_pin = pin_bytes >= 0 && g_state.loaded_n_seq_max >= 2 && !preserve_nothink && !same_pin;
+    // Reserve seq_id=1 exclusively for high-frequency non-think (fast) prefixes:
+    // never pin a <|think|> turn into seq_id=1 even when seq_id=1 is currently empty.
+    const bool change_pin = !think && pin_bytes >= 0 && g_state.loaded_n_seq_max >= 2 && !preserve_nothink && !same_pin;
     const bool can_trim_pin = change_pin && match1 >= pin_pos && can_resume_chat_seq(mem, 1, pin_pos, old_pin, n_swa);
 
     // The last token supplies fresh logits. A projector chunk must be replayed as a
@@ -3636,7 +3638,9 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
     forget_seq0_locked();
     g_state.seq0_shares_pinned_prefix = shares_pin;
 
-    if (change_pin && !can_trim_pin && !room_for_both && !shares_pin) {
+    const bool evict_pin_for_room = !room_for_both && !shares_pin && old_pin > 0 &&
+        ((change_pin && !can_trim_pin) || think);
+    if (evict_pin_for_room) {
         llama_memory_seq_rm(mem, 1, -1, -1);
         forget_pin_locked();
     }
@@ -3902,7 +3906,8 @@ static std::string complete_local_multimodal_locked(
         !g_state.pinned_prefix_is_think &&
         g_state.loaded_n_seq_max >= 2 &&
         (pin_len + static_cast<size_t>(suffix_n_pos) + static_cast<size_t>(chat_end_pos(g_state.pinned_prefix_segments)) + static_cast<size_t>(max_gen) + 64 < static_cast<size_t>(max_ctx));
-    const bool allow_pin_update = !preserve_nothink_pin &&
+    const bool allow_pin_update = !prompt_is_think &&
+        !preserve_nothink_pin &&
         !is_tool_followup_user &&
         pin_len >= 32 &&
         g_state.loaded_n_seq_max >= 2;
@@ -4318,7 +4323,8 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
             bool step_ok = true;
             // If pin_len extends beyond common_seq0 (e.g. a new system prompt or appended turn),
             // stop at pin_len first and refresh seq_id = 1 unless preserving the hot No-Think pin!
-            const bool need_pin_refresh = !preserve_nothink_pin &&
+            const bool need_pin_refresh = !prompt_is_think &&
+                !preserve_nothink_pin &&
                 (pin_len > common_seq0 && pin_len < n_toks && g_state.loaded_n_seq_max >= 2);
             if (need_pin_refresh) {
                 llama_pos mid_pos = static_cast<llama_pos>(common_seq0);
@@ -4354,7 +4360,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
             g_state.seq0_shares_pinned_prefix = (common_seq1 == pinned_sz);
             size_t eval_from = common_seq1;
             bool advance_ok = true;
-            if (!preserve_nothink_pin && pin_len > 0 && pin_len < n_toks &&
+            if (!prompt_is_think && !preserve_nothink_pin && pin_len > 0 && pin_len < n_toks &&
                 (pin_len > common_seq1 || common_seq1 < pinned_sz)) {
                 if (pin_len > common_seq1) {
                     llama_pos mid_pos = static_cast<llama_pos>(common_seq1);
@@ -4396,7 +4402,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
         cached_tokens = 0;
         pos = 0;
         size_t eval_from = 0;
-        if (pin_len > 0 && pin_len < n_toks && g_state.loaded_n_seq_max >= 2 && mem) {
+        if (!prompt_is_think && pin_len > 0 && pin_len < n_toks && g_state.loaded_n_seq_max >= 2 && mem) {
             llama_pos mid_pos = 0;
             if (eval_slice(0, pin_len, false, mid_pos)) {
                 llama_memory_seq_cp(mem, 0, 1, 0, static_cast<llama_pos>(pin_len));

@@ -18,6 +18,8 @@ import android.net.LocalSocketAddress
 import android.net.Uri
 import android.os.IBinder
 import android.os.Process
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -37,6 +39,13 @@ import com.miloco.core.domain.NotificationChannel
 import com.miloco.core.domain.SpatialTopology
 import com.miloco.core.domain.SpeechTranscriber
 import com.miloco.core.domain.ThermalStage
+import com.miloco.core.ear.EarAgent
+import com.miloco.core.ear.EarGate
+import com.miloco.core.ear.EarInterventionMode
+import com.miloco.core.ear.EarMemoryStore
+import com.miloco.core.ear.EarRoute
+import com.miloco.core.ear.IsolatedEarFastQaExecutor
+import com.miloco.core.fusion.AcousticSegment
 import com.miloco.core.fusion.AdaptiveAcousticGate
 import com.miloco.core.fusion.HostSpeakerEchoGuard
 import com.miloco.core.fusion.MilocoEngine
@@ -66,6 +75,8 @@ import com.miloco.core.inference.VerifiedModelPackStatus
 import com.miloco.core.media.AndroidCameraHub
 import com.miloco.core.media.AndroidMediaCodecKeyframeDecoder
 import com.miloco.core.server.CompanionPairingCredentials
+import com.miloco.core.server.EarHomeContextProvider
+import com.miloco.core.server.EarServerAdapter
 import com.miloco.core.server.EncryptedHomeSnapshotV2
 import com.miloco.core.server.HostSecurityManager
 import com.miloco.core.server.McpTokenRegistry
@@ -79,9 +90,12 @@ import com.miloco.core.storage.VolatileSessionAudioCache
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.jsonArray
 import okhttp3.OkHttpClient
@@ -175,6 +189,8 @@ object HostRuntime {
     private const val KEY_HOST_MIC_ENABLED = "host_mic_enabled_v1"
     private const val KEY_HOST_MIC_ROOM_ID = "host_mic_room_id_v1"
     private const val KEY_ENGINEERING_CHAT_MODE = "engineering_chat_mode_v1"
+    private const val KEY_EAR_FIRST_MODE = "ear_first_mode_v1"
+    private const val KEY_EAR_LOCAL_TTS_ENABLED = "ear_local_tts_enabled_v1"
     private const val KV_LAN_CAMERA_URLS = "lan_camera_snapshot_urls"
 
     private lateinit var appContext: Context
@@ -185,6 +201,25 @@ object HostRuntime {
     private var store: MilocoStore? = null
     private var engine: MilocoEngine? = null
     private var harness: ButlerHarness? = null
+    private var earAgent: EarAgent? = null
+    private var earMaintenanceJob: Job? = null
+    private var earAudioDispatchJob: Job? = null
+    private var earAudioChannel: Channel<Pair<String, AcousticSegment>>? = null
+    @Volatile
+    private var localTts: TextToSpeech? = null
+    @Volatile
+    private var localTtsReady: Boolean = false
+    private val pendingLocalTts = AtomicReference<Pair<String, String>?>(null)
+    private val activeLocalTtsMute = AtomicReference<HostSpeakerEchoGuard.PlaybackMute?>(null)
+    private val _earFirstModeFlow = MutableStateFlow(true)
+    val earFirstModeFlow: StateFlow<Boolean> = _earFirstModeFlow.asStateFlow()
+    private val _earLocalTtsEnabledFlow = MutableStateFlow(true)
+    val earLocalTtsEnabledFlow: StateFlow<Boolean> = _earLocalTtsEnabledFlow.asStateFlow()
+    private val _earAgentFlow = MutableStateFlow<EarAgent?>(null)
+    val earAgentFlow: StateFlow<EarAgent?> = _earAgentFlow.asStateFlow()
+    private val _earUpdateSeqFlow = MutableStateFlow(0L)
+    val earUpdateSeqFlow: StateFlow<Long> = _earUpdateSeqFlow.asStateFlow()
+    private val _recentEarTracesFlow = MutableStateFlow<List<DecisionTrace>>(emptyList())
     private var miotBridge: MiotBridgeManager? = null
     private var securityManager: HostSecurityManager? = null
     private var cameraHub: AndroidCameraHub? = null
@@ -384,7 +419,187 @@ object HostRuntime {
     }
 
     fun recentDecisionTraces(limit: Int = 20): List<DecisionTrace> =
-        harness?.recentFastQaTraces(limit).orEmpty()
+        if (_earFirstModeFlow.value && earAgent != null) {
+            _recentEarTracesFlow.value.take(limit.coerceAtLeast(1))
+        } else {
+            harness?.recentFastQaTraces(limit).orEmpty()
+        }
+
+    fun isEarFirstMode(): Boolean = _earFirstModeFlow.value
+
+    suspend fun setEarFirstMode(enabled: Boolean) {
+        _earFirstModeFlow.value = enabled
+        if (::appContext.isInitialized) {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_EAR_FIRST_MODE, enabled)
+                .apply()
+        }
+        restartHostEngineIfRunning()
+    }
+
+    fun setEarLocalTtsEnabled(enabled: Boolean) {
+        _earLocalTtsEnabledFlow.value = enabled
+        if (::appContext.isInitialized) {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_EAR_LOCAL_TTS_ENABLED, enabled)
+                .apply()
+        }
+        if (!enabled) {
+            runCatching { localTts?.stop() }
+        }
+    }
+
+    private fun ensureLocalTtsInitialized(fallbackEngineIndex: Int = -1) {
+        if (!::appContext.isInitialized) return
+        if (fallbackEngineIndex < 0 && localTts != null) return
+        runCatching {
+            val candidateEngines = appContext.packageManager
+                .queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
+                .mapNotNull { it.serviceInfo?.packageName?.trim()?.takeIf { p -> p.isNotEmpty() } }
+                .distinct()
+            val explicitEngine = if (fallbackEngineIndex >= 0) candidateEngines.getOrNull(fallbackEngineIndex) else null
+            if (fallbackEngineIndex >= 0 && explicitEngine == null) {
+                Log.w(TAG, "Local Android TTS exhausted all installed engines ($candidateEngines)")
+                return
+            }
+
+            if (fallbackEngineIndex >= 0) {
+                runCatching { localTts?.shutdown() }
+                localTts = null
+                localTtsReady = false
+            }
+
+            var failedSynchronously = false
+            lateinit var tts: TextToSpeech
+            val listener = TextToSpeech.OnInitListener { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    localTts = tts
+                    val defEngine = explicitEngine ?: runCatching { tts.defaultEngine }.getOrNull()
+                    val res = runCatching { tts.setLanguage(Locale.SIMPLIFIED_CHINESE) }.getOrDefault(TextToSpeech.LANG_MISSING_DATA)
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        runCatching { tts.setLanguage(Locale.CHINESE) }
+                    }
+                    runCatching {
+                        tts.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build(),
+                        )
+                    }
+                    runCatching { tts.setSpeechRate(1.08f) }
+                    localTtsReady = true
+                    Log.i(TAG, "Local Android TTS ready (engine=$defEngine, installed=$candidateEngines, langRes=$res)")
+                    pendingLocalTts.getAndSet(null)?.let { (rId, txt) ->
+                        speakOnPhoneTts(rId, txt)
+                    }
+                } else {
+                    failedSynchronously = true
+                    localTtsReady = false
+                    Log.w(TAG, "Local Android TTS init failed (engine=${explicitEngine ?: "default"}, status=$status); trying fallback from $candidateEngines")
+                    val nextIdx = fallbackEngineIndex + 1
+                    if (nextIdx < candidateEngines.size) {
+                        ensureLocalTtsInitialized(fallbackEngineIndex = nextIdx)
+                    }
+                }
+            }
+            tts = if (explicitEngine != null) {
+                TextToSpeech(appContext, listener, explicitEngine)
+            } else {
+                TextToSpeech(appContext, listener)
+            }
+            if (!failedSynchronously) {
+                tts.setOnUtteranceProgressListener(
+                    object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            Log.i(TAG, "Local Android TTS playback started: $utteranceId")
+                        }
+                        override fun onDone(utteranceId: String?) {
+                            Log.i(TAG, "Local Android TTS playback done: $utteranceId")
+                            // Release long estimate immediately and leave only a short 300ms tail guard so follow-up speech is never deafened.
+                            activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 300L)
+                        }
+                        @Deprecated("Deprecated in Java")
+                        @Suppress("DEPRECATION")
+                        override fun onError(utteranceId: String?) {
+                            Log.w(TAG, "Local Android TTS playback error: $utteranceId")
+                            activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 0L)
+                        }
+                    },
+                )
+                localTts = tts
+            }
+        }.onFailure {
+            Log.w(TAG, "Local Android TTS init failed: ${it.message}")
+        }
+    }
+
+    private fun speakOnPhoneTts(roomId: String, text: String) {
+        if (!_earLocalTtsEnabledFlow.value) return
+        val clean = text.trim().take(160)
+        if (clean.isEmpty()) return
+        ensureLocalTtsInitialized()
+        val tts = localTts ?: return
+        if (!localTtsReady) {
+            pendingLocalTts.set(roomId to clean)
+            Log.i(TAG, "Local Android TTS warming up; queued utterance (${clean.length} chars)")
+            return
+        }
+        val estMs = (clean.length * 230L + 900L).coerceIn(1_500L, 25_000L)
+        activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 0L)
+        hostAcousticGate.echoGuard.recordSpeakerPlayback(clean, roomId = roomId, openFollowUpWindow = false)
+        activeLocalTtsMute.set(hostAcousticGate.echoGuard.muteForPlaybackMs(estMs, roomId = roomId))
+        val uttId = "ear_tts_${System.currentTimeMillis()}"
+        val params = android.os.Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }
+        val code = runCatching {
+            tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, uttId)
+        }.onFailure {
+            Log.w(TAG, "Local Android TTS speak failed: ${it.message}")
+            activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 0L)
+        }.getOrDefault(TextToSpeech.ERROR)
+        Log.i(TAG, "Local Android TTS speak($uttId) rc=$code chars=${clean.length}")
+        if (code != TextToSpeech.SUCCESS) {
+            activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 0L)
+        }
+    }
+
+    suspend fun askFromAppChat(
+        text: String,
+        reasoningEffortOverride: String? = null,
+    ): com.miloco.core.domain.EpisodeRecord {
+        val activeEar = if (_earFirstModeFlow.value) earAgent else null
+        val eng = engine
+        if (activeEar != null && eng != null) {
+            val roomId = _hostMicRoomIdFlow.value.ifBlank { "room_default" }
+            val res = activeEar.chat(
+                userText = text,
+                roomId = roomId,
+                backgroundScope = runtimeScope,
+                allowAdminCommands = true,
+                includePrivateMemory = true,
+            )
+            val ep = EarServerAdapter.toEpisodeRecord(
+                result = res,
+                userPrompt = text,
+                accelerator = _hardwareProfileFlow.value?.activeAccelerator.orEmpty(),
+            )
+            eng.store.saveEpisode(ep)
+            _earUpdateSeqFlow.value = _earUpdateSeqFlow.value + 1L
+            return ep
+        }
+        val h = harness ?: error("管家引擎尚未就绪")
+        return h.askButler(text, reasoningEffortOverride = reasoningEffortOverride)
+    }
+
+    private fun enqueueEarAudioSegment(roomId: String, segment: AcousticSegment) {
+        if (engine?.isPerceptionPaused() == true) return
+        earAudioChannel?.trySend(roomId to segment)
+    }
 
     enum class HostMicRuntimeState {
         STOPPED,
@@ -551,8 +766,12 @@ object HostRuntime {
                 }
             },
             onAcousticSegment = { rId, srcId, seg ->
-                miotCameraHub?.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
-                eng.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                if (_earFirstModeFlow.value && earAgent != null) {
+                    enqueueEarAudioSegment(rId, seg)
+                } else {
+                    miotCameraHub?.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
+                    eng.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                }
             },
         )
     }
@@ -621,6 +840,11 @@ object HostRuntime {
         _cachedHomeNameFlow.value = prefs.getString(KEY_CACHED_HOME_NAME, null)?.takeIf { it.isNotBlank() }
         _hostMicRoomIdFlow.value = prefs.getString(KEY_HOST_MIC_ROOM_ID, "living_room")?.takeIf { it.isNotBlank() } ?: "living_room"
         _engineeringChatModeFlow.value = prefs.getBoolean(KEY_ENGINEERING_CHAT_MODE, false)
+        _earFirstModeFlow.value = prefs.getBoolean(KEY_EAR_FIRST_MODE, true)
+        _earLocalTtsEnabledFlow.value = prefs.getBoolean(KEY_EAR_LOCAL_TTS_ENABLED, true)
+        if (_earFirstModeFlow.value && _earLocalTtsEnabledFlow.value) {
+            ensureLocalTtsInitialized()
+        }
         val savedMicOn = prefs.getBoolean(KEY_HOST_MIC_ENABLED, false)
         val hasMicPerm = ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.RECORD_AUDIO) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1877,10 +2101,83 @@ object HostRuntime {
                 }
             }
 
-            // Start supervisor (eagerly subscribed to `wsEvents`) and perform ZERO-NETWORK Phase-1 cache hydration
-            // BEFORE opening HTTP/TLS API & mDNS advertising, so cold boot finishes in <200ms while companions
-            // still never observe transient mock demo devices! Live cloud refresh + alarm scan run immediately after in Phase 2.
-            val sched = createdHarness.launchHarnessSupervisor(runtimeScope, gateModel = activeGateModel)
+            val earModeEnabled = _earFirstModeFlow.value
+            val earVoiceEpisodesByEntryId = java.util.concurrent.ConcurrentHashMap<String, com.miloco.core.domain.EpisodeRecord>()
+            val earBackfilledTranscripts = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val createdEarAgent: EarAgent? = if (earModeEnabled) {
+                val earStore = EarMemoryStore(openedStore)
+                val earExecutor = createdIsolatedClient?.let { IsolatedEarFastQaExecutor(it) }
+                val staleRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+                val earContextProvider = EarHomeContextProvider(
+                    engine = createdEngine,
+                    weatherService = createdHarness.weatherService,
+                    onStaleDevicesHint = {
+                        if (staleRefreshInFlight.compareAndSet(false, true)) {
+                            runtimeScope.launch(Dispatchers.IO) {
+                                try {
+                                    createdBridge.syncActiveDriverLive()
+                                } finally {
+                                    staleRefreshInFlight.set(false)
+                                }
+                            }
+                        }
+                    },
+                )
+                EarAgent(
+                    memoryStore = earStore,
+                    gate = EarGate(earExecutor),
+                    chatBackendProvider = { llmBackend },
+                    localAudioBackendProvider = { createdIsolatedClient ?: llmBackend },
+                    // When brainSource is local-first (or zeroEgress), run Dreaming straight on local HTP0 (~2.5s)
+                    // instead of waiting on an unreachable cloud gateway timeout!
+                    dreamingCloudBackendProvider = {
+                        if (brainSource == ButlerBrainSource.LOCAL_GGUF || createdEngine.currentEgressPolicy().zeroEgress) {
+                            null
+                        } else {
+                            dreamingCloudBackend
+                        }
+                    },
+                    roomNameResolver = { rId ->
+                        createdEngine.worldSummary().topology.roomName(rId).ifBlank {
+                            if (rId == "living_room") "客厅" else if (rId == "study" || rId == "room_default") "书房" else rId
+                        }
+                    },
+                    onReplyReady = { rId, replyText, fromAmbientAudio ->
+                        if (fromAmbientAudio) {
+                            speakOnPhoneTts(rId, replyText)
+                        }
+                    },
+                    onDemandContextProvider = { needs, rId, uText, ts ->
+                        earContextProvider.resolve(needs, rId, uText, ts)
+                    },
+                    onWorkingTranscriptBackfilled = { entry ->
+                        val existingEp = earVoiceEpisodesByEntryId.remove(entry.id)
+                        if (existingEp != null) {
+                            runCatching {
+                                createdEngine.store.saveEpisode(existingEp.copy(userPrompt = entry.text))
+                            }
+                        } else {
+                            if (earBackfilledTranscripts.size > 32) {
+                                earBackfilledTranscripts.keys.firstOrNull()?.let { earBackfilledTranscripts.remove(it) }
+                            }
+                            earBackfilledTranscripts[entry.id] = entry.text
+                        }
+                        _earUpdateSeqFlow.value = _earUpdateSeqFlow.value + 1L
+                    },
+                )
+            } else {
+                null
+            }
+
+            // Start supervisor only in legacy full-harness mode; in ear-first mode we run the lean EarAgent
+            // background maintenance without legacy camera polling or periodic device wakes.
+            val sched: Job? = if (!earModeEnabled) {
+                createdHarness.launchHarnessSupervisor(runtimeScope, gateModel = activeGateModel)
+            } else {
+                null
+            }
+            // Always restore cached Mi Home device/sensor topology (<10ms local SQLite read) so
+            // Decisions on-demand `DEVICES` queries return real indoor temperatures immediately.
             runCatching { createdBridge.restorePersistedConnection(deferNetworkSync = true) }
                 .onFailure { Log.w(TAG, "Deferred real-driver cache restore on boot: ${it.message}") }
             val cachedBridgeStatus = runCatching { createdBridge.status() }.getOrNull()
@@ -1987,10 +2284,16 @@ object HostRuntime {
                 },
                 sharedAcousticGate = hostAcousticGate,
                 ambientAudioSegmentHandler = { rId, srcId, seg ->
-                    createdMiotCameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
-                    createdEngine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                    if (createdEarAgent != null) {
+                        enqueueEarAudioSegment(rId, seg)
+                    } else {
+                        createdMiotCameraHub.notifyRoomVoiceActivity(rId, seg.capturedAtMs)
+                        createdEngine.ingestAmbientAudioSegment(roomId = rId, sourceId = srcId, segment = seg)
+                    }
                 },
                 enableDebugAudio = isDebuggable,
+                earAgent = createdEarAgent,
+                earBackgroundScope = runtimeScope,
                 host = "127.0.0.1",
                 port = 1830,
                 enableLanTls = true,
@@ -2001,7 +2304,7 @@ object HostRuntime {
             try {
                 server.start(wait = false)
             } catch (t: Throwable) {
-                sched.cancel()
+                sched?.cancel()
                 runCatching { server.stop() }
                 throw t
             }
@@ -2038,17 +2341,80 @@ object HostRuntime {
                 runCatching { openedStore.setKv("v4_camera_optin_migrated", true) }
             }
 
-            val netCamJob = createdCameraHub.launchNetworkCameraSampler(runtimeScope)
-            val missSyncJob = runtimeScope.launch(Dispatchers.IO) {
-                runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
-                while (true) {
-                    delay(15_000L)
+            val netCamJob: Job? = if (!earModeEnabled) {
+                createdCameraHub.launchNetworkCameraSampler(runtimeScope)
+            } else {
+                null
+            }
+            val missSyncJob: Job? = if (!earModeEnabled) {
+                runtimeScope.launch(Dispatchers.IO) {
                     runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                    while (true) {
+                        delay(15_000L)
+                        runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                    }
                 }
+            } else {
+                null
+            }
+            val newEarChannel: Channel<Pair<String, AcousticSegment>>? = if (createdEarAgent != null) {
+                Channel(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            } else {
+                null
+            }
+            val newEarMaintJob: Job? = createdEarAgent?.launchBackgroundMaintenance(runtimeScope)
+            val newEarDispatchJob: Job? = if (createdEarAgent != null && newEarChannel != null) {
+                runtimeScope.launch(Dispatchers.Default) {
+                    for ((rId, seg) in newEarChannel) {
+                        if (createdEngine.isPerceptionPaused()) continue
+                        val res = runCatching {
+                            createdEarAgent.processAmbientAudio(
+                                roomId = rId,
+                                pcm16k = seg.pcm16LeBytes,
+                                nowMs = seg.capturedAtMs,
+                                backgroundScope = runtimeScope,
+                            )
+                        }.onFailure {
+                            Log.w(TAG, "EarAgent ambient audio processing failed: ${it.message}")
+                        }.getOrNull() ?: continue
+                        val accel = _hardwareProfileFlow.value?.activeAccelerator.orEmpty()
+                        val recent = runCatching {
+                            createdEarAgent.memoryStore.recentGateDecisions(24).map {
+                                EarServerAdapter.toDecisionTrace(it, accel)
+                            }
+                        }.getOrDefault(emptyList())
+                        _recentEarTracesFlow.value = recent
+                        if (res.route == EarRoute.REPLY && res.replyText.isNotBlank()) {
+                            val earlyTranscript = res.userWorkingEntryId?.let { earBackfilledTranscripts.remove(it) }
+                            val ep = EarServerAdapter.toEpisodeRecord(
+                                result = res,
+                                userPrompt = earlyTranscript ?: "（现场语音 ${"%.1f".format(seg.durationMs / 1000.0)}s）",
+                                nowMs = seg.capturedAtMs,
+                                accelerator = accel,
+                            )
+                            if (earlyTranscript == null) {
+                                res.userWorkingEntryId?.let { uId ->
+                                    if (earVoiceEpisodesByEntryId.size > 32) {
+                                        earVoiceEpisodesByEntryId.keys.firstOrNull()?.let { earVoiceEpisodesByEntryId.remove(it) }
+                                    }
+                                    earVoiceEpisodesByEntryId[uId] = ep
+                                }
+                            }
+                            runCatching { createdEngine.store.saveEpisode(ep) }
+                        }
+                        _earUpdateSeqFlow.value = _earUpdateSeqFlow.value + 1L
+                    }
+                }
+            } else {
+                null
             }
             store = openedStore
             engine = createdEngine
             harness = createdHarness
+            earAgent = createdEarAgent
+            earAudioChannel = newEarChannel
+            earMaintenanceJob = newEarMaintJob
+            earAudioDispatchJob = newEarDispatchJob
             miotBridge = createdBridge
             securityManager = createdSecurity
             cameraHub = createdCameraHub
@@ -2065,6 +2431,7 @@ object HostRuntime {
             _mcpAdminTokenFlow.value = persistedMcpToken
             _engineFlow.value = createdEngine
             _harnessFlow.value = createdHarness
+            _earAgentFlow.value = createdEarAgent
             _miotBridgeFlow.value = createdBridge
             _securityManagerFlow.value = createdSecurity
             _cameraHubFlow.value = createdCameraHub
@@ -2094,8 +2461,8 @@ object HostRuntime {
                 openedStore.getKv<HouseholdWeatherSnapshot>(WeatherService.KV_HOUSEHOLD_WEATHER)
             }.getOrNull()
 
-            // Phase-2 silent background live sync: refreshes Xiaomi Cloud / HA states, scenes, homes, live alarms,
-            // and stale (>30m) household weather without blocking cold-start UI rendering!
+            // Phase-2 silent background read-only sync: refreshes Mi Home sensor readings & weather once on boot
+            // (in ear-first mode, strictly skips camera stream syncing so zero cameras ever spin up).
             bootLiveSyncJob?.cancel()
             bootLiveSyncJob = runtimeScope.launch(Dispatchers.IO) {
                 val st = runCatching { createdBridge.status() }.getOrNull()
@@ -2103,7 +2470,9 @@ object HostRuntime {
                     _bootSyncingCloudFlow.value = true
                     try {
                         createdBridge.syncActiveDriverLive()
-                        runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                        if (!earModeEnabled) {
+                            runCatching { createdMiotCameraHub.syncStreamsWithTopology() }
+                        }
                         val updatedSt = runCatching { createdBridge.status() }.getOrNull()
                         if (updatedSt != null) {
                             val homeLabel = updatedSt.availableXiaomiHomes
@@ -2311,7 +2680,19 @@ object HostRuntime {
     suspend fun stopHostEngine() = withContext(Dispatchers.IO) {
         runtimeMutex.withLock {
         _harnessFlow.value = null
+        _earAgentFlow.value = null
+        _recentEarTracesFlow.value = emptyList()
         stopSessionAudioPlayback()
+        runCatching { localTts?.stop() }
+        activeLocalTtsMute.getAndSet(null)?.finishWithTail(tailMs = 0L)
+        earMaintenanceJob?.cancel()
+        earMaintenanceJob = null
+        earAudioDispatchJob?.cancel()
+        earAudioDispatchJob = null
+        earAudioChannel?.close()
+        earAudioChannel = null
+        earAgent?.memoryStore?.purgeVolatileAudio()
+        earAgent = null
         harness?.audioCache?.bumpGenerationAndPurgeAll()
         nsdCoordinator?.stopHostAdvertising()
         bootLiveSyncJob?.cancel()

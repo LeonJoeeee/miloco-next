@@ -19,6 +19,7 @@ kotlin {
 dependencies {
     api(project(":core-fusion"))
     api(project(":core-inference"))
+    api(project(":core-ear"))
     api(project(":core-harness"))
     api(project(":core-miot"))
     api(libs.ktor.server.core)

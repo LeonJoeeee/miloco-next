@@ -476,6 +476,14 @@ fun MilocoAppRoot(
             }
         }
 
+        // Refresh chat bubbles & engineering traces immediately whenever EarAgent handles live room speech!
+        val earUpdateSeq by HostRuntime.earUpdateSeqFlow.collectAsState()
+        LaunchedEffect(earUpdateSeq) {
+            if (earUpdateSeq > 0L && (HostRuntime.engineFlow.value ?: engine) != null) {
+                refreshSnapshot()
+            }
+        }
+
         fun ensureLocalPhoneCameraRegisteredAndEnable() {
             val eng = HostRuntime.engineFlow.value ?: engine
             localSensorsEnabled = true
@@ -704,7 +712,7 @@ fun MilocoAppRoot(
 
         fun submitAskButler(text: String, reasoningEffortOverride: String? = null) {
             val clean = text.trim()
-            val h = HostRuntime.harnessFlow.value ?: harness ?: return
+            if ((HostRuntime.earAgentFlow.value == null && (HostRuntime.harnessFlow.value ?: harness) == null)) return
             if (clean.isEmpty() || butlerThinking) return
             scope.launch {
                 butlerThinking = true
@@ -712,7 +720,7 @@ fun MilocoAppRoot(
                 pendingUserMessage = clean
                 quickAskInput = ""
                 try {
-                    runCatching { h.askButler(clean, reasoningEffortOverride = reasoningEffortOverride) }
+                    runCatching { HostRuntime.askFromAppChat(clean, reasoningEffortOverride = reasoningEffortOverride) }
                         .onSuccess {
                             refreshSnapshot()
                         }
