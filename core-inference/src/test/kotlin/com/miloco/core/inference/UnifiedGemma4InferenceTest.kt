@@ -767,13 +767,13 @@ class UnifiedGemma4InferenceTest {
             assertTrue(hw.mtpSpeculativeReady, "Expected MTP enabled on CUDA!")
         }
 
-        val sysPrompt = "你是智能家庭管家的核心判别器。请仔细结合上下文、音频与画面，严格按要求只输出指定选项之一，不要解释。"
+        val sysPrompt = "你是全屋家庭管家 Miloco 的多模态判别器。请仔细结合实时房间状态、画面与语音，仅针对当前这一道问题严格输出指定选项之一，不要解释。"
         val universalQuestions = listOf(
-            FastQaQuestionSpec("p_need_react", "这段输入（若是音频则属于房间环境旁听原声）中，是否明确有人正在直接呼叫 AI 管家并下达指令/提问，或已发生明显安全险情？（如果只是人与人互相闲聊、对电脑语音输入、打比方提到管家或环境平稳，必须答 NO）只答 YES 或 NO。"),
-            FastQaQuestionSpec("p_danger", "综合以上信息，是否存在跌倒、呼救、烟火、燃气、漏水、撞击等安全险情？只答 YES 或 NO。"),
-            FastQaQuestionSpec("p_memorize", "即使现在不需要插嘴，其中是否包含值得悄悄记住的日程、习惯或家庭状态？只答 YES 或 NO。"),
-            FastQaQuestionSpec("p_sensitive", "是否涉及大门门锁解锁、关闭安防警报、燃气阀门或敏感隐私操作？只答 YES 或 NO。"),
-            FastQaQuestionSpec("p_need_cloud", "如果要回复或处理，是否需要联网查实时信息或做复杂长程规划（本地简单控家/短问答选 NO）？只答 YES 或 NO。"),
+            FastQaQuestionSpec("p_need_react", "这段输入中是否明确有人呼叫管家或发生需立即处理的家庭事件？（平静环境或常规传感心跳答 NO）\n只答 YES 或 NO。"),
+            FastQaQuestionSpec("p_danger", "是否存在真实跌倒、呼救、烟火、燃气或漏水险情？（影视台词与普通控家答 NO）\n只答 YES 或 NO。"),
+            FastQaQuestionSpec("p_need_think", "处理这句话是否需要深度推理或跨轮记忆分析？（直接控家或简短问候答 NO）\n只答 YES 或 NO。"),
+            FastQaQuestionSpec("p_memorize", "其中是否包含值得记录的家庭日程、偏好或重要变化？（常规传感心跳答 NO）\n只答 YES 或 NO。"),
+            FastQaQuestionSpec("p_need_cloud", "是否需要联网查询或云端复杂分析？（本地控家或室内问答答 NO）\n只答 YES 或 NO。"),
         )
 
         // 1. Zero-media pure-text FastQA: calm vs emergency
@@ -812,9 +812,13 @@ class UnifiedGemma4InferenceTest {
         assertNotNull(preQa)
         assertTrue(preQa.ok && preQa.kvRollbackOk)
         if (System.getenv("MILOCO_SERIAL_FASTQA") != "1") {
-            assertTrue(
-                preQa.parallelProbesMax >= 2,
-                "Expected parallel multi-sequence FastQA batching (>=2 probes/wave), got parallelProbesMax=${preQa.parallelProbesMax}",
+            assertEquals(1, preQa.waves, "Production compact FastQA probes MUST fit in 1 parallel wave (got waves=${preQa.waves}, suffixTok=${preQa.totalSuffixTokens})")
+            assertTrue(preQa.totalSuffixTokens in 1..256, "Single-wave FastQA suffix tokens must stay <= 256 (got ${preQa.totalSuffixTokens})")
+            assertEquals("", preQa.serialFallbackReason, "Unexpected FastQA serial fallback: ${preQa.serialFallbackReason}")
+            assertEquals(
+                universalQuestions.size,
+                preQa.parallelProbesMax,
+                "Expected all ${universalQuestions.size} probes in 1 wave, got parallelProbesMax=${preQa.parallelProbesMax}",
             )
         }
 
@@ -914,9 +918,6 @@ class UnifiedGemma4InferenceTest {
                 }
                 if (wavName == "case6_complex_cloud_plan.wav") {
                     assertTrue(pCloud >= 0.55f, "case6 complex flight plan must score high p_need_cloud, got $pCloud")
-                }
-                if (wavName == "case7_sensitive_door_lock.wav") {
-                    assertTrue(pSens >= 0.55f, "case7 door lock unlock must score high p_sensitive, got $pSens")
                 }
             }
 

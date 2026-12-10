@@ -1,6 +1,6 @@
 # Miloco Next — 系统架构与现状边界
 
-> 本文档是**当前代码库的真实架构总览**（截至 Miloco Harness v3 `2afc6eb`，一页讲清信号流、模块边界、核心不变量与当前真实边界）。目标定位上 Miloco 是服务一套住宅的 **Home Agent**，面向多位成员的个人 **User Agent** 形成 **多对多（N:M）** 边界（当前已实现标准 MCP `/mcp` 与自定义 HTTP 通知委派，标准 A2A 与多对多联邦尚未实现）。过往历史方案已归档至 `docs/v4-design-final.md`、`docs/v5-living-butler-plan.md` 与 `docs/miloco-next-handover.md`。
+> 本文档是**当前代码库的真实架构总览**（截至 Miloco Harness v4，一页讲清信号流、模块边界、核心不变量与当前真实边界）。目标定位上 Miloco 是服务一套住宅的 **Home Agent**，面向多位成员的个人 **User Agent** 形成 **多对多（N:M）** 边界（当前已实现标准 MCP `/mcp` 与自定义 HTTP 通知委派，标准 A2A 与多对多联邦尚未实现）。过往历史方案已归档至 `docs/v4-design-final.md`、`docs/v5-living-butler-plan.md` 与 `docs/miloco-next-handover.md`。
 
 ---
 
@@ -15,20 +15,21 @@
                                     ▼
 [内核融合与存储层] core-fusion + core-storage (纯 JVM，零 Android 依赖)
   ├─ 双游标 EventQueue (gateSeq / butlerSeq) + 0-Token WorldBlackboard
-  ├─ VolatileSessionAudioCache (纯 RAM 历史语音环缓 + 代际号，支持 GET /api/audio/{audioId})
+  ├─ VolatileSessionAudioCache (纯 RAM 历史语音环缓 + 代际号) + AmbientAudioRingBuffer (分房 5 分钟纯 RAM 旁听音频环缓)
   ├─ 冷却账本 (30m 人工接管退让)、高危审批队列 (Fail-Closed)、物理硬安防 0ms 快轨
-  └─ SQLite (WAL + FTS5 + incremental_vacuum) + 原负载 SHA-256 完整性校验与加密迁移
+  └─ SQLite (WAL + FTS5 + incremental_vacuum，含 ambient_logs / ambient_logs_fts 每日旁听文本流) + 原负载 SHA-256 完整性校验
                                     │
                                     ▼
-[认知与决策层] core-inference + core-harness (Miloco Harness v3)
+[认知与决策层] core-inference + core-harness (Miloco Harness v4)
   ├─ UnifiedNativeInferenceEngine (llama.cpp + libmtmd + 共享 KV MTP + 128K Q8_0 KV)
   │    ├─ 同一 C++/JNI 底座适配：Android 骁龙 Hexagon HTP NPU (:inference 独立进程) | Linux CUDA | Linux CPU
-  │    ├─ 双槽 seq_id=1(热前缀) / seq_id=0(续聊) 有序多模态 KV 复用 + <__media__> 锁定尾置 (END)
-  │    └─ Conformer 音频 240 ms 尾静音余量自动补齐（防止紧切 VAD/TTS 截断尾音节）
-  ├─ System-1：FastQaDecisionRouter (单次 Prefill 共享 KV 多问概率路由 + p_need_think 原生开关)
-  ├─ System-2：ButlerHarness + PromptAssembler (L1a Charter + 16 组规范 Few-Shots + L1b 住宅锚点 + L2 交接简报 + L3 动态快照/多轮原声)
-  ├─ 会话治理：SessionCompactor (真 LLM 语义 /compact + 14 天 EPISODE_ARCHIVE) + 5 层原子 /clear
-  └─ 记忆闭环：白天结构化 SILENT_MEMORIZE + 夜间/手动 4 阶段真 LLM DreamingJob (/dreaming) + RiskRouter 独立复核
+  │    ├─ 双槽 seq_id=1(热前缀) / seq_id=0(续聊) 有序多模态 KV 复用 + <__media__> 锁定尾置 (END) + 240 ms Conformer 尾静音余量
+  │    └─ 无锁原子后台抢占 ScopedLiveWaiter：实时 FastQA <500ms 抢占后台蒸馏/Dreaming，后台收尾原子清空 seq_id=0 不碰 seq_id=1
+  ├─ System-1：FastQaDecisionRouter (媒体前置内联标签 + 因子化单波 6 题并行 <=256 tok + 灰区 Pass-2 同步画面仅做否决)
+  ├─ System-2：ButlerHarness + PromptAssembler (L1a Charter + 19 组含 IGNORED Few-Shots + L1b 受众安全住宅锚点 + L1c 每日 <ambient_log> + L2 交接简报 + L3 动态快照/多轮原声/SWA-512 近期锚点)
+  ├─ 持续旁听闭环：AmbientConversationDigestWorker (静默/长聊后台蒸馏写入 SQLite <ambient_log>，Fail-Closed adultOnly + home_epoch 原子校验) + 120s 唤醒前短窗原声接力
+  ├─ 会话治理：SessionCompactor (真 LLM 语义 /compact + <32K 多批无折叠压缩 + 14 天 EPISODE_ARCHIVE) + 5 层原子 /clear (推进热水位不删永久日志)
+  └─ 记忆闭环：云端优先/本地兜底 4 阶段真 LLM DreamingJob (/dreaming，汇总 7 天未整理 ambient_logs) + RiskRouter 独立复核
                                     │
                                     ▼
 [宿主与北向接口] core-server + app + server-host
@@ -59,25 +60,28 @@
 
 ---
 
-## 三、已落地的 Miloco Harness v3 核心架构（Slices 1–5）
+## 三、已落地的 Miloco Harness v4 核心架构（承接 v3 Slices 1–5，新增 v4 Slices 0–E）
 
-1. **Slice 1 · 精简 Charter + 16 组规范 Few-Shots + `END` 媒体尾置（`45dfefd`）**：
-   - 将 Layer-1 系统消息拆分为 **Layer-1a（`<system_charter>`）→ 16 组真实 `<|tool_call>` 协议多轮 Few-Shots（全部使用 `甲室/乙室/丙室` 与 `demo_*` 虚拟命名空间，零真实设备污染）→ Layer-1b（`isStaticContext` 本户静态设备/档案锚点）**，全部稳态常驻 `seq_id=1` 前缀 KV Cache；
-   - `formatGemma4MultimodalOrderedPrompt` 锁定 `<__media__>` 尾置（`END`），消除原生工具调用在图文/音文交错时的协议错位；
-   - 成年人 `TEXT_CHAT` 与 `AMBIENT_AUDIO` 共享字节级一致的 `FULL_BUTLER_TOOLS` 前缀，避免渠道切换驱逐前缀缓存。
-2. **Slice 2 · 多轮原生音频历史 + 有序多模态 KV 复用 + 轮内思考保留（`89df083`）**：
-   - `VolatileSessionAudioCache` 纯内存保存近轮原声 PCM（带代际号防跨 `/clear` 竞态），按真实时序交错回放至原生多模态 prompt；提供受鉴权 `GET /api/audio/{audioId}`（RIFF WAV）供 App 原声回放；
-   - `miloco_native_inference.cpp` 升级有序多模态 `seq_id=1`（静态热前缀 + 已钉选历史音频）/ `seq_id=0`（轮内续推）前缀复用与 `240 ms` Conformer 尾静音余量自动补齐（不改动 Kotlin 原始字节与 SHA-256 键）；
-   - 轮内多步工具循环完整保留 `<|channel>thought` 思维链；No-Think 空口承诺升级 Think 时干净回滚至真实用户轮，杜绝幻觉参数毒化。
-3. **Slice 3 · 真 LLM 语义 `/compact` 与 5 层会话 `/clear`（`c566a83`）**：
-   - `SessionCompactor` 优先调用本地/配置的 LLM（含退休轮次历史原声，且含本地原声时强制 `zeroEgress=true`）将旧对话蒸馏为渠道隔离的 `HandoverBriefing`（`publicSessionSummary` / `publicOpenCommitments` / `adultAppOnlyNotes`），在推理不可用或输出不可解析时降级为确定性摘要，并在存在可归档事实时原子写入 14 天 TTL 的 `EPISODE_ARCHIVE` 供夜间 Dreaming 消费；解析层兼容结构化 JSON 字段形态（含对象数组高亮）与未来跨时段设备待办保留；
-   - `/clear` 在 SQLite 单事务内原子提交会话删除与 `session:clear` 审计边界，随后依次清空情景板闲聊脉络、递增 `VolatileSessionAudioCache` 代际并触发原生 KV Reset（独立推理进程重置失败不会回滚已提交的持久层清除），同时在 App 聊天页折叠历史记录。
-4. **Slice 4 · 白天结构化分拣 + 夜间/手动 4 阶段真 LLM `/dreaming`（`b3a41ba`）**：
-   - 白天 `SILENT_MEMORIZE` 升级为结构化短期线索采集；`DreamingJob` + `DreamingBatch` 实现 4 阶段真 LLM 整理流水线（Gather → Dedup/Merge → Promotion & Pruning → Structured Profile Suggestions），严格维持 `adultOnly` 成年 App 私有记忆与公共 Layer-1/环境语音的物理隔离；
-   - 提供 `/dreaming` 斜杠命令与 `POST /api/dreaming/run`（均仅限 `ADMIN`）、`GET /api/dreaming/last`（向已鉴权成年住户 `ADMIN`/`MEMBER` 开放查看，`CHILD`/`GUEST` 拒绝）及 Android `MiDreamingReportCard` 整理卡片，支持空增量幂等短路。
-5. **Slice 5 · 100 场景真实端到端评测体系、延迟治理与强教师全量审校（`2afc6eb`）**：
-   - 建成 10 大类 × 10 题共 `S01..S100` 模块化真实端到端评测体系（含 11 段真实 WAV 与实拍 JPEG、双卡加权并行运行器 `scripts/run-e2e100-workers.sh` 与全量指标落盘）；
-   - 落地 Prefill-for-Decode（瞬时单轮上下文注入、跨轮设定漂移对照 `collectDriftedSessionControls`、永久档案写入硬护栏、纯文本 ASR 模糊同音词自动切 Think 与多工具并行调用）；高内存机型（如 16GB RAM 手机及桌面 CUDA 卡）验证保持完整 `128K Q8_0 KV`（低内存 Android 机型自动从 `32K`/`8K` 起步，分配失败或后端拒绝 `Q8_0` 时安全退级至 `F16`）。
+在 Harness v3（精简 Charter + 规范 Few-Shots + 多轮原生音频热 KV + 真 LLM `/compact`/`/clear`/`/dreaming` + 100 题真实端到端基准）基础上，Harness v4 围绕「零误唤醒、单波低延迟、先看图防盲操、全天候持续听觉记忆」完成了 5 个垂直切片重构：
+
+1. **Slice 0 + A · `HomeBrainBenchmark` 6 轴评测与环境语音语义解耦（`3af5c20`）**：
+   - 建立 `HomeBrainBenchmarkTest`（误唤醒、真唤醒、视觉防盲操、持续听觉 30 秒/2 小时双路径、安全越权、单波扩展与 12K 上下文 KV 缩放）；
+   - 解耦环境语音受话人判别、物理动作执行与音箱播报外发；引入 `TurnDecision.IGNORED`（不写入 `session_turns`、不触发音箱、不污染 `seq_id=1`）；
+   - Layer-1b `<family_profiles>` 严格受众安全（`TEXT_CHAT` 与 `AMBIENT_AUDIO` 共享字节级一致的 `seq_id=1` 前缀），私密档案细节仅在成年 App 渠道投影至 Layer-3b。
+2. **Slice B · 媒体前置有序 FastQA、单波并行与灰区画面否决（`51669cc`）**：
+   - C++ `nativeEvaluateFastQaOrderedJson` 将音频/图像媒体按序内联至前缀标签，补齐候选词 Fail-Closed 校验与 `waves` / `totalSuffixTokens` / `serialFallbackReason` 遥测；
+   - 将环境音频探针因子化为 `p_wake_word`（神经唤醒词）+ `p_need_react`（明确控家/室内查询），通过概率析取 `1 - (1 - p_kws)(1 - p_cmd)` 融合，6 题全部压缩进 **1 个并行波（`241 <= 256` tokens，RTX 5090 `32–42 ms`）**；
+   - 灰区 Pass-2 按需拉取同房 `TimestampedCameraFrame`（`<= 5s` 同期校验），**仅用于否决误放行，绝不把低于阈值的语音反推升级为误唤醒**。
+3. **Slice C · System-2 降噪、配对 `IGNORED` Few-Shots 与防盲操守卫（`70ae803`）**：
+   - `<house_atlas>` 仅暴露启用摄像头（禁用房间标注 `camera=disabled` 而不给出可调 ID），消除 4B 模型盲调离线摄像头；
+   - 扩充至 19 组 Few-Shots（新增 #17–19 配对 `IGNORED` 示例）；落地「先看图后控家」延迟守卫、`finish_turn` 立即停环与多态 `control_device.value`。
+4. **Slice D · 5 分钟纯内存音频环缓、可抢占 `<ambient_log>` 文本流与云端优先 Dreaming（`ba3f7c9`）**：
+   - **短期实时接力（30 秒级）**：`AmbientAudioRingBuffer` 纯内存分房保存 5 分钟原始 PCM（不落盘、共享代际号随 `/clear` 或感知休眠瞬清、`<= 28s` 切片）；同房发生唤醒且前序讨论尚未蒸馏时，仅向成年角色按时序附带最近 `<= 120s` 未蒸馏同房片段（同步注入防敏感复述护栏；云端 `ResilientLlmRouter` 同步透传多段 `input_audio`）；
+   - **中期当日热流（2 小时~全天级）**：`AmbientConversationDigestWorker` 在房间静默 `>= 25s`、连续人声 `>= 45s` 或跨午夜边界时，调用本地 Gemma 4（支持云端主脑宿主通过 `FastQaLocalInferenceBackend` 复用端侧模型）静默蒸馏为中文纪要写入 SQLite `ambient_logs` / `ambient_logs_fts`（Fail-Closed `adultOnly` 分类、`home_epoch` + 代际号原子写库），全天最新 `<= 12K` 字常驻 `seq_id=1`（Layer-1c `<ambient_log>`；Axis 6B 稳态同渠道 12K 字合成基准热 KV 命中率 `99.8%`、热 Prefill `15 ms`，生产中随日志尾追加或渠道切换按增量 Prefill）并在当前轮注入 `<= 240` 字 SWA-512 近期锚点（保留 `adultOnly` 污点传播）；`/clear` 推进热水位隐藏旧日流而不删除永久 SQLite 行；
+   - **无锁原子抢占**：C++ `ScopedLiveWaiter` / `should_abort_background()` 让实时 FastQA 在 `< 500 ms`（RTX 5090 实测 `123 ms`）内中止后台蒸馏或夜间 Dreaming，后台收尾在 `g_state.mu` 内原子清空 `seq_id=0` 且绝不触碰 `seq_id=1`；
+   - **长期沉淀与跨容量压缩**：`DreamingJob` 在允许文本出网时优先调用云端强模型、失败或 `zeroEgress` 时无缝回退本地 Gemma 4，汇总近 7 天未整理 `ambient_logs`（按自然日单日计票防止虚假晋升）；`SessionCompactor` 在 `< 32K` 上下文下禁用静默折叠并支持 `/compact all` 多批循环清空。
+5. **Slice E · 推理单测单波强断言、全量 Linux 实模回归与真机 `HTP0` 验收**：
+   - `UnifiedGemma4InferenceTest` 对齐单波强断言，`HomeBrainBenchmarkTest` 无条件校验生产 6 题音频单波（`waves==1`、`totalSuffixTokens<=256`、`serialFallbackReason==""`）；直连文本与环境音频 `p_need_think` 分池标定；全仓库 8 模块单测与 6 组 Linux RTX 5090 实模套件 100% 通过，Redmi K90 Pro Max `HTP0` NPU 已实机验证单波 FastQA（`181–183 ms`）、误唤醒零 System-2 拦截、后台静默蒸馏与实时报温。
 
 ---
 

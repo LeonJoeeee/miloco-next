@@ -862,22 +862,23 @@ class HomeBrainBenchmarkTest {
             }
         }
         println(md)
+        val prettyJson = Json { prettyPrint = true }
         if (reportDir != null) {
             reportDir.mkdirs()
             File(reportDir, "homebench_${benchLabel}.md").writeText(md)
             File(reportDir, "homebench_${benchLabel}.json").writeText(
-                Json { prettyPrint = true }.encodeToString(report),
+                prettyJson.encodeToString(report),
             )
         }
+        val prodRow = probeRows.firstOrNull { "生产单波" in it.label }
+        assertTrue(
+            prodRow != null && prodRow.waves == 1 && prodRow.totalSuffixTokens <= 256 && prodRow.serialFallbackReason.isBlank(),
+            "Single-wave FastQA invariant violated: $prodRow",
+        )
         if (strictMode) {
             val failed = results.filterNot { it.passed }
             assertTrue(failed.isEmpty(), "HomeBrainBenchmark strict mode failed (${failed.size}/${results.size}):\n" +
                 failed.joinToString("\n") { "${it.id}: ${it.detail} | reply=${it.replyPreview}" })
-            val prodRow = probeRows.firstOrNull { "生产单波" in it.label }
-            assertTrue(
-                prodRow != null && prodRow.waves == 1 && prodRow.totalSuffixTokens <= 256 && prodRow.serialFallbackReason.isBlank(),
-                "Single-wave FastQA invariant violated: $prodRow",
-            )
         }
     }
 }

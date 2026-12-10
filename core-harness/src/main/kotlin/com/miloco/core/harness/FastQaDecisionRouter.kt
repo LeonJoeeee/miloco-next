@@ -824,7 +824,7 @@ class FastQaDecisionRouter(
         val probes = buildList {
             if (includeThinkingProbes) {
                 add(binaryProbe("p_danger", "综合以上信息，是否存在真实跌倒、呼救、烟火、燃气或漏水险情？"))
-                add(binaryProbe("p_need_think", NEED_THINK_QUESTION_PROMPT_BODY))
+                add(FastQaQuestionSpec("p_need_think", DIRECT_NEED_THINK_QUESTION_PROMPT))
             }
             if (roomHasAuthorizedCamera) {
                 add(binaryProbe("p_need_vision", DIRECT_NEED_VISION_QUESTION_PROMPT_BODY))
@@ -972,6 +972,11 @@ class FastQaDecisionRouter(
 
         const val NEED_THINK_QUESTION_PROMPT =
             "${NEED_THINK_QUESTION_PROMPT_BODY}只答 YES 或 NO。"
+
+        // Full calibrated prompt for 2-3 probe direct text routing (still fits 1 parallel wave <= 180 tokens):
+        // prevents simple conversational recall or single-step control from mistakenly triggering slow Think mode.
+        private const val DIRECT_NEED_THINK_QUESTION_PROMPT =
+            "如果要回复或处理，这个请求是否需要深度多步思考（例如延迟条件回调如「等我打完电话再调回」、实时条件控家如「如果超过X度就开空调」或「看画面如果有人就开灯」、跨房间找人传话或执行全屋复杂场景、高风险安全/门锁/权限决策；普通查温湿度/查天气/单步开关灯或空调/设普通单次或每日定时提醒/直接看画面回答/回忆前文或日常闲聊答 NO）？只答 YES 或 NO。"
 
         private const val DIRECT_NEED_VISION_QUESTION_PROMPT_BODY =
             "回答这个问题是否需要查看房间摄像头实时画面？（纯控家、温湿度或闲聊答 NO）"
