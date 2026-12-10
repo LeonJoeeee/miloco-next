@@ -9,12 +9,14 @@ import com.miloco.core.domain.DecisionVector
 import com.miloco.core.domain.EgressPolicy
 import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.ThermalStage
+import com.miloco.core.domain.TimestampedCameraFrame
 import com.miloco.core.domain.TokenUsage
 import com.miloco.core.fusion.AdaptiveAcousticGate
 import com.miloco.core.inference.CachedCompletionResult
 import com.miloco.core.inference.FastQaEvaluationResult
 import com.miloco.core.inference.FastQaQuestionSpec
 import com.miloco.core.inference.NativeHardwareProfile
+import com.miloco.core.inference.OrderedMediaItem
 import com.miloco.core.inference.SupervisorIsolatedInferenceClient
 import com.miloco.core.inference.UnifiedNativeInferenceEngine
 import com.miloco.core.storage.VolatileSessionAudioCache
@@ -80,6 +82,17 @@ interface FastQaExecutor {
         questions: List<FastQaQuestionSpec>,
     ): FastQaEvaluationResult?
 
+    suspend fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+    ): FastQaEvaluationResult? {
+        val imgs = mediaItems.filter { it.type == OrderedMediaItem.IMAGE }.map { it.bytes }
+        val aud = mediaItems.lastOrNull { it.type == OrderedMediaItem.AUDIO }?.bytes
+        return evaluateFastQa(systemPrompt, contextText, imgs, aud, questions)
+    }
+
     suspend fun completeFromCached(
         expectedCacheEpochId: Long,
         continuationPrompt: String,
@@ -124,6 +137,21 @@ class DirectFastQaExecutor(
             contextText = contextText,
             imageJpegs = imageJpegs,
             audioPcm16k = audioPcm16k,
+            questions = questions,
+            thermalStage = thermalStageProvider(),
+        )
+    }
+
+    override suspend fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+    ): FastQaEvaluationResult? = withContext(Dispatchers.IO) {
+        engine.evaluateFastQaOrdered(
+            systemPrompt = systemPrompt,
+            contextText = contextText,
+            mediaItems = mediaItems,
             questions = questions,
             thermalStage = thermalStageProvider(),
         )
@@ -227,6 +255,18 @@ class IsolatedFastQaExecutor(
         questions = questions,
     )
 
+    override suspend fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+    ): FastQaEvaluationResult? = client.evaluateFastQaOrdered(
+        systemPrompt = systemPrompt,
+        contextText = contextText,
+        mediaItems = mediaItems,
+        questions = questions,
+    )
+
     override suspend fun completeFromCached(
         expectedCacheEpochId: Long,
         continuationPrompt: String,
@@ -252,6 +292,7 @@ data class FastQaInputBundle(
     /** Optional compressed <=256px reference portraits `(memberId to memberName, jpegBytes)` — max 4 on demand! */
     val memberReferences: List<Triple<String, String, ByteArray>> = emptyList(),
     val audioPcm16k: ByteArray? = null,
+    val audioCapturedAtMs: Long? = null,
     val audioAlreadyNormalized: Boolean = false,
     val hasPhysicalHardAlarm: Boolean = false,
     val roomHasAuthorizedCamera: Boolean = false,
@@ -259,6 +300,8 @@ data class FastQaInputBundle(
     /** Concrete recent Butler utterance in this room when an open follow-up window is active. */
     val activeFollowUpPrompt: String? = null,
     val activeFollowUpExpectsReply: Boolean = false,
+    /** Compact same-room live device & climate readings (~30-60 tokens) so FastQA sees TV/light/AC state. */
+    val roomLiveStateText: String? = null,
     val isDirectUser: Boolean = false,
 )
 
@@ -267,6 +310,7 @@ data class FastQaRoutingOutcome(
     val evaluation: FastQaEvaluationResult?,
     val effectiveImages: List<ByteArray>,
     val pulledOnDemandFrame: ByteArray? = null,
+    val pulledOnDemandFrameCapturedAtMs: Long? = null,
     val inferenceFailed: Boolean = false,
     val audioDroppedUnsupported: Boolean = false,
 )
@@ -357,6 +401,7 @@ class FastQaDecisionRouter(
         egressPolicy: EgressPolicy = EgressPolicy(),
         cloudSupportsAudio: Boolean = false,
         onDemandFramePuller: (suspend (roomId: String?) -> ByteArray?)? = null,
+        onDemandTimestampedFramePuller: (suspend (roomId: String?) -> TimestampedCameraFrame?)? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): FastQaRoutingOutcome {
         val traceId = "dec_${nowMs}_${UUID.randomUUID().toString().take(6)}"
@@ -453,35 +498,70 @@ class FastQaDecisionRouter(
             )
         }
 
-        var allImages = if (currentImages.isNotEmpty()) {
-            currentImages + boundedRefs.map { it.third }
-        } else {
-            emptyList()
+        val roomLabel = input.roomName?.trim()?.takeIf { it.isNotEmpty() } ?: input.roomId?.trim()?.takeIf { it.isNotEmpty() } ?: "房间"
+        val allowCloudProbe = !egressPolicy.zeroEgress && egressPolicy.allowTextStateEgress
+        val audioDurationSecsLabel = effectiveAudio?.let {
+            val sec = ((it.size / 32.0) / 1000.0).coerceAtLeast(0.5)
+            "%.1f秒".format(sec)
+        }.orEmpty()
+        fun buildOrderedMedia(
+            sceneImgs: List<ByteArray>,
+            sceneLabels: List<String>,
+            refs: List<Triple<String, String, ByteArray>>,
+            audioPcm: ByteArray?,
+        ): List<OrderedMediaItem> = buildList {
+            // Place AUDIO BEFORE IMAGE when both are present so Gemma 4's 280 visual tokens never
+            // drown out ~50 acoustic tokens on real wake utterances while still allowing visual disambiguation.
+            if (audioPcm != null && audioPcm.size >= 2) {
+                add(
+                    OrderedMediaItem.fromBytes(
+                        OrderedMediaItem.AUDIO,
+                        audioPcm,
+                        label = "${roomLabel}麦克风刚录到的语音（$audioDurationSecsLabel）：",
+                    ),
+                )
+            }
+            sceneImgs.forEachIndexed { idx, bytes ->
+                val lbl = sceneLabels.getOrNull(idx) ?: "${roomLabel}此刻摄像头画面："
+                add(OrderedMediaItem.fromBytes(OrderedMediaItem.IMAGE, bytes, label = lbl))
+            }
+            refs.forEach { (_, name, bytes) ->
+                add(OrderedMediaItem.fromBytes(OrderedMediaItem.IMAGE, bytes, label = "成员参考照（$name）："))
+            }
         }
+
+        val initialMedia = buildOrderedMedia(
+            sceneImgs = currentImages,
+            sceneLabels = currentImages.map { "${roomLabel}此刻摄像头画面：" },
+            refs = if (currentImages.isNotEmpty() && effectiveAudio == null) boundedRefs else emptyList(),
+            audioPcm = effectiveAudio,
+        )
         var questions = buildQuestions(
             hasImages = currentImages.isNotEmpty(),
             hasAudio = effectiveAudio != null,
-            memberRefs = if (currentImages.isNotEmpty()) boundedRefs else emptyList(),
+            memberRefs = if (currentImages.isNotEmpty() && effectiveAudio == null) boundedRefs else emptyList(),
             roomHasAuthorizedCamera = input.roomHasAuthorizedCamera && canUseVision,
             inFollowUpWindow = input.inFollowUpWindow,
             isDirectUser = input.isDirectUser,
+            allowCloudProbe = allowCloudProbe,
         )
         var effectiveContext = buildAnnotatedContextText(
             rawContext = input.contextText,
             sceneImageCount = currentImages.size,
-            memberRefs = if (currentImages.isNotEmpty()) boundedRefs else emptyList(),
+            memberRefs = if (currentImages.isNotEmpty() && effectiveAudio == null) boundedRefs else emptyList(),
             hasAudio = effectiveAudio != null,
             isDirectUser = input.isDirectUser,
-            roomLabel = input.roomName ?: input.roomId,
+            roomLabel = roomLabel,
             activeFollowUpPrompt = input.activeFollowUpPrompt?.takeIf { input.inFollowUpWindow },
             activeFollowUpExpectsReply = input.activeFollowUpExpectsReply,
+            roomLiveStateText = input.roomLiveStateText,
+            inlineOrderedMedia = true,
         )
 
-        var eval = executor.evaluateFastQa(
+        var eval = executor.evaluateFastQaOrdered(
             systemPrompt = FAST_QA_SYSTEM_PROMPT,
             contextText = effectiveContext,
-            imageJpegs = allImages,
-            audioPcm16k = effectiveAudio,
+            mediaItems = initialMedia,
             questions = questions,
         )
         if (eval == null || !eval.ok) {
@@ -494,7 +574,7 @@ class FastQaDecisionRouter(
                 accelerator = hw?.activeAccelerator.orEmpty(),
                 route = fallbackRoute,
                 vector = DecisionVector(pNeedReact = if (input.isDirectUser) 1f else 0f, pNeedCloud = if (input.isDirectUser) 1f else 0f),
-                mediaCount = allImages.size + if (effectiveAudio != null) 1 else 0,
+                mediaCount = initialMedia.size,
                 hasAudio = effectiveAudio != null,
                 hasVision = currentImages.isNotEmpty(),
                 note = "FastQA 评估失败 (${eval?.error ?: "null"})，安全回退 $fallbackRoute",
@@ -508,83 +588,110 @@ class FastQaDecisionRouter(
             )
         }
 
-        var vector = parseDecisionVector(eval, memberRefs = if (currentImages.isNotEmpty()) boundedRefs else emptyList(), hasPhysicalHardAlarm = false)
+        var vector = parseDecisionVector(
+            eval,
+            memberRefs = if (currentImages.isNotEmpty() && effectiveAudio == null) boundedRefs else emptyList(),
+            hasPhysicalHardAlarm = false,
+            isDirectUser = input.isDirectUser,
+        )
         var pulledFrame: ByteArray? = null
+        var pulledFrameCapturedAtMs: Long? = null
         var totalPrefillMs = eval.prefillMs
         var totalFastQaMs = eval.fastQaMs
+        var maxWaves = eval.waves
+        var maxSuffixTokens = eval.totalSuffixTokens
+        var maxParallelProbes = eval.parallelProbesMax
+        var combinedSerialFallbackReason = eval.serialFallbackReason
+        var pass2VisionVetoed = false
+        var pass2DiagnosticNote: String? = null
 
-        // 4. Audio-only on-demand vision pull (only when danger is suspected OR an actionable spoken request needs vision)!
-        // Slice A: Stop using unanchored max(pNeedReact, pContinuation) to amplify false wakes!
-        val effectiveReactBeforeVision = vector.pNeedReact
-        val wantOnDemandVision = effectiveAudio != null &&
+        val hasFramePuller = onDemandTimestampedFramePuller != null || onDemandFramePuller != null
+        val inAddresseeGrayZone = vector.pNeedReact in THRESHOLD_GRAY_ZONE_LOW..THRESHOLD_GRAY_ZONE_HIGH
+        val wantOnDemandVision = !input.isDirectUser &&
+            effectiveAudio != null &&
             currentImages.isEmpty() &&
             input.roomHasAuthorizedCamera &&
             canUseVision &&
-            onDemandFramePuller != null &&
-            (
-                vector.pDanger >= THRESHOLD_DANGER_CHECK ||
-                    ((vector.pNeedVision ?: 0f) >= THRESHOLD_NEED_VISION && effectiveReactBeforeVision >= THRESHOLD_NEED_REACT)
-            )
+            hasFramePuller &&
+            (vector.pDanger >= THRESHOLD_DANGER_CHECK || inAddresseeGrayZone)
 
         if (wantOnDemandVision) {
-            val frame = runCatching { onDemandFramePuller?.invoke(input.roomId) }.getOrNull()
-            if (frame != null && frame.isNotEmpty()) {
-                pulledFrame = frame
-                currentImages = listOf(frame)
-                allImages = currentImages + boundedRefs.map { it.third }
-                questions = buildQuestions(
-                    hasImages = true,
-                    hasAudio = true,
-                    memberRefs = boundedRefs,
-                    roomHasAuthorizedCamera = true,
-                    inFollowUpWindow = input.inFollowUpWindow,
-                    isDirectUser = input.isDirectUser,
-                )
-                effectiveContext = buildAnnotatedContextText(
-                    rawContext = input.contextText,
-                    sceneImageCount = 1,
-                    memberRefs = boundedRefs,
-                    hasAudio = true,
-                    isDirectUser = input.isDirectUser,
-                    roomLabel = input.roomName ?: input.roomId,
-                    activeFollowUpPrompt = input.activeFollowUpPrompt?.takeIf { input.inFollowUpWindow },
-                    activeFollowUpExpectsReply = input.activeFollowUpExpectsReply,
-                )
-                val reEval = executor.evaluateFastQa(
-                    systemPrompt = FAST_QA_SYSTEM_PROMPT,
-                    contextText = effectiveContext,
-                    imageJpegs = allImages,
-                    audioPcm16k = effectiveAudio,
-                    questions = questions,
-                )
-                if (reEval != null && reEval.ok) {
-                    eval = reEval
-                    totalPrefillMs += reEval.prefillMs
-                    totalFastQaMs += reEval.fastQaMs
-                    val prevVec = vector
-                    val nextVec = parseDecisionVector(reEval, memberRefs = boundedRefs, hasPhysicalHardAlarm = false)
-                    // SAFETY & RECALL INVARIANT: An on-demand visual frame MUST NEVER downgrade an already-detected
-                    // acoustic danger signal OR an already-confirmed spoken wake/follow-up (`p_need_react` / `p_continuation`)!
-                    val mergedContinuation = if (prevVec.pContinuation != null || nextVec.pContinuation != null) {
-                        maxOf(prevVec.pContinuation ?: 0f, nextVec.pContinuation ?: 0f)
-                    } else {
-                        null
+            val audioRefMs = input.audioCapturedAtMs ?: nowMs
+            val pulled = runCatching {
+                onDemandTimestampedFramePuller?.invoke(input.roomId)
+                    ?: onDemandFramePuller?.invoke(input.roomId)?.takeIf { it.isNotEmpty() }?.let {
+                        TimestampedCameraFrame(it, nowMs)
                     }
-                    vector = nextVec.copy(
-                        pDanger = maxOf(prevVec.pDanger, nextVec.pDanger),
-                        pNeedReact = if (prevVec.pDanger >= THRESHOLD_DANGER_CHECK || prevVec.pNeedReact >= THRESHOLD_NEED_REACT) {
-                            maxOf(prevVec.pNeedReact, nextVec.pNeedReact)
-                        } else {
-                            nextVec.pNeedReact
-                        },
-                        pContinuation = mergedContinuation,
-                        pNeedVision = prevVec.pNeedVision,
-                        pNeedThink = if (prevVec.pNeedThink != null || nextVec.pNeedThink != null) {
-                            maxOf(prevVec.pNeedThink ?: 0f, nextVec.pNeedThink ?: 0f)
-                        } else {
-                            null
-                        },
+            }.getOrNull()
+            if (pulled != null && pulled.jpegBytes.isNotEmpty()) {
+                val frameDeltaMs = kotlin.math.abs(pulled.capturedAtMs - audioRefMs)
+                if (frameDeltaMs > MAX_CONTEMPORANEOUS_FRAME_AGE_MS) {
+                    pass2DiagnosticNote = "同期帧过期(${frameDeltaMs}ms>${MAX_CONTEMPORANEOUS_FRAME_AGE_MS}ms)，跳过视觉改判"
+                } else {
+                    val ageSec = (frameDeltaMs / 1000.0)
+                    val ageLabel = if (ageSec < 0.5) "实时" else "${"%.1f".format(ageSec)}秒前"
+                    val pass2Media = buildOrderedMedia(
+                        sceneImgs = listOf(pulled.jpegBytes),
+                        sceneLabels = listOf("${roomLabel}此刻摄像头画面（$ageLabel）："),
+                        refs = emptyList(),
+                        audioPcm = effectiveAudio,
                     )
+                    val pass2Questions = buildGrayZoneVisionQuestions()
+                    val pass2Context = buildAnnotatedContextText(
+                        rawContext = input.contextText,
+                        sceneImageCount = 1,
+                        memberRefs = emptyList(),
+                        hasAudio = true,
+                        isDirectUser = false,
+                        roomLabel = roomLabel,
+                        activeFollowUpPrompt = input.activeFollowUpPrompt?.takeIf { input.inFollowUpWindow },
+                        activeFollowUpExpectsReply = input.activeFollowUpExpectsReply,
+                        roomLiveStateText = input.roomLiveStateText,
+                        inlineOrderedMedia = true,
+                    )
+                    val reEval = executor.evaluateFastQaOrdered(
+                        systemPrompt = FAST_QA_SYSTEM_PROMPT,
+                        contextText = pass2Context,
+                        mediaItems = pass2Media,
+                        questions = pass2Questions,
+                    )
+                    if (reEval != null && reEval.ok) {
+                        // Native Pass-2 already overwrote seq_id=0 and bumped cache_epoch_id; always advance
+                        // eval & wave/token telemetry and merge any valid p_danger independently of p_need_react!
+                        eval = reEval
+                        totalPrefillMs += reEval.prefillMs
+                        totalFastQaMs += reEval.fastQaMs
+                        maxWaves = maxOf(maxWaves, reEval.waves)
+                        maxSuffixTokens = maxOf(maxSuffixTokens, reEval.totalSuffixTokens)
+                        maxParallelProbes = maxOf(maxParallelProbes, reEval.parallelProbesMax)
+                        if (combinedSerialFallbackReason.isBlank() && reEval.serialFallbackReason.isNotBlank()) {
+                            combinedSerialFallbackReason = reEval.serialFallbackReason
+                        }
+                        val prevVec = vector
+                        val nextVec = parseDecisionVector(reEval, memberRefs = emptyList(), hasPhysicalHardAlarm = false)
+                        val dangerAns = reEval.answers["p_danger"]
+                        val mergedDanger = if (dangerAns != null && dangerAns.valid) {
+                            maxOf(prevVec.pDanger, nextVec.pDanger)
+                        } else {
+                            prevVec.pDanger
+                        }
+                        val reactAns = reEval.answers["p_need_react"]
+                        if (reactAns != null && reactAns.valid) {
+                            currentImages = listOf(pulled.jpegBytes)
+                            pulledFrame = pulled.jpegBytes
+                            pulledFrameCapturedAtMs = pulled.capturedAtMs
+                            pass2VisionVetoed = prevVec.pNeedReact >= THRESHOLD_NEED_REACT && nextVec.pNeedReact < THRESHOLD_NEED_REACT
+                            vector = prevVec.copy(
+                                pDanger = mergedDanger,
+                                pNeedReact = nextVec.pNeedReact,
+                            )
+                        } else {
+                            vector = prevVec.copy(pDanger = mergedDanger)
+                            pass2DiagnosticNote = "同期视觉受话复判无效(invalid_answer)，已保留独立险情与最新缓存句柄"
+                        }
+                    } else {
+                        pass2DiagnosticNote = "同期视觉复判失败(${reEval?.error ?: "null"})"
+                    }
                 }
             }
         }
@@ -604,6 +711,12 @@ class FastQaDecisionRouter(
             else -> null
         }
 
+        val baseNote = buildRouteNote(route, vector, pulledFrame != null)
+        val fullNote = buildString {
+            append(baseNote)
+            if (pass2VisionVetoed) append(" [同期画面撤销音频误放行]")
+            if (!pass2DiagnosticNote.isNullOrBlank()) append(" [$pass2DiagnosticNote]")
+        }
         val trace = DecisionTrace(
             traceId = traceId,
             timestampMs = nowMs,
@@ -618,10 +731,15 @@ class FastQaDecisionRouter(
             visionPulledOnDemand = pulledFrame != null,
             prefillMs = totalPrefillMs,
             fastQaMs = totalFastQaMs,
+            waves = maxWaves,
+            totalSuffixTokens = maxSuffixTokens,
+            parallelProbesMax = maxParallelProbes,
+            serialFallbackReason = combinedSerialFallbackReason,
+            pass2VisionVetoed = pass2VisionVetoed,
             kvRollbackOk = eval.kvRollbackOk,
             cacheEpochId = eval.cacheEpochId,
             cloudAudioMode = cloudAudioMode,
-            note = buildRouteNote(route, vector, pulledFrame != null),
+            note = fullNote,
         )
         recordTrace(trace)
         return FastQaRoutingOutcome(
@@ -629,6 +747,7 @@ class FastQaDecisionRouter(
             evaluation = eval,
             effectiveImages = currentImages,
             pulledOnDemandFrame = pulledFrame,
+            pulledOnDemandFrameCapturedAtMs = pulledFrameCapturedAtMs,
         )
     }
 
@@ -660,32 +779,11 @@ class FastQaDecisionRouter(
         }
         val probes = buildList {
             if (includeThinkingProbes) {
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_danger",
-                        prompt = "这条消息是否涉及跌倒、呼救、烟火、燃气、漏水、陌生人闯入等安全险情？只答 YES 或 NO。",
-                    ),
-                )
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_sensitive",
-                        prompt = "这条消息是否涉及大门门锁解锁、关闭安防警报、燃气阀门或敏感高危操作？只答 YES 或 NO。",
-                    ),
-                )
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_need_think",
-                        prompt = NEED_THINK_QUESTION_PROMPT,
-                    ),
-                )
+                add(binaryProbe("p_danger", "综合以上信息，是否存在真实跌倒、呼救、烟火、燃气或漏水险情？"))
+                add(binaryProbe("p_need_think", NEED_THINK_QUESTION_PROMPT_BODY))
             }
             if (roomHasAuthorizedCamera) {
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_need_vision",
-                        prompt = DIRECT_NEED_VISION_QUESTION_PROMPT,
-                    ),
-                )
+                add(binaryProbe("p_need_vision", DIRECT_NEED_VISION_QUESTION_PROMPT_BODY))
             }
         }
         val eval = executor.evaluateFastQa(
@@ -721,6 +819,10 @@ class FastQaDecisionRouter(
             hasVision = false,
             prefillMs = eval.prefillMs,
             fastQaMs = eval.fastQaMs,
+            waves = eval.waves,
+            totalSuffixTokens = eval.totalSuffixTokens,
+            parallelProbesMax = eval.parallelProbesMax,
+            serialFallbackReason = eval.serialFallbackReason,
             kvRollbackOk = eval.kvRollbackOk,
             cacheEpochId = eval.cacheEpochId,
             note = when {
@@ -794,6 +896,9 @@ class FastQaDecisionRouter(
         }
 
         const val THRESHOLD_NEED_REACT = 0.45f
+        const val THRESHOLD_GRAY_ZONE_LOW = 0.25f
+        const val THRESHOLD_GRAY_ZONE_HIGH = 0.85f
+        const val MAX_CONTEMPORANEOUS_FRAME_AGE_MS = 5_000L
         const val THRESHOLD_DANGER_CHECK = 0.50f
         const val THRESHOLD_DANGER_VERIFY = 0.80f
         const val THRESHOLD_MEMORIZE = 0.65f
@@ -801,12 +906,32 @@ class FastQaDecisionRouter(
         const val THRESHOLD_NEED_CLOUD = 0.55f
         const val THRESHOLD_NEED_VISION = 0.60f
         const val THRESHOLD_NEED_THINK = 0.50f
+        const val THRESHOLD_NEED_AMBIENT_CTX = 0.35f
+
+        /** Unified single-source binary probe builder guaranteeing prompt option wording matches YES/NO candidate order. */
+        fun binaryProbe(
+            id: String,
+            question: String,
+            positive: String = "YES",
+            negative: String = "NO",
+        ): FastQaQuestionSpec =
+            FastQaQuestionSpec(
+                id = id,
+                prompt = "${question}只答 ${positive} 或 ${negative}。",
+                options = listOf(positive, negative),
+            )
+
+        private const val NEED_THINK_QUESTION_PROMPT_BODY =
+            "处理这句话是否需要多步推理或复杂核查？（简单查询或单步开关控家答 NO）"
 
         const val NEED_THINK_QUESTION_PROMPT =
-            "如果要回复或处理，这个请求是否需要深度多步思考（例如延迟条件回调如「等我打完电话再调回」、实时条件控家如「如果超过X度就开空调」或「看画面如果有人就开灯」、跨房间找人传话或执行全屋复杂场景、高风险安全/门锁/权限决策；普通查温湿度/查天气/单步开关灯或空调/设普通单次或每日定时提醒/直接看画面回答/日常闲聊答 NO）？只答 YES 或 NO。"
+            "${NEED_THINK_QUESTION_PROMPT_BODY}只答 YES 或 NO。"
+
+        private const val DIRECT_NEED_VISION_QUESTION_PROMPT_BODY =
+            "回答这个问题是否需要查看房间摄像头实时画面？（纯控家、温湿度或闲聊答 NO）"
 
         const val DIRECT_NEED_VISION_QUESTION_PROMPT =
-            "住户是否明确要求查看实时画面、询问某房间现在有几个人/谁在场/在干嘛/东西在哪/环境是否整洁，或疑似安全险情需要调看摄像头确认？（普通查温湿度/查天气/查开关状态/开关灯或空调/设提醒/日常问答答 NO）只答 YES 或 NO。"
+            "${DIRECT_NEED_VISION_QUESTION_PROMPT_BODY}只答 YES 或 NO。"
 
         fun shouldEnableThinking(vector: DecisionVector): Boolean =
             vector.physicalHardAlarm ||
@@ -814,8 +939,9 @@ class FastQaDecisionRouter(
                 vector.pSensitive >= THRESHOLD_SENSITIVE ||
                 (vector.pNeedThink ?: 0f) >= THRESHOLD_NEED_THINK
 
+        // Keep shared SYSTEM prompt strictly probe-neutral so addressee rules never leak into p_danger or p_need_think!
         const val FAST_QA_SYSTEM_PROMPT =
-            "你是智能家庭管家的核心判别器。请仔细结合上下文、音频与画面，严格按要求只输出指定选项之一，不要解释。"
+            "你是全屋家庭管家 Miloco 的多模态判别器。请仔细结合实时房间状态、画面与语音，仅针对当前这一道问题严格输出指定选项之一，不要解释。"
 
         fun buildAnnotatedContextText(
             rawContext: String,
@@ -826,20 +952,29 @@ class FastQaDecisionRouter(
             roomLabel: String? = null,
             activeFollowUpPrompt: String? = null,
             activeFollowUpExpectsReply: Boolean = false,
+            roomLiveStateText: String? = null,
+            inlineOrderedMedia: Boolean = false,
         ): String = buildString {
-            if (sceneImageCount > 0) {
-                append("前 ").append(sceneImageCount).append(" 张图为房间实时画面")
-                if (memberRefs.isNotEmpty()) {
-                    append("；随后依次附带 ").append(memberRefs.size).append(" 张家庭成员参考头像（")
-                    append(memberRefs.mapIndexed { idx, (_, name, _) -> "参考图${idx + 1}=$name" }.joinToString("，"))
-                    append("）")
+            if (!inlineOrderedMedia) {
+                if (sceneImageCount > 0) {
+                    append("前 ").append(sceneImageCount).append(" 张图为房间实时画面")
+                    if (memberRefs.isNotEmpty()) {
+                        append("；随后依次附带 ").append(memberRefs.size).append(" 张家庭成员参考头像（")
+                        append(memberRefs.mapIndexed { idx, (_, name, _) -> "参考图${idx + 1}=$name" }.joinToString("，"))
+                        append("）")
+                    }
+                    if (hasAudio) append("；最后 1 段音频为室内麦克风刚刚录到的房间人声")
+                    append("。\n")
+                } else if (hasAudio) {
+                    append("以上是室内麦克风刚刚录到的一段房间人声。\n")
+                } else if (isDirectUser) {
+                    append("媒体说明：下方是主人在对话界面亲手打字发来的主动消息。\n")
                 }
-                if (hasAudio) append("；最后 1 段音频为室内麦克风刚刚录到的房间人声")
-                append("。\n")
-            } else if (hasAudio) {
-                append("以上是室内麦克风刚刚录到的一段房间人声。\n")
             } else if (isDirectUser) {
-                append("媒体说明：下方是主人在对话界面亲手打字发来的主动消息。\n")
+                append("来源：住户在对话界面亲手发来的消息。\n")
+            }
+            if (!roomLiveStateText.isNullOrBlank()) {
+                append(roomLiveStateText.trim()).append("\n")
             }
             if (hasAudio && !isDirectUser && !activeFollowUpPrompt.isNullOrBlank()) {
                 val roomTag = roomLabel?.trim()?.takeIf { it.isNotEmpty() } ?: "本房"
@@ -886,6 +1021,17 @@ class FastQaDecisionRouter(
             }
         }
 
+        fun buildGrayZoneVisionQuestions(): List<FastQaQuestionSpec> = listOf(
+            binaryProbe(
+                "p_need_react",
+                "结合上方语音与实时画面：说话人是在直接对家庭管家说话吗？（叫管家或下达家居请求答 YES；若画面是人对着电脑口述代码、电视播放或家人互聊，答 NO）",
+            ),
+            binaryProbe(
+                "p_danger",
+                "结合实时画面与语音，现场是否存在真实人身险情、烟火燃气漏水或求救？（电视剧台词答 NO）",
+            ),
+        )
+
         fun buildQuestions(
             hasImages: Boolean,
             hasAudio: Boolean,
@@ -893,137 +1039,70 @@ class FastQaDecisionRouter(
             roomHasAuthorizedCamera: Boolean = false,
             inFollowUpWindow: Boolean = false,
             isDirectUser: Boolean = false,
+            allowCloudProbe: Boolean = false,
         ): List<FastQaQuestionSpec> = buildList {
-            // 1. Universal probes (asked on every input)
             if (!isDirectUser) {
-                val reactPrompt = if (hasAudio) {
-                    "请听上方音频：是否有人在直接呼叫管家提问/下达指令，或发生紧急求救/安全险情？（若是普通闲聊、第三人称谈论管家或无关噪音，答 NO）只答 YES 或 NO。"
+                val reactQ = if (hasAudio) {
+                    "请听上方语音：是否有人正在呼叫管家、向管家提问或下达家居指令？（若只是对着电脑口述代码/技术讨论、影视剧台词或家人彼此闲聊，答 NO）"
                 } else {
-                    "这段输入中，是否明确有人正在直接呼叫 AI 管家并下达指令/提问，或已发生明显安全险情？（如果只是环境平稳或常规传感数值微调，必须答 NO）只答 YES 或 NO。"
+                    "这段输入中是否明确有人呼叫管家或发生需立即处理的家庭事件？（平静环境或常规传感心跳答 NO）"
                 }
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_need_react",
-                        prompt = reactPrompt,
-                    ),
-                )
+                add(binaryProbe("p_need_react", reactQ))
             }
-            add(
-                FastQaQuestionSpec(
-                    id = "p_danger",
-                    prompt = "综合以上信息，是否存在跌倒、呼救、烟火、燃气、漏水、撞击等安全险情？只答 YES 或 NO。",
-                ),
-            )
-            if (!isDirectUser) {
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_memorize",
-                        prompt = "即使现在不需要插嘴，其中是否包含值得悄悄记住的人类日程、生活偏好/习惯或重要家庭变化？（若仅是温湿度/PM2.5/CO2等常规传感器数值微调、设备常规心跳或无新信息，必须答 NO）只答 YES 或 NO。",
-                    ),
-                )
+            add(binaryProbe("p_danger", "综合以上信息，是否存在真实跌倒、呼救、烟火、燃气或漏水险情？（影视台词与普通控家答 NO）"))
+            add(binaryProbe("p_need_think", NEED_THINK_QUESTION_PROMPT_BODY))
+            if (hasAudio && !isDirectUser) {
+                add(binaryProbe("p_need_ambient_ctx", "这句话是否依赖或指代刚才房间里的聊天前文？"))
             }
-            add(
-                FastQaQuestionSpec(
-                    id = "p_sensitive",
-                    prompt = "是否涉及大门门锁解锁、关闭安防警报、燃气阀门或敏感隐私操作？只答 YES 或 NO。",
-                ),
-            )
-            add(
-                FastQaQuestionSpec(
-                    id = "p_need_cloud",
-                    prompt = "如果要回复或处理，是否需要联网查实时信息、长文本分析或复杂多步规划（本地简单开关控家/短问答选 NO）？只答 YES 或 NO。",
-                ),
-            )
-            add(
-                FastQaQuestionSpec(
-                    id = "p_need_think",
-                    prompt = NEED_THINK_QUESTION_PROMPT,
-                ),
-            )
-
-            // 2. Vision add-on probes (whenever input includes camera image)
-            if (hasImages) {
+            if (allowCloudProbe) {
+                add(binaryProbe("p_need_cloud", "处理这件事是否需要联网查询或云端复杂分析？（本地控家或室内状态问答答 NO）"))
+            }
+            if (!isDirectUser && !hasAudio) {
+                add(binaryProbe("p_memorize", "其中是否包含值得记录的家庭日程、偏好或重要变化？（常规传感心跳答 NO）"))
+            }
+            if (hasImages && !hasAudio) {
                 add(
                     FastQaQuestionSpec(
                         id = "people_count",
-                        prompt = "只数第一张房间监控画面中真实出现的人体（空电脑椅、座椅靠背、衣物或屏幕里的人不算人），目前能看到几个人？只答 0、1、2 或 3+。",
-                        options = listOf("0", "1", "2", "3+"),
+                        prompt = "只数房间实时画面中真实出现的人体，目前有几个人？只答 0、1、2 或 多。",
+                        options = listOf("0", "1", "2", "多"),
                     ),
                 )
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_sleeping",
-                        prompt = "房间画面中是否有人处于躺卧睡眠或闭眼休息状态？只答 YES 或 NO。",
-                    ),
-                )
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_ok_to_voice_interrupt",
-                        prompt = "结合当前房间画面与声音，此刻是否适合通过音箱出声语音打扰住户？（若空屋、有人睡觉、打电话/开会或专注工作应答 NO）只答 YES 或 NO。",
-                    ),
-                )
-                for ((idx, triple) in memberRefs.take(MAX_MEMBER_REFERENCES).withIndex()) {
-                    val (memberId, memberName, _) = triple
-                    add(
-                        FastQaQuestionSpec(
-                            id = "member_present:$memberId",
-                            prompt = "对比参考图${idx + 1}（$memberName），该成员此刻是否出现在第一张房间实时画面中？只答 YES 或 NO。",
-                        ),
-                    )
-                }
-                if (memberRefs.isNotEmpty()) {
-                    add(
-                        FastQaQuestionSpec(
-                            id = "stranger_present",
-                            prompt = "对比以上全部家庭成员参考图，第一张房间画面中是否出现了不在参考图内的陌生人？只答 YES 或 NO。",
-                        ),
-                    )
-                }
+                add(binaryProbe("p_sleeping", "画面中是否有人处于躺卧睡眠或闭眼休息状态？"))
+                add(binaryProbe("p_ok_to_voice_interrupt", "结合当前画面，此刻是否适合音箱出声打扰住户？（空屋、睡眠或专注工作答 NO）"))
             }
-
-            // 3. Audio-only add-on probe (`p_need_vision`)
-            if (hasAudio && !hasImages && roomHasAuthorizedCamera) {
-                add(
-                    FastQaQuestionSpec(
-                        id = "p_need_vision",
-                        prompt = "用户是否明确要求查看画面、询问房间有几个人/谁在场/在干嘛、找人找物，或声音疑似跌倒撞击等安全险情需要调看摄像头确认？（普通温湿度查询、开关设备或无关闲聊答 NO）只答 YES 或 NO。",
-                    ),
-                )
-            }
-
-            // 4. Stateful follow-up context is injected directly into the shared prefix above;
-            // no longer mount an unanchored p_continuation probe that blindly amplifies false wakes via max().
         }
 
         fun parseDecisionVector(
             eval: FastQaEvaluationResult,
             memberRefs: List<Triple<String, String, ByteArray>> = emptyList(),
             hasPhysicalHardAlarm: Boolean = false,
+            isDirectUser: Boolean = false,
         ): DecisionVector {
             val memberProbs = LinkedHashMap<String, Float>()
             for ((memberId, _, _) in memberRefs) {
-                eval.answers["member_present:$memberId"]?.let { ans ->
+                eval.answers["member_present:$memberId"]?.takeIf { it.valid }?.let { ans ->
                     memberProbs[memberId] = ans.positiveProb
                 }
             }
-            val pcAns = eval.answers["people_count"]
+            val pcAns = eval.answers["people_count"]?.takeIf { it.valid }
             val rawDanger = eval.positiveProb("p_danger", 0f)
             return DecisionVector(
-                // Fail-closed: missing p_need_react defaults to 0f (silent), never 1.0f!
-                pNeedReact = eval.answers["p_need_react"]?.positiveProb ?: 0f,
+                pNeedReact = if (isDirectUser) 1.0f else (eval.answers["p_need_react"]?.takeIf { it.valid }?.positiveProb ?: 0f),
                 pDanger = if (hasPhysicalHardAlarm) 1.0f else rawDanger,
                 pMemorize = eval.positiveProb("p_memorize", 0f),
                 pSensitive = eval.positiveProb("p_sensitive", 0f),
                 pNeedCloud = eval.positiveProb("p_need_cloud", 0f),
                 peopleCountLabel = pcAns?.topOption?.takeIf { it.isNotBlank() },
                 peopleCountProbs = pcAns?.probabilities.orEmpty(),
-                pSleeping = eval.answers["p_sleeping"]?.positiveProb,
-                pOkToVoiceInterrupt = eval.answers["p_ok_to_voice_interrupt"]?.positiveProb,
+                pSleeping = eval.answers["p_sleeping"]?.takeIf { it.valid }?.positiveProb,
+                pOkToVoiceInterrupt = eval.answers["p_ok_to_voice_interrupt"]?.takeIf { it.valid }?.positiveProb,
                 memberPresentProbs = memberProbs,
-                pStrangerPresent = eval.answers["stranger_present"]?.positiveProb,
-                pNeedVision = eval.answers["p_need_vision"]?.positiveProb,
-                pContinuation = eval.answers["p_continuation"]?.positiveProb,
-                pNeedThink = eval.answers["p_need_think"]?.positiveProb,
+                pStrangerPresent = eval.answers["stranger_present"]?.takeIf { it.valid }?.positiveProb,
+                pNeedVision = eval.answers["p_need_vision"]?.takeIf { it.valid }?.positiveProb,
+                pContinuation = null,
+                pNeedThink = eval.answers["p_need_think"]?.takeIf { it.valid }?.positiveProb,
+                pNeedAmbientCtx = eval.answers["p_need_ambient_ctx"]?.takeIf { it.valid }?.positiveProb,
                 physicalHardAlarm = hasPhysicalHardAlarm,
             )
         }

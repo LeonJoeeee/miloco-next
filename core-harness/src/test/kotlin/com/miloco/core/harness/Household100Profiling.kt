@@ -122,6 +122,28 @@ internal class ProfilingFastQaExecutor(private val delegate: FastQaExecutor, pri
         }
     }
 
+    override suspend fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<com.miloco.core.inference.OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+    ): FastQaEvaluationResult? {
+        val start = System.nanoTime()
+        var result: FastQaEvaluationResult? = null
+        try {
+            result = delegate.evaluateFastQaOrdered(systemPrompt, contextText, mediaItems, questions)
+            return result
+        } finally {
+            val imgCount = mediaItems.count { it.type == com.miloco.core.inference.OrderedMediaItem.IMAGE }
+            val audCount = mediaItems.count { it.type == com.miloco.core.inference.OrderedMediaItem.AUDIO }
+            profile.timings += CallProfile("FASTQA", elapsedMs(start), profile.modelName,
+                result?.ok == true && result.kvRollbackOk, promptTokens = result?.basePos ?: 0,
+                prefillMs = result?.prefillMs ?: 0L, fastQaMs = result?.fastQaMs ?: 0L,
+                imageCount = imgCount, audioCount = audCount,
+                error = result?.error ?: if (result?.ok != true || !result.kvRollbackOk) "FastQA or KV rollback failed" else null)
+        }
+    }
+
     override suspend fun completeFromCached(expectedCacheEpochId: Long, continuationPrompt: String,
                                             maxTokens: Int, useMtp: Boolean): CachedCompletionResult? {
         val start = System.nanoTime()

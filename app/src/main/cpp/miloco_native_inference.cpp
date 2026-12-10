@@ -1415,6 +1415,25 @@ static bool tokenize_string(const llama_vocab * vocab, const std::string & text,
     return true;
 }
 
+static std::string strip_media_marker(const std::string & input, const char * marker) {
+    if (!marker || marker[0] == '\0') return input;
+    const std::string m(marker);
+    if (input.find(m) == std::string::npos) return input;
+    std::string out;
+    out.reserve(input.size());
+    size_t pos = 0;
+    while (pos < input.size()) {
+        size_t found = input.find(m, pos);
+        if (found == std::string::npos) {
+            out.append(input, pos, input.size() - pos);
+            break;
+        }
+        out.append(input, pos, found - pos);
+        pos = found + m.size();
+    }
+    return out;
+}
+
 static std::string build_context_prefix_text(
     const std::string & sys_prompt,
     const std::string & context_text,
@@ -1422,6 +1441,7 @@ static std::string build_context_prefix_text(
     const char * marker
 ) {
     std::ostringstream ss;
+    const std::string safe_ctx = strip_media_marker(context_text, marker);
     if (g_state.is_gemma4_model) {
         ss << "<|turn>system\n" << sys_prompt << "<turn|>\n";
         ss << "<|turn>user\n";
@@ -1432,7 +1452,37 @@ static std::string build_context_prefix_text(
     for (size_t i = 0; i < n_media_markers; ++i) {
         ss << marker << "\n";
     }
-    ss << context_text;
+    ss << safe_ctx;
+    return ss.str();
+}
+
+static std::string build_ordered_context_prefix_text(
+    const std::string & sys_prompt,
+    const std::string & context_text,
+    const std::vector<std::string> & media_labels,
+    const char * marker
+) {
+    std::ostringstream ss;
+    const std::string safe_ctx = strip_media_marker(context_text, marker);
+    if (g_state.is_gemma4_model) {
+        ss << "<|turn>system\n" << sys_prompt << "<turn|>\n";
+        ss << "<|turn>user\n";
+    } else {
+        ss << "<|im_start|>system\n" << sys_prompt << "<|im_end|>\n";
+        ss << "<|im_start|>user\n";
+    }
+    // Emit ordered labeled media BEFORE text context, matching Gemma 4's native multimodal
+    // template (`<|turn>user\n<media>...\n<text>`) while preserving exact media order & labels.
+    for (size_t i = 0; i < media_labels.size(); ++i) {
+        const std::string safe_label = strip_media_marker(media_labels[i], marker);
+        if (!safe_label.empty()) {
+            ss << safe_label << "\n";
+        }
+        ss << marker << "\n";
+    }
+    if (!safe_ctx.empty()) {
+        ss << safe_ctx;
+    }
     return ss.str();
 }
 
@@ -2585,50 +2635,104 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateJevLog
     return std::max(0.01f, std::min(0.99f, prob));
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQaJson(
+static bool extract_ordered_fastqa_bitmaps(
     JNIEnv * env,
-    jobject /* thiz */,
-    jstring jSystemPrompt,
-    jstring jContextText,
-    jobjectArray jImageJpegs,
-    jbyteArray jAudioPcm16k,
-    jstring jQuestionsJson,
-    jboolean jThrottled
+    jintArray jMediaTypes,
+    jobjectArray jMediaPayloads,
+    BitmapListGuard & out,
+    std::string & err_out
 ) {
-    std::lock_guard<std::mutex> lock(g_state.mu);
-    if (!g_state.model || !g_state.ctx) {
-        return env->NewStringUTF("{\"ok\":false,\"error\":\"model_not_loaded\"}");
+    if (!jMediaTypes && !jMediaPayloads) return true;
+    if (!jMediaTypes || !jMediaPayloads) {
+        err_out = "ordered_media_array_mismatch";
+        return false;
     }
-
-    std::string sys_prompt = jstring_to_std(env, jSystemPrompt);
-    std::string ctx_text = jstring_to_std(env, jContextText);
-    std::string q_json = jstring_to_std(env, jQuestionsJson);
-
-    std::vector<FastQaQuestion> questions;
-    MiniJsonParser parser{q_json, 0};
-    if (!parser.parse_questions(questions)) {
-        return env->NewStringUTF("{\"ok\":false,\"error\":\"invalid_questions_json\"}");
+    const jsize n_types = env->GetArrayLength(jMediaTypes);
+    const jsize n_payloads = env->GetArrayLength(jMediaPayloads);
+    if (n_types != n_payloads) {
+        err_out = "ordered_media_length_mismatch";
+        return false;
     }
+    if (n_types == 0) return true;
 
-    configure_threads_locked(jThrottled == JNI_TRUE, true);
+    std::vector<jint> types(static_cast<size_t>(n_types));
+    env->GetIntArrayRegion(jMediaTypes, 0, n_types, types.data());
+    mtmd_helper_init_opt img_opt = mtmd_helper_init_opt_default();
 
-    BitmapListGuard bitmaps;
-    std::string media_err;
-    if (!extract_media_bitmaps(env, jImageJpegs, jAudioPcm16k, bitmaps, media_err)) {
-        std::string res = "{\"ok\":false,\"error\":\"" + json_escape(media_err) + "\"}";
-        return std_to_jstring(env, res);
+    for (jsize i = 0; i < n_types; ++i) {
+        auto jba = static_cast<jbyteArray>(env->GetObjectArrayElement(jMediaPayloads, i));
+        if (!jba) {
+            err_out = "ordered_media_null_payload";
+            return false;
+        }
+        const jsize len = env->GetArrayLength(jba);
+        if (types[i] == 0) {
+            if (!g_state.mtmd_ctx || !g_state.mtmd_supports_vision) {
+                env->DeleteLocalRef(jba);
+                err_out = "mmproj_vision_not_loaded";
+                return false;
+            }
+            if (len <= 0) {
+                env->DeleteLocalRef(jba);
+                err_out = "empty_image_payload";
+                return false;
+            }
+            std::vector<unsigned char> buf(static_cast<size_t>(len));
+            env->GetByteArrayRegion(jba, 0, len, reinterpret_cast<jbyte *>(buf.data()));
+            env->DeleteLocalRef(jba);
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(
+                g_state.mtmd_ctx, buf.data(), buf.size(), false, img_opt
+            );
+            if (!w.bitmap) {
+                err_out = "image_decode_failed";
+                return false;
+            }
+            out.items.push_back(w.bitmap);
+        } else if (types[i] == 1) {
+            if (!g_state.mtmd_ctx || !g_state.mtmd_supports_audio) {
+                env->DeleteLocalRef(jba);
+                err_out = "mmproj_audio_not_loaded";
+                return false;
+            }
+            if (len < 2 || (len % 2) != 0) {
+                env->DeleteLocalRef(jba);
+                err_out = "invalid_audio_pcm_length";
+                return false;
+            }
+            const size_t n_samples = static_cast<size_t>(len / 2);
+            std::vector<int16_t> pcm16(n_samples);
+            env->GetByteArrayRegion(jba, 0, len, reinterpret_cast<jbyte *>(pcm16.data()));
+            env->DeleteLocalRef(jba);
+            std::vector<float> pcmf32(n_samples);
+            for (size_t s = 0; s < n_samples; ++s) {
+                pcmf32[s] = static_cast<float>(pcm16[s]) / 32768.0f;
+            }
+            ensure_audio_trailing_silence(pcmf32);
+            mtmd_bitmap * ab = mtmd_bitmap_init_from_audio(pcmf32.size(), pcmf32.data());
+            if (!ab) {
+                err_out = "audio_bitmap_init_failed";
+                return false;
+            }
+            out.items.push_back(ab);
+        } else {
+            env->DeleteLocalRef(jba);
+            err_out = "unsupported_media_type";
+            return false;
+        }
     }
+    return true;
+}
 
-    const char * marker = g_state.mtmd_ctx ? mtmd_get_marker(g_state.mtmd_ctx) : mtmd_default_marker();
-    std::string prefix_text = build_context_prefix_text(sys_prompt, ctx_text, bitmaps.items.size(), marker);
-
+static std::string evaluate_fastqa_prefix_locked(
+    const std::string & prefix_text,
+    const std::vector<mtmd_bitmap *> & bitmaps,
+    const std::vector<FastQaQuestion> & questions
+) {
     auto t_prefill_start = std::chrono::steady_clock::now();
     llama_pos base_pos = 0;
     std::string eval_err;
-    if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, eval_err)) {
-        std::string res = "{\"ok\":false,\"error\":\"" + json_escape(eval_err) + "\"}";
-        return std_to_jstring(env, res);
+    if (!eval_multimodal_prefix_locked(prefix_text, bitmaps, base_pos, eval_err)) {
+        return "{\"ok\":false,\"error\":\"" + json_escape(eval_err) + "\"}";
     }
     auto t_prefill_end = std::chrono::steady_clock::now();
     long prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_prefill_end - t_prefill_start).count();
@@ -2666,6 +2770,21 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
                     }
                 }
             }
+        }
+
+        // Fail-closed candidate validation: every declared option MUST retain >= 1 disjoint first-token candidate!
+        bool valid_probe = (q.options.size() >= 2);
+        for (size_t k = 0; k < q.options.size(); ++k) {
+            if (opt_cands[k].empty()) {
+                valid_probe = false;
+                break;
+            }
+        }
+        if (!valid_probe) {
+            if (!first_q) ans_js << ",";
+            first_q = false;
+            ans_js << "\"" << json_escape(q.id) << "\":{\"valid\":false,\"topOption\":\"UNKNOWN\",\"positiveProb\":0.00000,\"probabilities\":{}}";
+            return;
         }
 
         std::vector<float> z(q.options.size(), -1e9f);
@@ -2725,7 +2844,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
 
         if (!first_q) ans_js << ",";
         first_q = false;
-        ans_js << "\"" << json_escape(q.id) << "\":{";
+        ans_js << "\"" << json_escape(q.id) << "\":{\"valid\":true,";
         ans_js << "\"topOption\":\"" << json_escape(q.options[best_k]) << "\",";
         char pbuf[32];
         snprintf(pbuf, sizeof(pbuf), "%.5f", probs[0]);
@@ -2745,20 +2864,20 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     };
     std::vector<PreparedProbe> prepared;
     prepared.reserve(questions.size());
+    size_t total_suffix_tokens = 0;
     for (size_t qi = 0; qi < questions.size(); ++qi) {
         std::string suffix_text = build_turn_suffix_text(vocab, questions[qi].prompt);
         std::vector<llama_token> probe_toks;
         if (!tokenize_string(vocab, suffix_text, false, true, probe_toks) || probe_toks.empty()) {
             continue;
         }
+        total_suffix_tokens += probe_toks.size();
         PreparedProbe pp;
         pp.q_idx = qi;
         pp.toks = std::move(probe_toks);
         prepared.push_back(std::move(pp));
     }
 
-    // Parallel multi-sequence FastQA using idle unified-KV slots seq_id = 2..(n_seq_max-1).
-    // Strictly preserves seq_id=0 (FastQA shared prefix, untouched without rollback) and seq_id=1 (pinned chat prefix).
     const char * env_ser = std::getenv("MILOCO_SERIAL_FASTQA");
     const bool force_serial = (env_ser != nullptr && env_ser[0] == '1');
     const uint32_t ubatch_cap = std::max<uint32_t>(1u, std::min<uint32_t>(llama_n_ubatch(g_state.ctx), llama_n_batch(g_state.ctx)));
@@ -2787,6 +2906,15 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     llama_batch_ext_ptr parallel_batch(max_parallel_seqs > 0u ? llama_batch_ext_init(g_state.ctx) : nullptr);
     bool parallel_allowed = (max_parallel_seqs > 0u && parallel_batch != nullptr);
     size_t max_parallel_probes_used = 1;
+    size_t wave_total_count = 0;
+    std::string serial_fallback_reason;
+    if (force_serial) {
+        serial_fallback_reason = "forced_serial_env";
+    } else if (g_state.loaded_n_seq_max < 3u) {
+        serial_fallback_reason = "single_slot_ctx";
+    } else if (!parallel_batch) {
+        serial_fallback_reason = "batch_alloc_failed";
+    }
 
     size_t cursor = 0;
     while (cursor < prepared.size()) {
@@ -2795,8 +2923,14 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
         if (parallel_allowed && kv_rollback_ok) {
             while (cursor + wave_count < prepared.size() && wave_count < max_parallel_seqs) {
                 const size_t tlen = prepared[cursor + wave_count].toks.size();
-                if (wave_tokens + tlen > ubatch_cap) break;
-                if (static_cast<int64_t>(base_pos) + pinned_extra_cells + static_cast<int64_t>(wave_tokens + tlen) + 16 > max_ctx) break;
+                if (wave_tokens + tlen > ubatch_cap) {
+                    if (wave_count == 0 && serial_fallback_reason.empty()) serial_fallback_reason = "ubatch_exceeded";
+                    break;
+                }
+                if (static_cast<int64_t>(base_pos) + pinned_extra_cells + static_cast<int64_t>(wave_tokens + tlen) + 16 > max_ctx) {
+                    if (wave_count == 0 && serial_fallback_reason.empty()) serial_fallback_reason = "ctx_budget_exceeded";
+                    break;
+                }
                 wave_tokens += tlen;
                 wave_count += 1;
             }
@@ -2811,7 +2945,6 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
 
             for (size_t j = 0; j < wave_count; ++j) {
                 const llama_seq_id sid = static_cast<llama_seq_id>(2 + j);
-                // Ensure target slot is clean before zero-copy prefix sharing from seq_id=0
                 llama_memory_seq_rm(mem, sid, -1, -1);
                 llama_memory_seq_cp(mem, 0, sid, -1, -1);
                 seq_guard.sids.push_back(sid);
@@ -2837,6 +2970,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
                     if (!wave_logits[j]) { all_logits_ok = false; break; }
                 }
                 if (all_logits_ok) {
+                    wave_total_count += 1;
                     max_parallel_probes_used = std::max(max_parallel_probes_used, wave_count);
                     for (size_t j = 0; j < wave_count; ++j) {
                         const auto & pp = prepared[cursor + j];
@@ -2848,26 +2982,24 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
                 }
             }
 
-            // Parallel wave failed on this backend/state: clean up extra seqs and fall back cleanly to serial
             seq_guard.cleanup();
             LOGW("Parallel FastQA wave (%zu probes, %zu toks) failed; falling back to serial evaluation", wave_count, wave_tokens);
             parallel_allowed = false;
+            serial_fallback_reason = "parallel_decode_failed";
             if (!trim_resumable_seq(mem, 0, base_pos)) {
                 kv_rollback_ok = false;
                 g_state.cached_valid = false;
             }
         }
 
-        // Serial evaluation path (single-slot low-RAM fallback, oversized probe, or MILOCO_SERIAL_FASTQA=1)
+        // Serial evaluation path
         const auto & pp = prepared[cursor];
         const auto & q = questions[pp.q_idx];
         if (!kv_rollback_ok) {
-            // Safe fallback if backend/ISWA ever refused tail seq_rm: re-evaluate base prefix
             std::string retry_err;
-            if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, retry_err)) {
+            if (!eval_multimodal_prefix_locked(prefix_text, bitmaps, base_pos, retry_err)) {
                 g_state.cached_valid = false;
-                std::string res = "{\"ok\":false,\"error\":\"fallback_prefix_eval_failed\"}";
-                return std_to_jstring(env, res);
+                return "{\"ok\":false,\"error\":\"fallback_prefix_eval_failed\"}";
             }
             kv_rollback_ok = true;
             g_state.cached_base_pos = base_pos;
@@ -2877,19 +3009,18 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
         llama_pos probe_end = base_pos;
         if (!eval_tokens_chunked(g_state.ctx, pp.toks, base_pos, true, probe_end)) {
             g_state.cached_valid = false;
-            std::string res = "{\"ok\":false,\"error\":\"probe_eval_failed\"}";
-            return std_to_jstring(env, res);
+            return "{\"ok\":false,\"error\":\"probe_eval_failed\"}";
         }
 
         const float * logits = llama_get_logits_ith(g_state.ctx, -1);
         if (!logits) {
             g_state.cached_valid = false;
-            return env->NewStringUTF("{\"ok\":false,\"error\":\"probe_logits_null\"}");
+            return "{\"ok\":false,\"error\":\"probe_logits_null\"}";
         }
 
+        wave_total_count += 1;
         emit_probe_json(q, pp.toks, logits);
 
-        // Roll back probe suffix so KV cache returns cleanly to `base_pos`
         if (!trim_resumable_seq(mem, 0, base_pos)) {
             kv_rollback_ok = false;
             g_state.cached_valid = false;
@@ -2908,14 +3039,114 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     out << "\"cacheEpochId\":" << g_state.cache_epoch_id << ",";
     out << "\"basePos\":" << base_pos << ",";
     out << "\"kvRollbackOk\":" << (kv_rollback_ok ? "true" : "false") << ",";
-    out << "\"mediaCount\":" << bitmaps.items.size() << ",";
+    out << "\"mediaCount\":" << bitmaps.size() << ",";
     out << "\"prefillMs\":" << prefill_ms << ",";
     out << "\"fastQaMs\":" << fast_qa_ms << ",";
     out << "\"parallelProbesMax\":" << max_parallel_probes_used << ",";
+    out << "\"waves\":" << wave_total_count << ",";
+    out << "\"totalSuffixTokens\":" << total_suffix_tokens << ",";
+    out << "\"serialFallbackReason\":\"" << json_escape(serial_fallback_reason) << "\",";
     out << "\"accelerator\":\"" << json_escape(g_state.active_accelerator) << "\",";
     out << "\"answers\":" << ans_js.str();
     out << "}";
-    return std_to_jstring(env, out.str());
+    return out.str();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQaJson(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jstring jSystemPrompt,
+    jstring jContextText,
+    jobjectArray jImageJpegs,
+    jbyteArray jAudioPcm16k,
+    jstring jQuestionsJson,
+    jboolean jThrottled
+) {
+    std::lock_guard<std::mutex> lock(g_state.mu);
+    if (!g_state.model || !g_state.ctx) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"model_not_loaded\"}");
+    }
+
+    std::string sys_prompt = jstring_to_std(env, jSystemPrompt);
+    std::string ctx_text = jstring_to_std(env, jContextText);
+    std::string q_json = jstring_to_std(env, jQuestionsJson);
+
+    std::vector<FastQaQuestion> questions;
+    MiniJsonParser parser{q_json, 0};
+    if (!parser.parse_questions(questions)) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"invalid_questions_json\"}");
+    }
+
+    configure_threads_locked(jThrottled == JNI_TRUE, true);
+
+    BitmapListGuard bitmaps;
+    std::string media_err;
+    if (!extract_media_bitmaps(env, jImageJpegs, jAudioPcm16k, bitmaps, media_err)) {
+        std::string res = "{\"ok\":false,\"error\":\"" + json_escape(media_err) + "\"}";
+        return std_to_jstring(env, res);
+    }
+
+    const char * marker = g_state.mtmd_ctx ? mtmd_get_marker(g_state.mtmd_ctx) : mtmd_default_marker();
+    std::string prefix_text = build_context_prefix_text(sys_prompt, ctx_text, bitmaps.items.size(), marker);
+    std::string res = evaluate_fastqa_prefix_locked(prefix_text, bitmaps.items, questions);
+    return std_to_jstring(env, res);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQaOrderedJson(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jstring jSystemPrompt,
+    jstring jContextText,
+    jintArray jMediaTypes,
+    jobjectArray jMediaLabels,
+    jobjectArray jMediaPayloads,
+    jstring jQuestionsJson,
+    jboolean jThrottled
+) {
+    std::lock_guard<std::mutex> lock(g_state.mu);
+    if (!g_state.model || !g_state.ctx) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"model_not_loaded\"}");
+    }
+
+    std::string sys_prompt = jstring_to_std(env, jSystemPrompt);
+    std::string ctx_text = jstring_to_std(env, jContextText);
+    std::string q_json = jstring_to_std(env, jQuestionsJson);
+
+    std::vector<FastQaQuestion> questions;
+    MiniJsonParser parser{q_json, 0};
+    if (!parser.parse_questions(questions)) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"invalid_questions_json\"}");
+    }
+
+    std::vector<std::string> media_labels;
+    if (jMediaLabels != nullptr) {
+        const jsize n_labels = env->GetArrayLength(jMediaLabels);
+        media_labels.reserve(static_cast<size_t>(n_labels));
+        for (jsize i = 0; i < n_labels; ++i) {
+            auto js = static_cast<jstring>(env->GetObjectArrayElement(jMediaLabels, i));
+            media_labels.push_back(js ? jstring_to_std(env, js) : std::string());
+            if (js) env->DeleteLocalRef(js);
+        }
+    }
+
+    configure_threads_locked(jThrottled == JNI_TRUE, true);
+
+    BitmapListGuard bitmaps;
+    std::string media_err;
+    if (!extract_ordered_fastqa_bitmaps(env, jMediaTypes, jMediaPayloads, bitmaps, media_err)) {
+        std::string res = "{\"ok\":false,\"error\":\"" + json_escape(media_err) + "\"}";
+        return std_to_jstring(env, res);
+    }
+    if (media_labels.size() != bitmaps.items.size()) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"ordered_media_label_count_mismatch\"}");
+    }
+
+    const char * marker = g_state.mtmd_ctx ? mtmd_get_marker(g_state.mtmd_ctx) : mtmd_default_marker();
+    std::string prefix_text = build_ordered_context_prefix_text(sys_prompt, ctx_text, media_labels, marker);
+    std::string res = evaluate_fastqa_prefix_locked(prefix_text, bitmaps.items, questions);
+    return std_to_jstring(env, res);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

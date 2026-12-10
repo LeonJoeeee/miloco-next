@@ -579,13 +579,13 @@ class Slice2RoomEarAndAudioAuditTest {
     }
 
     @Test
-    fun `audio FastQA never pre-attaches motion frames, preserves pNeedReact across on-demand vision pull, and skips vision on silent chatter`() = runTest {
+    fun `audio FastQA stays audio-only on clear wake and chatter while gray-zone pulls contemporaneous vision and can veto false wake`() = runTest {
         MilocoStore.openInMemory().use { store ->
             val engine = MilocoEngine.createWithMock(store)
             val passImageCounts = ArrayList<Int>()
             val passContexts = ArrayList<String>()
             var snapshotPulls = 0
-            var evalMode = "active_cmd"
+            var evalMode = "clear_wake"
 
             // Recent non-refresh motion frame (21 changed blocks, 1s before audio!)
             engine.ingestEvent(
@@ -622,36 +622,42 @@ class Slice2RoomEarAndAudioAuditTest {
                     passImageCounts.add(imageJpegs.size)
                     passContexts.add(contextText)
                     val ans = when {
-                        evalMode == "active_cmd" && imageJpegs.isEmpty() -> mapOf(
+                        evalMode == "clear_wake" -> mapOf(
+                            // Unambiguous high-confidence wake (>0.88) skips Pass-2 vision pull completely!
                             "p_need_react" to yn(0.97f),
                             "p_danger" to yn(0.01f),
-                            "p_memorize" to yn(0.05f),
-                            "p_sensitive" to yn(0.01f),
-                            "p_need_cloud" to yn(0.02f),
-                            "p_need_vision" to yn(0.75f),
+                            "p_need_think" to yn(0.10f),
+                            "p_need_ambient_ctx" to yn(0.05f),
                         )
-                        evalMode == "active_cmd" && imageJpegs.isNotEmpty() -> mapOf(
-                            // Simulate Gemma 4 E4B visual token dilution in Pass 2!
-                            "p_need_react" to yn(0.07f),
+                        evalMode == "gray_zone_veto" && imageJpegs.isEmpty() -> mapOf(
+                            // Ambiguous audio (0.62 in [0.20, 0.88]) triggers contemporaneous Pass-2 vision check!
+                            "p_need_react" to yn(0.62f),
+                            "p_danger" to yn(0.02f),
+                            "p_need_think" to yn(0.15f),
+                            "p_need_ambient_ctx" to yn(0.10f),
+                        )
+                        evalMode == "gray_zone_veto" && imageJpegs.isNotEmpty() -> mapOf(
+                            // Vision confirms resident is typing toward laptop -> Pass-2 VETOES false wake!
+                            "p_need_react" to yn(0.08f),
                             "p_danger" to yn(0.01f),
-                            "p_memorize" to yn(0.05f),
-                            "p_sensitive" to yn(0.01f),
-                            "p_need_cloud" to yn(0.02f),
-                            "people_count" to FastQaAnswer("1", 0.9f, mapOf("0" to 0.05f, "1" to 0.90f)),
-                            "p_sleeping" to yn(0.02f),
-                            "p_ok_to_voice_interrupt" to yn(0.05f),
                         )
                         else -> mapOf(
-                            // Benign background chatter with noisy p_need_vision=0.73 -> MUST NOT pull camera!
+                            // Benign background chatter (<0.20) MUST NOT pull camera!
                             "p_need_react" to yn(0.04f),
                             "p_danger" to yn(0.01f),
-                            "p_memorize" to yn(0.05f),
-                            "p_sensitive" to yn(0.01f),
-                            "p_need_cloud" to yn(0.01f),
-                            "p_need_vision" to yn(0.73f),
+                            "p_need_think" to yn(0.02f),
+                            "p_need_ambient_ctx" to yn(0.03f),
                         )
                     }
-                    return FastQaEvaluationResult(ok = true, cacheEpochId = passImageCounts.size.toLong(), kvRollbackOk = true, answers = ans)
+                    return FastQaEvaluationResult(
+                        ok = true,
+                        cacheEpochId = passImageCounts.size.toLong(),
+                        kvRollbackOk = true,
+                        waves = 1,
+                        totalSuffixTokens = 96,
+                        parallelProbesMax = questions.size,
+                        answers = ans,
+                    )
                 }
                 override suspend fun completeFromCached(
                     expectedCacheEpochId: Long,
@@ -687,6 +693,7 @@ class Slice2RoomEarAndAudioAuditTest {
             )
 
             val pcm = ByteArray(16_000) { i -> if (i % 2 == 0) 0 else 5 }
+            // Case 1: Clear high-confidence wake (>0.88) stays 1-pass audio-only even with recent motion frame
             engine.ingestAmbientAudioSegment(
                 roomId = "living_room",
                 sourceId = "android_host_mic",
@@ -695,14 +702,33 @@ class Slice2RoomEarAndAudioAuditTest {
             )
             val activeTrace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 11_100L)
             assertNotNull(activeTrace)
-            assertEquals(listOf(0, 1), passImageCounts, "Pass 1 must stay audio-only (0 images) even with fresh 21-block motion frame; Pass 2 pulls 1 frame on demand!")
+            assertEquals(listOf(0), passImageCounts, "Clear wake (p=0.97 > 0.88) must stay audio-only (0 images) even with fresh motion frame!")
             assertFalse("| VISION |" in passContexts.first(), "Passive/motion VISION text lines must be stripped from audio Pass 1 context!")
-            assertEquals(1, snapshotPulls)
-            assertEquals(DecisionRoute.LOCAL_SHARED_KV, activeTrace.route, "Pass-2 visual dilution MUST NEVER downgrade Pass-1 acoustic pNeedReact=0.97!")
+            assertEquals(0, snapshotPulls)
+            assertEquals(DecisionRoute.LOCAL_SHARED_KV, activeTrace.route)
             assertTrue(activeTrace.vector.pNeedReact >= 0.95f)
-            assertTrue(spoken.isNotEmpty(), "Direct spoken query in busy room (pOkToVoiceInterrupt=0.05, isSleeping=false) MUST NOT be muted!")
+            assertTrue(spoken.isNotEmpty())
 
-            // Case 2: Silent chatter with high p_need_vision must NOT waste a camera pull
+            // Case 2: Gray-zone audio (0.62) pulls 1 contemporaneous frame and VETOES false wake down to 0.08!
+            evalMode = "gray_zone_veto"
+            passImageCounts.clear()
+            spoken.clear()
+            engine.ingestAmbientAudioSegment(
+                roomId = "living_room",
+                sourceId = "android_host_mic",
+                segment = AcousticSegment(pcm, 16_000, 500L, 1200.0, 900.0, 150.0, AcousticTriggerKind.SPEECH_ACTIVITY, 16_000L),
+                nowMs = 16_000L,
+            )
+            val vetoTrace = harness.processFastQaCycle(roomIdHint = "living_room", nowMs = 16_200L)
+            assertNotNull(vetoTrace)
+            assertEquals(listOf(0, 1), passImageCounts, "Gray-zone audio must pull 1 contemporaneous frame in Pass 2!")
+            assertEquals(1, snapshotPulls)
+            assertEquals(DecisionRoute.SILENT_NO_OP, vetoTrace.route, "Pass-2 vision must be allowed to veto gray-zone audio false wake!")
+            assertTrue(vetoTrace.pass2VisionVetoed)
+            assertTrue(vetoTrace.vector.pNeedReact < 0.20f)
+            assertTrue(spoken.isEmpty())
+
+            // Case 3: Silent chatter (<0.20) must NOT waste a camera pull
             evalMode = "silent_chatter"
             passImageCounts.clear()
             engine.ingestAmbientAudioSegment(

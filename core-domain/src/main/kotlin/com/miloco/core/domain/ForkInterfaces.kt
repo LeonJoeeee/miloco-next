@@ -146,12 +146,27 @@ fun classifyActuationRisk(
     }
 }
 
+data class TimestampedCameraFrame(
+    val jpegBytes: ByteArray,
+    val capturedAtMs: Long,
+)
+
 /**
  * 2. CameraSource — Fork seam for CameraX, RTSP/ONVIF, or internal Xiaomi Android MIoT Camera P2P SDK.
  */
 interface CameraSource {
     val sourceName: String
     suspend fun captureSnapshot(cameraId: String): ByteArray?
+
+    /**
+     * Captures a snapshot together with its true capture timestamp (`capturedAtMs`).
+     * Implementations backed by live keyframe buffers MUST override this to expose the real frame age
+     * rather than stamping a 20-second-old keyframe with `nowMs`.
+     */
+    suspend fun captureTimestampedSnapshot(
+        cameraId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): TimestampedCameraFrame? = captureSnapshot(cameraId)?.let { TimestampedCameraFrame(it, nowMs) }
 
     /** Captures a zoomed local crop (`roiRect = [x, y, w, h]` normalized in `0..1`). */
     suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =

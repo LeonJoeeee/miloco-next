@@ -19,6 +19,7 @@ data class FastQaAnswer(
     val topOption: String = "",
     val positiveProb: Float = 0f,
     val probabilities: Map<String, Float> = emptyMap(),
+    val valid: Boolean = true,
 )
 
 @Serializable
@@ -32,14 +33,17 @@ data class FastQaEvaluationResult(
     val prefillMs: Long = 0L,
     val fastQaMs: Long = 0L,
     val parallelProbesMax: Int = 1,
+    val waves: Int = 0,
+    val totalSuffixTokens: Int = 0,
+    val serialFallbackReason: String = "",
     val accelerator: String = "",
     val answers: Map<String, FastQaAnswer> = emptyMap(),
 ) {
     fun positiveProb(questionId: String, default: Float = 0f): Float =
-        answers[questionId]?.positiveProb ?: default
+        answers[questionId]?.takeIf { it.valid }?.positiveProb ?: default
 
     fun topOption(questionId: String, default: String = ""): String =
-        answers[questionId]?.topOption ?: default
+        answers[questionId]?.takeIf { it.valid }?.topOption ?: default
 }
 
 @Serializable
@@ -228,6 +232,41 @@ class UnifiedNativeInferenceEngine(
         }.getOrNull()
     }
 
+    override fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+        thermalStage: ThermalStage,
+    ): FastQaEvaluationResult? {
+        val hasAudio = mediaItems.any { it.type == OrderedMediaItem.AUDIO && it.bytes.size >= 2 }
+        val allowThermal = thermalStage == ThermalStage.NORMAL ||
+            (thermalStage == ThermalStage.THROTTLED && hasAudio)
+        if (!nativeReady || !allowThermal) return null
+        val questionsJson = IsolatedInferenceProtocol.json.encodeToString(
+            ListSerializer(FastQaQuestionSpec.serializer()),
+            questions,
+        )
+        val types = if (mediaItems.isEmpty()) null else IntArray(mediaItems.size) { mediaItems[it].type }
+        val labels = if (mediaItems.isEmpty()) null else Array(mediaItems.size) { mediaItems[it].label }
+        val payloads = if (mediaItems.isEmpty()) null else Array(mediaItems.size) { mediaItems[it].bytes }
+        val raw = runCatching {
+            nativeEvaluateFastQaOrderedJson(
+                systemPrompt = systemPrompt,
+                contextText = contextText,
+                mediaTypes = types,
+                mediaLabels = labels,
+                mediaPayloads = payloads,
+                questionsJson = questionsJson,
+                throttled = thermalStage == ThermalStage.THROTTLED,
+            )
+        }.getOrNull() ?: return null
+        refreshProfileSnapshot()
+        return runCatching {
+            IsolatedInferenceProtocol.json.decodeFromString(FastQaEvaluationResult.serializer(), raw)
+        }.getOrNull()
+    }
+
     override fun completeFromCached(
         expectedCacheEpochId: Long,
         continuationPrompt: String,
@@ -399,6 +438,16 @@ class UnifiedNativeInferenceEngine(
         contextText: String,
         imageJpegs: Array<ByteArray>?,
         audioPcm16k: ByteArray?,
+        questionsJson: String,
+        throttled: Boolean,
+    ): String
+
+    private external fun nativeEvaluateFastQaOrderedJson(
+        systemPrompt: String,
+        contextText: String,
+        mediaTypes: IntArray?,
+        mediaLabels: Array<String>?,
+        mediaPayloads: Array<ByteArray>?,
         questionsJson: String,
         throttled: Boolean,
     ): String

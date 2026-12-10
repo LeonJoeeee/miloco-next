@@ -318,16 +318,31 @@ class AndroidCameraHub(
         jpeg.takeIf { generation == pipeline.currentCameraGeneration(cameraId) && availableCamera(cameraId) != null }
     }
 
-    override suspend fun captureSnapshot(cameraId: String): ByteArray? {
+    override suspend fun captureSnapshot(cameraId: String): ByteArray? =
+        captureTimestampedSnapshot(cameraId)?.jpegBytes
+
+    override suspend fun captureTimestampedSnapshot(
+        cameraId: String,
+        nowMs: Long,
+    ): com.miloco.core.domain.TimestampedCameraFrame? {
         val generation = pipeline.currentCameraGeneration(cameraId)
         if (availableCamera(cameraId) == null) return null
 
         val url = cameraSnapshotUrls[cameraId]
         val fresh = url?.let { fetchHttpSnapshot(cameraId, it) }
+        val freshAtMs = System.currentTimeMillis()
+        if (fresh != null) {
+            if (generation != pipeline.currentCameraGeneration(cameraId) || availableCamera(cameraId) == null) return null
+            return com.miloco.core.domain.TimestampedCameraFrame(fresh, freshAtMs)
+        }
         val latest = pipeline.ringBuffer.latestForCamera(cameraId) ?: return null
-        val ageMs = System.currentTimeMillis() - latest.mediaRef.capturedAtMs
+        val ageMs = freshAtMs - latest.mediaRef.capturedAtMs
         if (generation != pipeline.currentCameraGeneration(cameraId) || availableCamera(cameraId) == null) return null
-        return fresh ?: latest.jpegBytes.takeIf { ageMs in 0L..MAX_RING_BUFFER_FRESHNESS_MS }
+        return if (ageMs in 0L..MAX_RING_BUFFER_FRESHNESS_MS) {
+            com.miloco.core.domain.TimestampedCameraFrame(latest.jpegBytes, latest.mediaRef.capturedAtMs)
+        } else {
+            null
+        }
     }
 
     override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =

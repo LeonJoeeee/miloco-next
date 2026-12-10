@@ -1624,15 +1624,21 @@ object HostRuntime {
             )
             val createdHybridCameraSource = object : com.miloco.core.domain.CameraSource {
                 override val sourceName: String = "android-hybrid-miss-and-local-camera"
-                override suspend fun captureSnapshot(cameraId: String): ByteArray? {
+                override suspend fun captureSnapshot(cameraId: String): ByteArray? =
+                    captureTimestampedSnapshot(cameraId)?.jpegBytes
+
+                override suspend fun captureTimestampedSnapshot(
+                    cameraId: String,
+                    nowMs: Long,
+                ): com.miloco.core.domain.TimestampedCameraFrame? {
                     if (!createdCameraHub.listRegisteredSnapshotUrls()[cameraId].isNullOrBlank()) {
-                        createdCameraHub.captureSnapshot(cameraId)?.let { return it }
+                        createdCameraHub.captureTimestampedSnapshot(cameraId, nowMs)?.let { return it }
                     }
                     val spec = createdEngine.latestTopologySnapshot().cameras.firstOrNull { it.id == cameraId }
                     if (spec != null && createdMiotCameraHub.isMiotCameraSpec(spec)) {
-                        createdMiotCameraHub.captureSnapshot(cameraId)?.let { return it }
+                        createdMiotCameraHub.captureTimestampedSnapshot(cameraId, nowMs)?.let { return it }
                     }
-                    return createdCameraHub.captureSnapshot(cameraId)
+                    return createdCameraHub.captureTimestampedSnapshot(cameraId, nowMs)
                 }
 
                 override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? {

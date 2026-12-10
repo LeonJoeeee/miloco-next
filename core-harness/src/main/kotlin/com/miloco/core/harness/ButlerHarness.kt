@@ -1432,6 +1432,7 @@ class ButlerHarness(
             else -> ButlerInputChannel.BACKGROUND_WAKE.name
         }
 
+        val roomLiveStateText = buildCompactRoomLiveStateForFastQa(world, roomId)
         val camSource = cameraSource
         var pulledCamSpec: CameraSpec? = null
         var pulledCamGen: Long? = null
@@ -1444,12 +1445,14 @@ class ButlerHarness(
                 imageJpegs = roomImages,
                 memberReferences = memberRefs,
                 audioPcm16k = bundle.latestAudioPcm16Le,
+                audioCapturedAtMs = bundle.latestAudioCapturedAtMs,
                 audioAlreadyNormalized = bundle.latestAudioNormalized,
                 hasPhysicalHardAlarm = bundle.hasPhysicalHardAlarm,
                 roomHasAuthorizedCamera = roomHasCamera,
                 inFollowUpWindow = inFollowUp,
                 activeFollowUpPrompt = activeFollowUp?.spokenText,
                 activeFollowUpExpectsReply = activeFollowUp?.expectsReply == true,
+                roomLiveStateText = roomLiveStateText,
                 isDirectUser = false,
             ),
             egressPolicy = if (llmBackend.isLocalOnDevice) {
@@ -1458,7 +1461,7 @@ class ButlerHarness(
                 world.egressPolicy
             },
             cloudSupportsAudio = !llmBackend.isLocalOnDevice && llmBackend.supportsAudio,
-            onDemandFramePuller = if (roomHasCamera && camSource != null) {
+            onDemandTimestampedFramePuller = if (roomHasCamera && camSource != null) {
                 { rId ->
                     val cam = world.topology.cameras.firstOrNull {
                         it.enabled && (rId == null || it.primaryRoom == rId) && !engine.isCameraShutterClosed(it.id)
@@ -1467,12 +1470,14 @@ class ButlerHarness(
                     } ?: roomCameras.firstOrNull()
                     cam?.let { c ->
                         val genBefore = keyframeDiskCache?.currentCameraGeneration(c.id)
-                        val bytes = runCatching { camSource.captureSnapshot(c.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
-                        if (bytes != null) {
+                        val frame = runCatching { camSource.captureTimestampedSnapshot(c.id, nowMs) }
+                            .getOrNull()
+                            ?.takeIf { it.jpegBytes.isNotEmpty() }
+                        if (frame != null) {
                             pulledCamSpec = c
                             pulledCamGen = genBefore
                         }
-                        bytes
+                        frame
                     }
                 }
             } else {
@@ -1485,7 +1490,7 @@ class ButlerHarness(
                 cameraId = pulledCamSpec!!.id,
                 cameraName = pulledCamSpec!!.name,
                 jpegBytes = outcome.pulledOnDemandFrame,
-                capturedAtMs = nowMs,
+                capturedAtMs = outcome.pulledOnDemandFrameCapturedAtMs ?: nowMs,
                 cameraGenerationBefore = pulledCamGen,
             )
         } else {
@@ -2219,7 +2224,7 @@ class ButlerHarness(
             val prev = cur.roomSituations[roomId] ?: com.miloco.core.domain.RoomSituation(roomId = roomId, roomName = roomName)
             val occ = when (vec.peopleCountLabel) {
                 "0" -> "ABSENT"
-                "1", "2", "3+" -> "PRESENT"
+                "1", "2", "3+", "多" -> "PRESENT"
                 else -> prev.occupancyState
             }
             val updatedRoom = prev.copy(
@@ -5944,6 +5949,61 @@ class ButlerHarness(
         private const val CONFIRMED_DIRECT_WAKE_THRESHOLD = 0.75f
         private val jsonParser = Json { ignoreUnknownKeys = true }
         private val READ_ONLY_TOOL_NAMES = setOf("inspect_camera", "query_world_state", "recall_memory", "get_weather", "search_public_info")
+
+        /**
+         * Builds a compact ~30-60 token same-room live device/climate line for FastQA so the gate sees
+         * active TV playback, lights, AC, and temperature without re-prefilling whole-home snapshots.
+         */
+        internal fun buildCompactRoomLiveStateForFastQa(world: WorldSummaryView, roomId: String): String {
+            val room = world.rooms.firstOrNull { it.roomId == roomId } ?: return ""
+            val roomLabel = world.topology.roomName(roomId)
+            val parts = ArrayList<String>()
+            for (d in room.devices.sortedBy { it.id }) {
+                if (!d.online) continue
+                val p = d.properties
+                when (d.category) {
+                    DeviceCategory.CLIMATE_SENSOR -> {
+                        val t = p["temperature"]?.jsonPrimitive?.contentOrNull
+                        val h = p["humidity"]?.jsonPrimitive?.contentOrNull
+                        val bits = listOfNotNull(t?.let { "${it}°C" }, h?.let { "湿度${it}%" })
+                        if (bits.isNotEmpty()) parts.add(bits.joinToString(" "))
+                    }
+                    DeviceCategory.TELEVISION, DeviceCategory.SPEAKER -> {
+                        val on = p["on"]?.jsonPrimitive?.booleanOrNullCompat()
+                        val vol = p["volume"]?.jsonPrimitive?.contentOrNull
+                        if (on == true) {
+                            parts.add("${d.name}=开" + (vol?.let { "(音量$it)" }.orEmpty()))
+                        }
+                    }
+                    DeviceCategory.LIGHT,
+                    DeviceCategory.AIR_CONDITIONER,
+                    DeviceCategory.CURTAIN,
+                    DeviceCategory.KITCHEN_APPLIANCE,
+                    DeviceCategory.POWER_PLUG,
+                    -> {
+                        val on = p["on"]?.jsonPrimitive?.booleanOrNullCompat()
+                        if (on != null) {
+                            val extra = if (on && d.category == DeviceCategory.AIR_CONDITIONER) {
+                                p["target_temp"]?.jsonPrimitive?.contentOrNull?.let { "${it}°C" }.orEmpty()
+                            } else ""
+                            parts.add("${d.name}=${if (on) "开$extra" else "关"}")
+                        }
+                    }
+                    DeviceCategory.SMOKE_DETECTOR,
+                    DeviceCategory.GAS_DETECTOR,
+                    DeviceCategory.WATER_LEAK_DETECTOR,
+                    -> {
+                        val alarm = p["alarm"]?.jsonPrimitive?.booleanOrNullCompat()
+                            ?: p["triggered"]?.jsonPrimitive?.booleanOrNullCompat()
+                            ?: p["leak"]?.jsonPrimitive?.booleanOrNullCompat()
+                        if (alarm == true) parts.add("${d.name}=告警")
+                    }
+                    else -> Unit
+                }
+            }
+            if (parts.isEmpty()) return ""
+            return "${roomLabel}此刻设备状态：${parts.take(6).joinToString("｜")}"
+        }
 
         private fun isExplicitIgnoredText(text: String): Boolean {
             val clean = text.trim().trim('。', '.', '！', '!', ' ', '\n', '\r')

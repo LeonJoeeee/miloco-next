@@ -96,9 +96,17 @@ class SliceCMemoryAndDreamingTest {
                 val engine = MilocoEngine.createWithMock(store)
                 val router = FastQaDecisionRouter(StubFastQaExecutor(routineProbabilities(0.06f, 0.01f, 0.94f), raw))
                 val harness = ButlerHarness(engine, backend { error("Unexpected chat inference") }, fastQaRouter = router)
-                val segment = AcousticSegment(ByteArray(32_000) { 7 }, 16_000, 1_000L, 1800.0, 900.0, 200.0,
-                    AcousticTriggerKind.SPEECH_ACTIVITY, now)
-                engine.ingestAmbientAudioSegment("study", "test_host_mic", segment, nowMs = now)
+                // Non-audio observation triggers p_memorize -> SILENT_MEMORIZE in single-wave FastQA.
+                engine.ingestEvent(
+                    com.miloco.core.domain.PerceptEventInput(
+                        eventTimeMs = now,
+                        roomId = "study",
+                        modality = com.miloco.core.domain.Modality.VISION,
+                        salience = com.miloco.core.domain.Salience.URGENT,
+                        source = "cam_study",
+                        summary = "书房桌上新增保温杯与露营清单",
+                    ),
+                )
                 val t = now + 500
                 val trace = assertNotNull(harness.processFastQaCycle(nowMs = t))
                 assertEquals(DecisionRoute.SILENT_MEMORIZE, trace.route)

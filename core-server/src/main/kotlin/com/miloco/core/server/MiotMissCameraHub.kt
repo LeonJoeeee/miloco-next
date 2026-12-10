@@ -237,12 +237,18 @@ class MiotMissCameraHub(
     }
 
     override suspend fun captureSnapshot(cameraId: String): ByteArray? =
+        captureInternal(cameraId, roiRect = null)?.jpegBytes
+
+    override suspend fun captureTimestampedSnapshot(
+        cameraId: String,
+        nowMs: Long,
+    ): com.miloco.core.domain.TimestampedCameraFrame? =
         captureInternal(cameraId, roiRect = null)
 
     override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
-        captureInternal(cameraId, roiRect = roiRect)
+        captureInternal(cameraId, roiRect = roiRect)?.jpegBytes
 
-    private suspend fun captureInternal(cameraId: String, roiRect: List<Float>?): ByteArray? {
+    private suspend fun captureInternal(cameraId: String, roiRect: List<Float>?): com.miloco.core.domain.TimestampedCameraFrame? {
         val generation = engine.currentPerceptionGeneration()
         if (engine.isPerceptionPaused() || engine.isCameraShutterClosed(cameraId)) return null
         val initialSpec = engine.worldSummary().topology.cameras.firstOrNull { it.id == cameraId } ?: return null
@@ -280,7 +286,9 @@ class MiotMissCameraHub(
                 cached.keyframeTsMs == ready.capturedAtMs &&
                 (now - cached.decodedAtMs) < 1_500L
             ) {
-                return cached.bytes.takeIf { canUseFrame() }
+                return cached.bytes.takeIf { canUseFrame() }?.let {
+                    com.miloco.core.domain.TimestampedCameraFrame(it, ready.capturedAtMs)
+                }
             }
         }
 
@@ -293,7 +301,7 @@ class MiotMissCameraHub(
             if (roiRect == null) {
                 decodedSnapshotCache[cameraId] = CachedJpeg(ready.capturedAtMs, System.currentTimeMillis(), jpg)
             }
-            jpg
+            com.miloco.core.domain.TimestampedCameraFrame(jpg, ready.capturedAtMs)
         }
     }
 

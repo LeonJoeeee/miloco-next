@@ -582,6 +582,7 @@ enum class IsolatedOpKind {
     RELOAD_MODELS,
     EVALUATE_JEV_GATE,
     EVALUATE_FAST_QA,
+    EVALUATE_FAST_QA_ORDERED,
     COMPLETE_FROM_CACHED_CONTEXT,
     TRANSCRIBE_OFFLINE_PCM16K,
     COMPLETE_LOCAL_CHAT,
@@ -590,16 +591,21 @@ enum class IsolatedOpKind {
 }
 
 /** Types are shared with the native mtmd bridge. Bytes for audio are mono PCM16LE at 16 kHz. */
-data class OrderedMediaItem(val type: Int, val bytes: ByteArray, val sha256: String) {
+data class OrderedMediaItem(
+    val type: Int,
+    val bytes: ByteArray,
+    val sha256: String,
+    val label: String = "",
+) {
     companion object {
         const val IMAGE = 0
         const val AUDIO = 1
 
-        fun fromBytes(type: Int, bytes: ByteArray): OrderedMediaItem {
+        fun fromBytes(type: Int, bytes: ByteArray, label: String = ""): OrderedMediaItem {
             require(type == IMAGE || type == AUDIO)
             require(bytes.isNotEmpty() && (type != AUDIO || bytes.size % 2 == 0))
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-            return OrderedMediaItem(type, bytes, digest.joinToString("") { "%02x".format(it) })
+            return OrderedMediaItem(type, bytes, digest.joinToString("") { "%02x".format(it) }, label = label)
         }
     }
 }
@@ -611,7 +617,7 @@ data class FormattedOrderedMultimodalPrompt(
 )
 
 @Serializable
-data class IsolatedMediaItem(val type: Int, val bytesBase64: String, val sha256: String)
+data class IsolatedMediaItem(val type: Int, val bytesBase64: String, val sha256: String, val label: String = "")
 
 @Serializable
 data class IsolatedInferenceRequest(
@@ -702,6 +708,17 @@ interface NativeInferenceEngineHook : Closeable {
         questions: List<FastQaQuestionSpec>,
         thermalStage: ThermalStage = ThermalStage.NORMAL,
     ): FastQaEvaluationResult? = null
+    fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+        thermalStage: ThermalStage = ThermalStage.NORMAL,
+    ): FastQaEvaluationResult? {
+        val imgs = mediaItems.filter { it.type == OrderedMediaItem.IMAGE }.map { it.bytes }
+        val aud = mediaItems.lastOrNull { it.type == OrderedMediaItem.AUDIO }?.bytes
+        return evaluateFastQa(systemPrompt, contextText, imgs, aud, questions, thermalStage)
+    }
     fun completeFromCached(
         expectedCacheEpochId: Long,
         continuationPrompt: String,
@@ -822,6 +839,46 @@ class InferenceWorkerDispatcher(
                 )
             }
 
+            IsolatedOpKind.EVALUATE_FAST_QA_ORDERED -> {
+                val decodedItems = req.mediaItems.mapNotNull { item ->
+                    val bytes = runCatching { Base64.getDecoder().decode(item.bytesBase64) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    OrderedMediaItem(item.type, bytes, item.sha256, label = item.label)
+                }
+                val hasAudio = decodedItems.any { it.type == OrderedMediaItem.AUDIO && it.bytes.size >= 2 }
+                val allowThermal = req.thermalStage == ThermalStage.NORMAL ||
+                    (req.thermalStage == ThermalStage.THROTTLED && hasAudio)
+                val res = if (allowThermal) {
+                    nativeHook?.evaluateFastQaOrdered(
+                        systemPrompt = req.systemPrompt.orEmpty(),
+                        contextText = req.contextText.orEmpty(),
+                        mediaItems = decodedItems,
+                        questions = req.fastQaQuestions,
+                        thermalStage = req.thermalStage,
+                    )
+                } else {
+                    null
+                }
+                if (res != null && res.ok) {
+                    IsolatedInferenceResponse(
+                        ok = true,
+                        workerTag = workerTag,
+                        fastQaResult = res,
+                        verifiedPackIds = verifiedIds,
+                        hardwareProfile = nativeHook?.hardwareProfile(),
+                    )
+                } else {
+                    IsolatedInferenceResponse(
+                        ok = false,
+                        workerTag = workerTag,
+                        errorCode = res?.error ?: "FAST_QA_UNAVAILABLE",
+                        errorMessage = res?.error ?: "本地多模态有序 FastQA 推理未就绪",
+                        fastQaResult = res,
+                        verifiedPackIds = verifiedIds,
+                        hardwareProfile = nativeHook?.hardwareProfile(),
+                    )
+                }
+            }
             IsolatedOpKind.EVALUATE_FAST_QA -> {
                 val decodedImages = req.imageJpegsBase64.mapNotNull { b64 ->
                     runCatching { Base64.getDecoder().decode(b64) }.getOrNull()?.takeIf { it.isNotEmpty() }
@@ -1231,6 +1288,29 @@ class SupervisorIsolatedInferenceClient(
                 contextText = contextText,
                 imageJpegsBase64 = imageJpegs.map { encoder.encodeToString(it) },
                 pcm16LeBase64 = audioPcm16k?.takeIf { it.size >= 2 }?.let { encoder.encodeToString(it) },
+                fastQaQuestions = questions,
+                thermalStage = thermalStageProvider(),
+            ),
+        )
+        return resp?.fastQaResult
+    }
+
+    suspend fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+    ): FastQaEvaluationResult? {
+        val encoder = Base64.getEncoder()
+        val resp = callWorkerWithAutoHeal(
+            IsolatedInferenceRequest(
+                authToken = ipcAuthToken,
+                op = IsolatedOpKind.EVALUATE_FAST_QA_ORDERED,
+                systemPrompt = systemPrompt,
+                contextText = contextText,
+                mediaItems = mediaItems.map { item ->
+                    IsolatedMediaItem(item.type, encoder.encodeToString(item.bytes), item.sha256, label = item.label)
+                },
                 fastQaQuestions = questions,
                 thermalStage = thermalStageProvider(),
             ),

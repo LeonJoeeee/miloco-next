@@ -76,7 +76,17 @@ class KernelContractTest {
                 continuation = note,
             )
             val harness = harness(fastQa = fastQa)
-            ingestAudio()
+            // Non-audio observation carries p_memorize in single-wave FastQA (ambient audio delegates to continuous ambient log).
+            engine.ingestEvent(
+                PerceptEventInput(
+                    eventTimeMs = NOW,
+                    roomId = "study",
+                    modality = Modality.VISION,
+                    salience = Salience.URGENT,
+                    source = "cam_study",
+                    summary = "书房桌上放着行李箱与登机牌",
+                ),
+            )
 
             val trace = assertNotNull(harness.processFastQaCycle(nowMs = NOW + 500L))
 
@@ -290,7 +300,7 @@ class KernelContractTest {
         assertTrue(SemanticWatchEvaluator.matchesPositiveKeyword("书房画面中有人坐在书桌前。", "人"))
         assertTrue(SemanticWatchEvaluator.matchesPositiveKeyword("没有开灯但有人坐在书桌前。", "人"))
 
-        // People-count queries must trigger on-demand vision probe in FastQA audio questions
+        // Single-wave Chinese audio FastQA keeps only compact high-value probes (no bloated p_need_vision / p_memorize / p_sensitive).
         val audioQs = FastQaDecisionRouter.buildQuestions(
             hasImages = false,
             hasAudio = true,
@@ -298,9 +308,13 @@ class KernelContractTest {
             inFollowUpWindow = false,
             memberRefs = emptyList(),
             isDirectUser = false,
+            allowCloudProbe = true,
         )
-        val pNeedVisionQ = audioQs.first { it.id == "p_need_vision" }.prompt
-        assertTrue("几个人" in pNeedVisionQ && "谁在场" in pNeedVisionQ, "p_need_vision must cover people-count queries: $pNeedVisionQ")
+        assertEquals(
+            listOf("p_need_react", "p_danger", "p_need_think", "p_need_ambient_ctx", "p_need_cloud"),
+            audioQs.map { it.id },
+        )
+        assertTrue(audioQs.all { q -> q.options.all { opt -> opt in q.prompt } }, "Every probe option must match its prompt wording: $audioQs")
     }
 
     @Test

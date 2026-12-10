@@ -60,6 +60,20 @@ class AndroidNativeInferenceEngine(
         thermalStage = thermalStage,
     )
 
+    override fun evaluateFastQaOrdered(
+        systemPrompt: String,
+        contextText: String,
+        mediaItems: List<com.miloco.core.inference.OrderedMediaItem>,
+        questions: List<FastQaQuestionSpec>,
+        thermalStage: ThermalStage,
+    ): FastQaEvaluationResult? = delegate.evaluateFastQaOrdered(
+        systemPrompt = systemPrompt,
+        contextText = contextText,
+        mediaItems = mediaItems,
+        questions = questions,
+        thermalStage = thermalStage,
+    )
+
     override fun completeFromCached(
         expectedCacheEpochId: Long,
         continuationPrompt: String,

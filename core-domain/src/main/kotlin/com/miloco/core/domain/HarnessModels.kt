@@ -226,6 +226,7 @@ data class DecisionVector(
     val pNeedVision: Float? = null,
     val pContinuation: Float? = null,
     val pNeedThink: Float? = null,
+    val pNeedAmbientCtx: Float? = null,
     val physicalHardAlarm: Boolean = false,
 ) {
     val voiceInterruptAllowed: Boolean
@@ -249,6 +250,11 @@ data class DecisionTrace(
     val prefillMs: Long = 0L,
     val fastQaMs: Long = 0L,
     val decodeMs: Long = 0L,
+    val waves: Int = 0,
+    val totalSuffixTokens: Int = 0,
+    val parallelProbesMax: Int = 1,
+    val serialFallbackReason: String = "",
+    val pass2VisionVetoed: Boolean = false,
     val usedMtp: Boolean = false,
     val mtpDrafted: Int = 0,
     val mtpAccepted: Int = 0,

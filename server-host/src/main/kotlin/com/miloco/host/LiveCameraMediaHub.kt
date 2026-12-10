@@ -92,6 +92,12 @@ class LiveCameraMediaHub(
     override suspend fun captureSnapshot(cameraId: String): ByteArray? =
         sharedHub.captureSnapshot(cameraId)
 
+    override suspend fun captureTimestampedSnapshot(
+        cameraId: String,
+        nowMs: Long,
+    ): com.miloco.core.domain.TimestampedCameraFrame? =
+        sharedHub.captureTimestampedSnapshot(cameraId, nowMs)
+
     override suspend fun captureRoiSnapshot(cameraId: String, roiRect: List<Float>): ByteArray? =
         sharedHub.captureRoiSnapshot(cameraId, roiRect)
 
