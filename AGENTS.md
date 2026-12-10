@@ -21,10 +21,15 @@
 ./gradlew :server-host:installDist    # 构建 Linux/macOS/Windows 无头服务端（默认端口 18300）
 ./scripts/build-native-inference.sh   # 交叉编译 Android arm64-v8a + Linux x86_64 原生 JNI（需本机 CMake + Android NDK；自动编 CUDA，MILOCO_DISABLE_CUDA=1 仅编 CPU）
 
-# RTX 3090 100 题本地端到端实测（务必指定空闲 GPU；当前跟踪的套件仍在去泄题演进中）
-CUDA_VISIBLE_DEVICES=1 ./gradlew :core-harness:test --rerun-tasks \
+# 100 题本地端到端实测（须提供外部 WAV/JPEG 夹具目录与本地 Gemma 4 模型目录）
+JAVA_TOOL_OPTIONS="-Dmiloco.test.model.dir=<MODEL_DIR>" \
+  ./scripts/run-e2e100-workers.sh <FIXTURE_DIR> <REPORT_DIR> 0:4 0:4 1:3 1:3
+
+# 单卡运行示例
+CUDA_VISIBLE_DEVICES=0 ./gradlew :core-harness:test --rerun-tasks \
   --tests "com.miloco.core.harness.Household100SampleE2eTest.runAll100EverydayHouseholdSamplesEndToEnd" \
-  -Dmiloco.e2e100.enabled=true
+  -Dmiloco.e2e100.enabled=true -Dmiloco.e2e100.mode=optimized \
+  -Dmiloco.test.model.dir=<MODEL_DIR> -Dmiloco.e2e100.fixtures=<FIXTURE_DIR>
 ```
 
 ## Gotchas
