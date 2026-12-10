@@ -3519,7 +3519,8 @@ static bool measure_ordered_prompt(JNIEnv * env, jobjectArray payloads, const st
 }
 
 static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & prompt, jobjectArray payloads,
-                                            std::vector<OrderedMedia> & media, jint pin_bytes, bool throttled) {
+                                            std::vector<OrderedMedia> & media, jint pin_bytes, bool throttled,
+                                            jint requested_max_tokens) {
     llama_memory_t mem = llama_get_memory(g_state.ctx);
     if (!mem || prompt.empty() || prompt.size() > INT32_MAX - 16) return nullptr;
     if (pin_bytes < -1) pin_bytes = 0;
@@ -3536,12 +3537,20 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
     const llama_pos match0 = g_state.seq0_is_chat ? ordered_common_prefix(segments, g_state.active_seq0_segments) : 0;
     const llama_pos match1 = ordered_common_prefix(segments, g_state.pinned_prefix_segments);
     const int max_ctx = static_cast<int>(llama_n_ctx(g_state.ctx));
-    const int max_gen = max_ctx >= 16384 ? 1280 : 512;
-    if (!measure_ordered_prompt(env, payloads, marker, media, segments, max_ctx - max_gen - 16)) {
-        LOGW("LocalChatMMOrdered rejected: media preprocessing or prompt budget (n_ctx=%d max_gen=%d)", max_ctx, max_gen);
+    const int default_max_gen = max_ctx >= 16384 ? 1280 : 512;
+    const int upper_max_gen = max_ctx >= 16384 ? 4096 : 1024;
+    const int desired_max_gen = (requested_max_tokens > 0)
+        ? std::max(16, std::min(upper_max_gen, static_cast<int>(requested_max_tokens)))
+        : default_max_gen;
+    // Never shrink usable prompt capacity below the legacy 512-token reserve when callers request
+    // larger maxTokens on smaller (e.g. 8K) contexts; clamp effective decode budget to remaining room!
+    const int min_decode_reserve = std::min(desired_max_gen, 512);
+    if (!measure_ordered_prompt(env, payloads, marker, media, segments, max_ctx - min_decode_reserve - 16)) {
+        LOGW("LocalChatMMOrdered rejected: media preprocessing or prompt budget (n_ctx=%d reserve=%d)", max_ctx, min_decode_reserve);
         return nullptr;
     }
     const llama_pos prompt_pos = chat_end_pos(segments);
+    const int max_gen = std::min(desired_max_gen, std::max(16, max_ctx - static_cast<int>(prompt_pos) - 16));
     const llama_pos pin_pos = pin_segments ? segments[pin_segments - 1].end_pos : 0;
     const bool think = g_state.is_gemma4_model && prompt.find("<|think|>") < 64;
     const bool room_for_both = static_cast<int64_t>(prompt_pos) + old_pin + max_gen + 64 < max_ctx;
@@ -3694,7 +3703,7 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocalMultimodalOrdered(
     JNIEnv * env, jobject, jstring jFormattedPrompt, jobjectArray jMediaPayloads, jintArray jMediaTypes,
-    jobjectArray jMediaHashes, jint jPinPrefixUtf8Bytes, jboolean jThrottled
+    jobjectArray jMediaHashes, jint jPinPrefixUtf8Bytes, jboolean jThrottled, jint jMaxTokens
 ) {
     std::lock_guard<std::mutex> lock(g_state.mu);
     if (!g_state.model || !g_state.ctx || !jFormattedPrompt) return nullptr;
@@ -3703,7 +3712,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocalM
         if (env->ExceptionCheck()) return nullptr;
         std::vector<OrderedMedia> media;
         if (!read_ordered_media(env, jMediaPayloads, jMediaTypes, jMediaHashes, media)) return nullptr;
-        return complete_ordered_chat_locked(env, prompt, jMediaPayloads, media, jPinPrefixUtf8Bytes, jThrottled == JNI_TRUE);
+        return complete_ordered_chat_locked(env, prompt, jMediaPayloads, media, jPinPrefixUtf8Bytes, jThrottled == JNI_TRUE, jMaxTokens);
     } catch (...) {
         // An allocation may have failed between a native KV mutation and updating its metadata.
         clear_all_kv_locked();

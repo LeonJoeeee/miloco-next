@@ -365,6 +365,7 @@ class UnifiedNativeInferenceEngine(
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage,
+        maxTokens: Int,
     ): String? {
         if (!nativeReady || prompt.isBlank() || thermalStage == ThermalStage.CRITICAL) return null
         val out = try {
@@ -375,6 +376,7 @@ class UnifiedNativeInferenceEngine(
                 mediaItems.map { it.sha256 }.toTypedArray(),
                 pinPrefixUtf8Bytes,
                 thermalStage == ThermalStage.THROTTLED,
+                maxTokens,
             )
         } catch (_: UnsatisfiedLinkError) {
             // A host may still have the older JNI library installed.
@@ -487,6 +489,7 @@ class UnifiedNativeInferenceEngine(
         hashes: Array<String>?,
         pinPrefixUtf8Bytes: Int,
         throttled: Boolean,
+        maxTokens: Int,
     ): String?
 
     private external fun nativeClearChatKvCache()
@@ -753,7 +756,7 @@ class UnifiedLocalChatBackend(
         )
         val formattedPrompt = formatted.prompt
         val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            formatted.complete(engine, curThermal)
+            formatted.complete(engine, curThermal, request.maxTokens)
         } ?: throw java.io.IOException("Local native completion failed")
         val isPostToolStep = request.messages.lastOrNull()?.role == com.miloco.core.domain.ChatRole.TOOL
         if (raw.isBlank() && !isPostToolStep) {

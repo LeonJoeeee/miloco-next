@@ -193,7 +193,7 @@ class DirectFastQaExecutor(
             )
         }.getOrNull() ?: return@withContext null
         val prompt = formatted.prompt
-        val raw = formatted.complete(engine, stage) ?: return@withContext null
+        val raw = formatted.complete(engine, stage, request.maxTokens) ?: return@withContext null
         val hwAfter = engine.hardwareProfile()
         val think = SupervisorIsolatedInferenceClient.extractThinkBlock(raw)
         val (cleaned, tools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(raw)

@@ -77,7 +77,7 @@ class Slice1PromptAndFewShotTest {
             assertTrue(examples.all { it.isFewShot })
             assertTrue(prompt.messages.drop(staticAnchorStart).none { it.isFewShot })
             val users = examples.indices.filter { examples[it].role == ChatRole.USER }
-            assertEquals(16, users.size)
+            assertEquals(19, users.size)
             assertEquals(0, users.first())
             val groups = users.zip(users.drop(1) + examples.size) { start, end -> examples.subList(start, end) }
             val schemas = ButlerHarness.FULL_BUTLER_TOOLS.associateBy { it.name }
@@ -131,6 +131,14 @@ class Slice1PromptAndFewShotTest {
             assertEquals(listOf("control_device", "manage_semantic_watch"), toolNames[13])
             assertEquals(listOf("control_device", "finish_turn"), toolNames[14])
             assertEquals(listOf("inspect_camera", "notify_owner", "pin_directive"), toolNames[15])
+            assertEquals(listOf("finish_turn"), toolNames[16])
+            assertEquals(listOf("finish_turn"), toolNames[17])
+            assertEquals(listOf("finish_turn"), toolNames[18])
+            for (idx in 16..18) {
+                val args = Json.parseToJsonElement(groups[idx][1].toolCalls.single().argumentsJson).jsonObject
+                assertEquals(JsonPrimitive("IGNORED"), args["decision"])
+                assertEquals("", groups[idx].last().content)
+            }
             val ambient = assemble(world, MemberRole.MEMBER, ButlerInputChannel.AMBIENT_AUDIO, history = emptyList())
             assertEquals(prompt.messages.take(briefingIndex), ambient.messages.take(briefingIndex))
             assertEquals(prompt.systemPrefixHash, ambient.systemPrefixHash)
@@ -239,7 +247,7 @@ class Slice1PromptAndFewShotTest {
             val request = ChatCompletionRequest(assembled.messages, ButlerHarness.FULL_BUTLER_TOOLS, reasoningEffort = "low")
             for (context in listOf(32_768, 131_072)) {
                 val rendered = SupervisorIsolatedInferenceClient.formatGemma4PromptWithTools(request, context)
-                assertEquals(16, Regex(Regex.escape(marker)).findAll(rendered).count())
+                assertEquals(19, Regex(Regex.escape(marker)).findAll(rendered).count())
                 assertEquals(calls.map { it.name }, Regex("""<\|tool_call>call:(\w+)\{[^\n]*?\}<tool_call\|>""")
                     .findAll(rendered).map { it.groupValues[1] }.toList())
                 assertEquals(calls.size, Regex("""<\|tool_response>response:""").findAll(rendered).count())

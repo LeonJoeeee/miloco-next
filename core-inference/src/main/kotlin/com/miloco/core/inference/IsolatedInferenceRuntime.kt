@@ -743,6 +743,7 @@ interface NativeInferenceEngineHook : Closeable {
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage = ThermalStage.NORMAL,
+        maxTokens: Int = 0,
     ): String? = null
 
     fun clearChatKvCache() = Unit
@@ -1007,7 +1008,7 @@ class InferenceWorkerDispatcher(
                 }
                 val reply = if (req.thermalStage != ThermalStage.CRITICAL) {
                     nativeHook?.completeLocalMultimodalOrdered(
-                        req.chatUserPrompt.orEmpty(), items, req.pinPrefixUtf8Bytes, req.thermalStage,
+                        req.chatUserPrompt.orEmpty(), items, req.pinPrefixUtf8Bytes, req.thermalStage, req.maxTokens,
                     )
                 } else null
                 IsolatedInferenceResponse(
@@ -1364,13 +1365,15 @@ class SupervisorIsolatedInferenceClient(
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage = thermalStageProvider(),
+        maxTokens: Int = 0,
     ): String? = requestOrderedCompletion(
-        FormattedOrderedMultimodalPrompt(prompt, mediaItems, pinPrefixUtf8Bytes), thermalStage,
+        FormattedOrderedMultimodalPrompt(prompt, mediaItems, pinPrefixUtf8Bytes), thermalStage, maxTokens,
     ).localChatReply
 
     private suspend fun requestOrderedCompletion(
         ordered: FormattedOrderedMultimodalPrompt,
         thermalStage: ThermalStage,
+        maxTokens: Int = 0,
     ): IsolatedInferenceResponse {
         val encoder = Base64.getEncoder()
         val response = callWorkerWithAutoHeal(
@@ -1382,6 +1385,7 @@ class SupervisorIsolatedInferenceClient(
                     IsolatedMediaItem(item.type, encoder.encodeToString(item.bytes), item.sha256)
                 },
                 pinPrefixUtf8Bytes = ordered.pinPrefixUtf8Bytes,
+                maxTokens = maxTokens,
                 thermalStage = thermalStage,
             ),
         )
@@ -1437,11 +1441,12 @@ class SupervisorIsolatedInferenceClient(
         )
         val formattedPrompt = formatted.prompt
         val ordered = formatted.ordered
-        val resp = if (ordered != null) requestOrderedCompletion(ordered, curThermal) else callWorkerWithAutoHeal(
+        val resp = if (ordered != null) requestOrderedCompletion(ordered, curThermal, request.maxTokens) else callWorkerWithAutoHeal(
             IsolatedInferenceRequest(
                 authToken = ipcAuthToken,
                 op = IsolatedOpKind.COMPLETE_LOCAL_CHAT,
                 chatUserPrompt = formattedPrompt,
+                maxTokens = request.maxTokens,
                 thermalStage = curThermal,
             ),
         )
@@ -1609,9 +1614,13 @@ class SupervisorIsolatedInferenceClient(
             val audioPcm16k: ByteArray? = null,
             val ordered: FormattedOrderedMultimodalPrompt? = null,
         ) {
-            fun complete(engine: NativeInferenceEngineHook, stage: ThermalStage): String? =
+            fun complete(
+                engine: NativeInferenceEngineHook,
+                stage: ThermalStage,
+                maxTokens: Int = 0,
+            ): String? =
                 when {
-                    ordered != null -> engine.completeLocalMultimodalOrdered(prompt, ordered.mediaItems, ordered.pinPrefixUtf8Bytes, stage)
+                    ordered != null -> engine.completeLocalMultimodalOrdered(prompt, ordered.mediaItems, ordered.pinPrefixUtf8Bytes, stage, maxTokens)
                     imageJpegs.isNotEmpty() || audioPcm16k != null -> engine.completeLocalMultimodal(prompt, imageJpegs, audioPcm16k, stage)
                     else -> engine.completeLocal(prompt, stage)
                 }
@@ -2016,12 +2025,18 @@ class SupervisorIsolatedInferenceClient(
                     "$propName:{type:<|\"|>STRING<|\"|>}"
                 } else {
                     val parts = ArrayList<String>()
-                    if (includeDescriptions) {
+                    val typeElement = obj["type"]
+                    val unionTypes = (typeElement as? JsonArray)
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull?.uppercase() }
+                        ?.takeIf { it.isNotEmpty() }
+                    val rawType = unionTypes?.joinToString("|")
+                        ?: typeElement?.jsonPrimitive?.contentOrNull?.uppercase()
+                        ?: "STRING"
+                    if (includeDescriptions || unionTypes != null) {
                         obj["description"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { desc ->
                             parts.add("description:<|\"|>$desc<|\"|>")
                         }
                     }
-                    val rawType = obj["type"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "STRING"
                     if (rawType == "STRING") {
                         (obj["enum"] as? JsonArray)?.let { arr ->
                             parts.add("enum:${formatGemma4Value(arr, escapeKeys = true)}")

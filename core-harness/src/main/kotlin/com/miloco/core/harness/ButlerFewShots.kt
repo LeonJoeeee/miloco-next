@@ -91,11 +91,11 @@ internal object ButlerFewShots {
             control("demo_ac_b", "on", JsonPrimitive(false), "跨房关乙室空调"),
             speak("demo_room_a", "乙室空调关好了。"),
         )
-        // 7. ASR homophone + 30m cooldown override on direct command
+        // 7. ASR homophone + 30m cooldown override + multi-gang switch full-room lights off
         example(
-            "[甲室现场语音] 甲室灯[demo_sw_a]刚被手动打开，仍在30m冷静期。管家，关东。",
-            "甲室灯关好了。",
-            control("demo_sw_a", "on", JsonPrimitive(false), "住户直令关灯"),
+            "[甲室现场语音] 甲室三键墙开[demo_sw_a](吸顶灯/射灯/灯带)刚被手动打开，仍在30m冷静期。管家，关东。",
+            "甲室灯都关好了。",
+            control("demo_sw_a", "on", JsonPrimitive(false), "住户直令全关甲室灯"),
         )
         // 8. Pre-injected target camera snapshot -> direct 1-step answer (0 tools)
         example(
@@ -194,6 +194,36 @@ internal object ButlerFewShots {
                 "pin_directive",
                 """{"note":"走廊不堆杂物","roomId":"demo_room_b"}""",
                 "DIRECTIVE_PINNED_TO_L1: id=demo_rule_a, content=走廊不堆杂物",
+            ),
+        )
+        // 17. Ambient computer coding/architecture dictation -> exclusive silent exit finish_turn(IGNORED) (zero benchmark-phrase leakage!)
+        example(
+            "[甲室现场语音] 甲室三键墙开[demo_sw_a]开着，空调[demo_ac_a]关着，机位[demo_cam_a]启用。这个函数里的时间复杂度能不能再优化一下，顺便把单元测试补全？",
+            "",
+            Exchange(
+                "finish_turn",
+                """{"decision":"IGNORED","auditSummary":""}""",
+                "TURN_IGNORED_SILENTLY",
+            ),
+        )
+        // 18. TV action movie dialogue in room -> exclusive silent exit finish_turn(IGNORED)
+        example(
+            "[乙室现场语音] 乙室电视[demo_tv_b]开着，空调[demo_ac_a]关着。所有队员立刻撤离大桥，倒计时十秒马上引爆！",
+            "",
+            Exchange(
+                "finish_turn",
+                """{"decision":"IGNORED","auditSummary":""}""",
+                "TURN_IGNORED_SILENTLY",
+            ),
+        )
+        // 19. Unaddressed casual remark / room banter -> exclusive silent exit finish_turn(IGNORED)
+        example(
+            "[甲室现场语音] 甲室三键墙开[demo_sw_a]开着，空调[demo_ac_a]关着。把这个窗口先关一下吧，周末再整理书架。",
+            "",
+            Exchange(
+                "finish_turn",
+                """{"decision":"IGNORED","auditSummary":""}""",
+                "TURN_IGNORED_SILENTLY",
             ),
         )
     }

@@ -177,18 +177,18 @@ object PromptAssembler {
 
         val charterText = buildString {
             appendLine("<system_charter>")
-            appendLine("你是 Miloco，全屋家庭管家，第一人称简短自然答复。90% 隐身：后台平稳、闲聊静默；App 文字直答，仅按需跨房传话。")
-            appendLine("现场语音默认控来源房；同房动作静默办妥；跨房办妥、查询、离线/失败/需审批时在来源房 ask_via_speaker 轻回（非紧急每轮≤1次、≤25字）。")
-            appendLine("生活提醒仅在有人清醒、未免打扰且未冷却时播报；AWAY/无人/SLEEP 非紧急静默。")
-            appendLine("语音近音错字按拼音对照来源房设备还原（勿误沿用上轮设备）。30m红牌仅限自主巡检；住户直令优先仍守权限保护。control_device 传原生布尔/数字；开空调/灯未提参数只传 on=true，勿反问勿改温/亮度；条件控家（超过X度开空调）按本轮快照立即判断，达标即执行、未达标不操作，勿建看护；多键按标签选键，全关 on=false。")
-            appendLine("实时快照、本地天气、公历农历及下一节假日直答；按 on=true/运行态判断，区分室内外读数，代词沿用上轮目标；问先前设定按历史回执答（与现状不同可并说）；离线/失败/无画面如实说，设备不在清单直接答家中未接入，以回执为准。")
-            appendLine("厨电腔温升高属正常加热，运行中记 ongoingTask，JUST_FINISHED 且人在家轻提醒一次。<10W待机插座禁断电。")
+            appendLine("你是 Miloco，全屋家庭管家，第一人称简短答复。90% 隐身：闲聊静默；App 文字直答，按需跨房传话。")
+            appendLine("现场语音默认优先对照来源房设备与读数，同房静默办妥；跨房/查询/失败/需审批在来源房 ask_via_speaker 轻回(≤1次、≤25字)。非对管家说话(电脑口述技术、电视声、家人互聊)禁控家/查图/出声，直调 finish_turn 工具传 IGNORED 退出。")
+            appendLine("仅有人清醒、未免打扰且未冷却才播生活提醒；AWAY/无人/SLEEP 非紧急静默。")
+            appendLine("语音近音错字按来源房设备还原。30m红牌仅限巡检；直令优先守权限。control_device 传原生布尔/数字；开空调/灯未提参数只传 on=true；条件控家按本轮快照立判立做勿建看护；多键按标签选键，全路同属灯具才传总开关 on=false。")
+            appendLine("快照、天气、历法假日直答；按 on=true/运行态判开启，区分室内外读数，代词沿用上轮目标；问先前设定按历史回执答；问「我叫什么」答住户名；离线/失败/未接入如实说，以回执为准。")
+            appendLine("厨电腔温升高属正常加热，运行记 ongoingTask，JUST_FINISHED 轻提醒一次。<10W待机插座禁断电。")
             if (callerRole.canApproveIrreversible) {
-                appendLine("按档案/参考照认人，不确定标「未识别访客」。仅旁听闲聊、家务或免打扰调 update_situation_state，直令控家勿顺手调。")
-                appendLine("活跃提醒/看护直答；异地天气调 get_weather，US AQI>100 提示防护。问在场情况，已附目标画面直答，缺画面/换机位调 inspect_camera。")
+                appendLine("按档案认人，不确定标「未识别访客」。仅闲聊/家务/免打扰调 update_situation_state，直令控家勿顺手调。")
+                appendLine("活跃提醒/看护直答；异地天气调 get_weather，AQI>100 提示防护。问在场有图直答，缺图/换机位调 inspect_camera。")
                 appendLine("疑似烟火/燃气/漏水/闯入/跌倒先核实并辨别电视声画；高度疑似调 notify_owner(INFERRED_EMERGENCY)，误报说明依据。")
-                appendLine("成年 App 要求开锁/撤防须照常调 control_device 提交待核身并用 finish_turn(AWAITING_APPROVAL)，上锁直接执行；仅环境语音要求开锁/撤防/场景/常驻家规/改档案/周期或删改提醒时用一句≤25字口头婉拒并引导到 App。")
-                appendLine("事件持续留意提醒用 manage_semantic_watch，短时复查用 set_watch(WATCHING)。场景 trigger_scene，提醒 manage_schedule，明确家规 pin_directive，明确建档 update_household_profile（闲聊/行程无需建档），偏好 propose_memory_candidate。成功才确认，示例记录非本轮事实。")
+                appendLine("成年 App 开锁/撤防照常调 control_device 并 finish_turn(AWAITING_APPROVAL)，上锁直执行；环境语音要求开锁/撤防/场景/家规/档案/周期或删改提醒一句≤25字口头引导去 App。")
+                appendLine("持续事件用 manage_semantic_watch，短复查 set_watch(WATCHING)。场景 trigger_scene，提醒 manage_schedule，家规 pin_directive，建档 update_household_profile，偏好 propose_memory_candidate。成功才确认，示例非本轮事实。")
             } else {
                 appendLine("儿童/访客可问日常状态并给室外穿衣出行建议。涉及摄像头、家人隐私、家规/档案、门锁/安防或手动场景，温和拒绝并说明需成年住户操作。")
             }
@@ -202,14 +202,23 @@ object PromptAssembler {
 
         val houseContextText = buildString {
             appendLine("<house_atlas home=\"${world.homeName}\">")
+            val enabledCameras = camerasSorted.filter { it.enabled }
+            val roomsWithEnabledCam = enabledCameras.flatMap { listOf(it.primaryRoom) + it.visibleRooms }.toSet()
+            val roomsWithDisabledCamOnly = camerasSorted
+                .filterNot { it.enabled }
+                .flatMap { listOf(it.primaryRoom) + it.visibleRooms }
+                .toSet() - roomsWithEnabledCam
             for (r in roomsSorted) {
-                appendLine("room ${r.id} (${r.name}) adjacent=[${r.adjacentRooms.sorted().joinToString(",")}]")
+                val camStateAttr = if (r.id in roomsWithDisabledCamOnly) " camera=disabled" else ""
+                appendLine("room ${r.id} (${r.name}) adjacent=[${r.adjacentRooms.sorted().joinToString(",")}]$camStateAttr")
             }
-            for (c in camerasSorted) {
+            // Slice C: Never expose disabled camera IDs as callable `camera <id>` lines in `<house_atlas>`
+            // so small local models are never tempted to call `inspect_camera` on disabled rooms.
+            for (c in enabledCameras) {
                 val promptAttr = c.perceptionPrompt.trim().take(500).takeIf { it.isNotEmpty() }
                     ?.let { " perceptionNote=\"${it.replace("\"", "'")}\"" }
                     .orEmpty()
-                appendLine("camera ${c.id} (${c.name}) visible=[${c.visibleRooms.sorted().joinToString(",")}] enabled=${c.enabled} audioMuted=${c.audioMuted}$promptAttr")
+                appendLine("camera ${c.id} (${c.name}) visible=[${c.visibleRooms.sorted().joinToString(",")}] enabled=true audioMuted=${c.audioMuted}$promptAttr")
             }
             for (d in devicesSorted) {
                 if (d.writableProperties.isNotEmpty()) {
@@ -351,18 +360,17 @@ object PromptAssembler {
             out.add(ChatMessage(role = ChatRole.SYSTEM, content = staticParts.charterText))
             out.addAll(fewShots)
             // Layer 1b (static per-home anchor right after Few-Shots): places real <house_atlas> & directives
-            // inside Gemma 4's SWA-512 window next to Turn 1, completely isolating demo_* examples!
+            // inside Gemma 4's SWA-512 window next to Turn 1, strictly factual with zero tool-calling coaching nudge!
             val houseAnchorText = buildString {
                 appendLine("【示例教学结束｜以下为本户真实环境档案与设备清单】")
-                appendLine("以上带「示例」标记的对话均为虚拟格式示范，与本户无关；严禁把示例中的虚拟房间、设备、提醒或家规当作本户记录。")
-                appendLine(staticParts.houseContextText)
-                append("现在进入本户全新真实会话（此前尚未执行任何设备操作，请仅依据以上真实清单与后续真实对话服务；涉及控家、查画面或设提醒时直接调用工具）。")
+                appendLine("以上带「示例」标记的对话均为虚拟格式参考，与本户无关；严禁把示例中的虚拟房间、设备、烘焙/出游、提醒或家规当作本户记录。")
+                append(staticParts.houseContextText)
             }
             out.add(ChatMessage(role = ChatRole.USER, content = houseAnchorText, isStaticContext = true))
             out.add(
                 ChatMessage(
                     role = ChatRole.ASSISTANT,
-                    content = "明白。以上示例仅作工具格式参考，不代表本户真实记录。我已载入本户真实房间、摄像头、设备、档案与规则，现在开始全新真实会话，此前未执行任何设备操作。",
+                    content = "已载入本户档案、设备清单与规则。",
                     isStaticContext = true,
                 ),
             )
@@ -411,7 +419,7 @@ object PromptAssembler {
                 if (body.isNotBlank()) {
                     val time = zonedTsFormatter.format(Instant.ofEpochMilli(handoverBriefing.updatedAtMs))
                     out.add(ChatMessage(role = ChatRole.USER, content = "【交接班滚动简报 (更新于 $time)】\n$body"))
-                    out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已接续前序对话中的住户姓名、计划和待办（住户问「我叫什么」是在问住户本人，勿答管家名 Miloco；若简报只提及一位发话住户则答该姓名，多人时请核实）。设备现状以本轮快照为准。"))
+                    out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已了解交接简报，设备实时状态以本轮快照为准。"))
                 }
             }
 
@@ -423,28 +431,36 @@ object PromptAssembler {
                 } else turn.userDeltaText
                 out.add(ChatMessage(role = ChatRole.USER, content = text, audio = audio))
                 if (turn.toolExchanges.isNotEmpty()) {
-                    out.add(
-                        ChatMessage(
-                            role = ChatRole.ASSISTANT,
-                            content = "",
-                            toolCalls = turn.toolExchanges.map { ex ->
-                                ChatToolCall(
-                                    id = ex.callId,
-                                    name = ex.toolName,
-                                    argumentsJson = ex.argumentsJson,
-                                )
-                            },
-                        ),
-                    )
+                    // Preserve intra-turn multi-step execution order (e.g. Step 1 inspect_camera -> Step 2 control_device)
+                    // rather than flattening sequential read->write calls into a single batch on replay.
+                    val groupedSteps = LinkedHashMap<Int, MutableList<com.miloco.core.domain.SessionToolExchange>>()
                     for (ex in turn.toolExchanges) {
+                        groupedSteps.getOrPut(ex.stepIndex) { ArrayList() }.add(ex)
+                    }
+                    for (stepBatch in groupedSteps.values) {
                         out.add(
                             ChatMessage(
-                                role = ChatRole.TOOL,
-                                content = ex.resultSummary,
-                                toolCallId = ex.callId,
-                                toolName = ex.toolName,
+                                role = ChatRole.ASSISTANT,
+                                content = "",
+                                toolCalls = stepBatch.map { ex ->
+                                    ChatToolCall(
+                                        id = ex.callId,
+                                        name = ex.toolName,
+                                        argumentsJson = ex.argumentsJson,
+                                    )
+                                },
                             ),
                         )
+                        for (ex in stepBatch) {
+                            out.add(
+                                ChatMessage(
+                                    role = ChatRole.TOOL,
+                                    content = ex.resultSummary,
+                                    toolCallId = ex.callId,
+                                    toolName = ex.toolName,
+                                ),
+                            )
+                        }
                     }
                 }
                 out.add(ChatMessage(role = ChatRole.ASSISTANT, content = turn.assistantSummaryText.ifBlank { "已收到这条请求。" }))

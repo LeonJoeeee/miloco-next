@@ -2164,6 +2164,7 @@ class ButlerHarness(
                     args["auditSummary"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
                         explicitFinishSummary = it
                     }
+                    break
                 }
             }
         }
@@ -2615,7 +2616,7 @@ class ButlerHarness(
                 }.orEmpty()
                 when {
                     audioAttachment != null && canAttachAudioDirectlyToLlm && isPlaceholderAmbientString ->
-                        "【${roomLabel}麦克风刚录到的环境语音】$followUpNote\n请先听清这段语音是否在对管家说话：如果是在对电脑语音输入、技术讨论、打电话、看电视或家人彼此闲聊而非叫管家，请立刻调用 finish_turn(decision=\"IGNORED\") 静默退出，不要调用其他工具也不要回复；如果是对管家提问或下达操作要求，再按需处理并简短回复。"
+                        "【${roomLabel}麦克风刚录到的环境语音】$followUpNote\n请先听辨原声：若非对管家说话（如对电脑口述代码/技术讨论、打电话、看电视或家人互聊），立即调 finish_turn 工具传 IGNORED 静默退出，勿调其他工具勿回复；确认是对管家说话时再按来源房（${roomLabel}）处理并简短回复。"
                     audioAttachment == null || !canAttachAudioDirectlyToLlm -> {
                         val spokenText = turnAudio?.transcriptHint?.takeIf { it.isNotBlank() } ?: rawDirectText
                         if (spokenText.isBlank()) null
@@ -2994,15 +2995,18 @@ class ButlerHarness(
             else -> FULL_BUTLER_TOOLS
         }
         val finalizerTools = if (callerRole.canApproveIrreversible) FINALIZER_ONLY_TOOLS else LIMITED_ROLE_FINALIZER_TOOLS
-        fun buildTurnContextBreakdown(attachedRefs: List<MediaRef>): com.miloco.core.domain.TurnContextBreakdown {
-            val mediaManifest = buildList {
+        var lastDispatchedRoles: List<String> = emptyList()
+        var lastDispatchedMediaManifest: List<String> = emptyList()
+        fun buildTurnContextBreakdown(
+            attachedRefs: List<MediaRef>,
+            terminalDecision: String = "",
+        ): com.miloco.core.domain.TurnContextBreakdown {
+            val fallbackManifest = buildList {
                 attachedRefs.forEach { ref ->
                     add("image:${ref.cameraId}/${ref.frameId}")
                 }
-                if (audioAttachment != null) {
-                    add("audio:${audioAttachment.format}(${audioAttachment.durationMs}ms)")
-                }
             }
+            val effectiveManifest = lastDispatchedMediaManifest.ifEmpty { fallbackManifest }
             val totalChars = assembled.messages.sumOf { message ->
                 message.content.length + message.toolCalls.sumOf { it.name.length + it.argumentsJson.length }
             }
@@ -3013,7 +3017,7 @@ class ButlerHarness(
                 historyTurnCount = assembled.historyTurnCount,
                 historyPreview = assembled.historyPreview.take(4_000),
                 currentTurnDelta = assembled.currentTurnUserDelta.take(6_000),
-                attachedMediaRefs = mediaManifest,
+                attachedMediaRefs = effectiveManifest,
                 callerRole = callerRole.name,
                 inputChannel = inputChannel.name,
                 thinkingEnabled = if (isLocalBackend) {
@@ -3024,6 +3028,9 @@ class ButlerHarness(
                 reasoningEffort = effectiveReasoningEffort,
                 kvPrefixHash = assembled.systemPrefixHash,
                 estimatedPromptChars = totalChars,
+                finalMessageRoles = lastDispatchedRoles,
+                mediaManifest = effectiveManifest,
+                terminalDecision = terminalDecision,
             )
         }
 
@@ -3114,16 +3121,37 @@ class ButlerHarness(
                 val sendAudio = !engine.isPerceptionPaused() && volatileAudioCache.currentGeneration() == sessionAudioGeneration &&
                     llmBackend.supportsAudio && (llmBackend.isLocalOnDevice || stepPolicy.canSendAudioAsr)
                 val stepNow = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
-                return ChatCompletionRequest(
-                    messages = messages.map { m ->
-                        val audio = m.audio ?: return@map m
-                        val historical = historicalAudioTurns[audio]
-                        val ref = historical?.audioRefId ?: turnAudio?.refId
-                        if (sendAudio && (ref == null || volatileAudioCache.hasAudio(ref, stepNow))) m else {
-                            val hint = if (historical != null) historical.audioTranscriptHint else turnAudio?.transcriptHint
-                            m.copy(audio = null, content = m.content + "\n" + (hint ?: "【现场语音当前不可用】"))
+                val sanitizedMessages = messages.map { m ->
+                    val audio = m.audio ?: return@map m
+                    val historical = historicalAudioTurns[audio]
+                    val ref = historical?.audioRefId ?: turnAudio?.refId
+                    if (sendAudio && (ref == null || volatileAudioCache.hasAudio(ref, stepNow))) m else {
+                        val hint = if (historical != null) historical.audioTranscriptHint else turnAudio?.transcriptHint
+                        m.copy(audio = null, content = m.content + "\n" + (hint ?: "【现场语音当前不可用】"))
+                    }
+                }
+                lastDispatchedRoles = sanitizedMessages.map { msg ->
+                    buildString {
+                        append(msg.role.name)
+                        if (msg.isFewShot) append(":fewshot")
+                        if (msg.isStaticContext) append(":static")
+                        if (msg.toolCalls.isNotEmpty()) append(":calls(${msg.toolCalls.joinToString(",") { it.name }})")
+                        if (msg.images.isNotEmpty()) append(":img(${msg.images.size})")
+                        if (msg.audio != null) append(":aud")
+                    }
+                }
+                lastDispatchedMediaManifest = buildList {
+                    for (m in sanitizedMessages) {
+                        for (img in m.images) {
+                            add("image:${img.cameraId}/${img.frameId}")
                         }
-                    },
+                        m.audio?.let { aud ->
+                            add("audio:${aud.format}(${aud.durationMs}ms)")
+                        }
+                    }
+                }
+                return ChatCompletionRequest(
+                    messages = sanitizedMessages,
                     tools = stepTools,
                     reasoningEffort = effort,
                     maxTokens = tokenLimit,
@@ -3546,16 +3574,28 @@ class ButlerHarness(
                 }
             }
 
+            val batchHasCameraInspect = readOnlyCalls.any { it.name == "inspect_camera" }
             for (tc in serialCalls) {
                 revokedVoiceEpisode()?.let { return it }
+                if (turnLoopState.explicitFinish != null) {
+                    resultsByCallId[tc.id] = tc.name to "SKIPPED_AFTER_FINISH_TURN: 本轮已通过 finish_turn 终结，后续串行工具未执行"
+                    durationByCallId[tc.id] = 1L
+                    continue
+                }
                 if (tc.id in rejectedIgnoredCallIds) {
                     resultsByCallId[tc.id] = tc.name to "IGNORED_REJECTED_SIDE_EFFECT_PRESENT: 同批或前序存在已提交动作，禁止以 IGNORED 静默收尾"
                     durationByCallId[tc.id] = 1L
                     continue
                 }
-                // Prevent premature conclusion before the model actually sees freshly inspected camera frames!
-                if (tc.name == "finish_turn" && (stepFollowUpImages.isNotEmpty() || hadSuccessfulCameraInspect) && !isFinalizerStep) {
-                    resultsByCallId[tc.id] = tc.name to "DEFERRED_FINISH_TURN: 本步刚抓拍摄像头画面，请先基于真实视觉结果在下一步再完成回复"
+                // Slice C read-before-write guardrail: whenever ANY inspect_camera call ran in this step
+                // (regardless of live image, local caption, disabled, offline, or error outcome!), defer ALL
+                // mutating tools (control_device, trigger_scene) and finish_turn until the next step sees the result!
+                if (!isFinalizerStep &&
+                    (batchHasCameraInspect || stepFollowUpImages.isNotEmpty() || hadSuccessfulCameraInspect) &&
+                    tc.name in setOf("control_device", "trigger_scene", "finish_turn")
+                ) {
+                    val deferCode = if (tc.name == "finish_turn") "DEFERRED_FINISH_TURN" else "DEFERRED_UNTIL_CAMERA_RESULT"
+                    resultsByCallId[tc.id] = tc.name to "$deferCode: 本步先执行 inspect_camera，请先核对摄像头返回结果后再决定下一步操作"
                     durationByCallId[tc.id] = 1L
                     continue
                 }
@@ -3750,7 +3790,7 @@ class ButlerHarness(
                     latencyMs = (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(1L),
                     reasoningEffortUsed = resolvedEpisodeEffort(),
                     turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
-                    contextBreakdown = buildTurnContextBreakdown(inspectedEvidenceRefs),
+                    contextBreakdown = buildTurnContextBreakdown(inspectedEvidenceRefs, terminalDecision = "ERROR"),
                     stepTraces = stepTraces.toList(),
                 )
                 runCatching { engine.store.saveEpisode(failedRecord) }
@@ -3889,7 +3929,10 @@ class ButlerHarness(
             evidenceFrameRefs = retainedEvidenceRefs.takeLast(4),
             reasoningEffortUsed = resolvedEpisodeEffort(),
             turnContextPreview = assembled.currentTurnUserDelta.take(4_000),
-            contextBreakdown = buildTurnContextBreakdown(actuallySentMediaRefs),
+            contextBreakdown = buildTurnContextBreakdown(
+                actuallySentMediaRefs,
+                terminalDecision = if (finalState == EpisodeState.WATCHING) TurnDecision.WATCHING.name else finalDecision.name,
+            ),
             stepTraces = stepTraces.toList(),
             decisionTrace = effectiveDecisionTrace,
         )
@@ -3919,6 +3962,7 @@ class ButlerHarness(
                             toolName = tc.toolName,
                             argumentsJson = validArgs,
                             resultSummary = tc.resultText.trim().take(220),
+                            stepIndex = st.stepIndex,
                         ),
                     )
                 }
@@ -3995,9 +4039,9 @@ class ButlerHarness(
                         val knownIds = allCams.filter { it.enabled }.joinToString("、") { "${it.name}[${it.id}]" }
                         ReadOnlyToolOutput("CAMERA_UNAVAILABLE: 相机 '$rawCamId' 不存在（当前已接入机位：${knownIds.ifEmpty { "无" }}）")
                     } else if (!camCfg.enabled) {
-                        ReadOnlyToolOutput("CAMERA_DISABLED($camId): 相机「${camCfg.name}」尚未勾选接入实时画面，请告知住户可在「我的 → 摄像头接入」中勾选启用该机位，切勿猜测画面")
+                        ReadOnlyToolOutput("CAMERA_DISABLED($camId): 相机「${camCfg.name}」未启用实时画面（无权抓取）")
                     } else if (engine.isCameraShutterClosed(camId)) {
-                        ReadOnlyToolOutput("CAMERA_SHUTTER_SLEEP($camId): 相机「${camCfg.name}」当前处于物理遮蔽/镜头休眠关闭状态，请勿猜测画面")
+                        ReadOnlyToolOutput("CAMERA_SHUTTER_SLEEP($camId): 相机「${camCfg.name}」当前处于物理遮蔽/镜头休眠关闭状态")
                     } else {
                         // A cache clear during capture invalidates the in-flight frame.
                         val cameraGenerationBefore = keyframeDiskCache?.currentCameraGeneration(camId)
@@ -4251,6 +4295,11 @@ class ButlerHarness(
             "PUBLIC_INFO_EMPTY:",
             "NOTIFY_FAILED:",
             "AMBIGUOUS_DEVICE:",
+            "REJECTED_UNBACKED_CLAIM",
+            "IGNORED_REJECTED_",
+            "DEFERRED_UNTIL_CAMERA_RESULT",
+            "DEFERRED_FINISH_TURN",
+            "SKIPPED_AFTER_FINISH_TURN",
             "SKIPPED",
         )
         return failPrefixes.none { resultText.startsWith(it) }
@@ -6007,12 +6056,18 @@ class ButlerHarness(
 
         private fun isExplicitIgnoredText(text: String): Boolean {
             val clean = text.trim().trim('。', '.', '！', '!', ' ', '\n', '\r')
-            return clean.isNotEmpty() && (
-                clean.equals("IGNORED", ignoreCase = true) ||
-                    clean == "忽略" ||
-                    clean == "静默忽略" ||
-                    clean == "已忽略"
-                )
+            if (clean.isEmpty()) return false
+            if (clean.equals("IGNORED", ignoreCase = true) ||
+                clean == "忽略" ||
+                clean == "静默忽略" ||
+                clean == "已忽略"
+            ) {
+                return true
+            }
+            // Also recognize when a small local model emits raw-text `finish_turn(decision="IGNORED")`
+            // instead of wrapping it in `<|tool_call>...</tool_call|>`!
+            return Regex("""^finish_turn\s*\([^)]*decision\s*[:=]\s*["']?IGNORED["']?[^)]*\)$""", RegexOption.IGNORE_CASE)
+                .matches(clean)
         }
 
         fun parseOptionalExpiryIsoOrEpoch(expiresAt: String?, nowMs: Long = System.currentTimeMillis()): Long? {
@@ -6363,7 +6418,15 @@ class ButlerHarness(
                             put(
                                 "value",
                                 buildJsonObject {
-                                    put("description", "目标值（boolean/number/string）")
+                                    put(
+                                        "type",
+                                        buildJsonArray {
+                                            add(JsonPrimitive("boolean"))
+                                            add(JsonPrimitive("number"))
+                                            add(JsonPrimitive("string"))
+                                        },
+                                    )
+                                    put("description", "目标值（原生 boolean/number/string）")
                                 },
                             )
                             put("reason", stringProp("简短原因"))

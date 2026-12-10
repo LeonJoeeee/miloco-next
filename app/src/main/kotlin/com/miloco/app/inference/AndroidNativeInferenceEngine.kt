@@ -111,7 +111,8 @@ class AndroidNativeInferenceEngine(
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage,
-    ): String? = delegate.completeLocalMultimodalOrdered(prompt, mediaItems, pinPrefixUtf8Bytes, thermalStage)
+        maxTokens: Int,
+    ): String? = delegate.completeLocalMultimodalOrdered(prompt, mediaItems, pinPrefixUtf8Bytes, thermalStage, maxTokens)
 
     override fun clearChatKvCache() = delegate.clearChatKvCache()
 

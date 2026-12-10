@@ -638,6 +638,9 @@ data class TurnContextBreakdown(
     val reasoningEffort: String = "medium",
     val kvPrefixHash: String = "",
     val estimatedPromptChars: Int = 0,
+    val finalMessageRoles: List<String> = emptyList(),
+    val mediaManifest: List<String> = emptyList(),
+    val terminalDecision: String = "",
 )
 
 @Serializable
@@ -729,6 +732,7 @@ data class SessionToolExchange(
     val toolName: String,
     val argumentsJson: String,
     val resultSummary: String,
+    val stepIndex: Int = 0,
 )
 
 @Serializable
