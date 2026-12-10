@@ -233,4 +233,64 @@ class AdaptiveAcousticGateAndBatchingTest {
             store.close()
         }
     }
+
+    @Test
+    fun capturesQuietPhoneMicSpeechAndNormalizesDespiteSilenceAndTransientClick() {
+        // 1. Cold-start capture: ONLY 200ms of quiet Android floor (~21 RMS) before soft 155 RMS speech
+        val coldGate = AdaptiveAcousticGate()
+        val shortQuiet = synthPcm16k(durationMs = 200, amplitude = 30, freqHz = 110.0)
+        val softSpeech = synthPcm16k(durationMs = 900, amplitude = 220, freqHz = 340.0)
+        val tailSilence = synthPcm16k(durationMs = 900, amplitude = 30, freqHz = 110.0)
+        val coldSegs = coldGate.feedPcm16k(shortQuiet + softSpeech + tailSilence, nowMs = 1_000L)
+        assertEquals(1, coldSegs.size, "First quiet utterance after 200ms mic startup must be captured")
+        assertTrue(coldSegs[0].audioNormalized, "Gate-emitted segment must mark audioNormalized=true")
+        assertTrue(
+            AdaptiveAcousticGate.computeRms(coldSegs[0].pcm16LeBytes.copyOfRange(200 * 32, 320 * 32)) >= 1_800.0,
+            "Opening 120ms of cold-start wake speech must survive unclipped and normalized",
+        )
+
+        // 2. Calibrated quiet study floor (<35 RMS) + full 800ms pre-roll preserves opening wake syllable
+        val gate = AdaptiveAcousticGate()
+        val quietRoom = synthPcm16k(durationMs = 2_400, amplitude = 30, freqHz = 110.0)
+        assertTrue(gate.feedPcm16k(quietRoom, nowMs = 1_000L).isEmpty())
+        assertTrue(gate.meterSnapshot().noiseFloorRms < 35.0, "Expected low floor <35, got ${gate.meterSnapshot().noiseFloorRms}")
+        val segs = gate.feedPcm16k(softSpeech + tailSilence, nowMs = 4_000L)
+        assertEquals(1, segs.size, "Soft desk-distance speech must trigger gate on quiet phone mic")
+        assertEquals(AcousticTriggerKind.SPEECH_ACTIVITY, segs[0].triggerKind)
+        assertTrue(segs[0].durationMs >= 2_400L, "Expected 800ms pre-roll + 900ms speech + 700ms hangover >= 2400ms, got ${segs[0].durationMs}")
+        val preRollRegion = segs[0].pcm16LeBytes.copyOfRange(0, 600 * 32)
+        val openingWakeRegion = segs[0].pcm16LeBytes.copyOfRange(800 * 32, 920 * 32)
+        assertTrue(AdaptiveAcousticGate.computeRms(preRollRegion) < 900.0, "Pre-roll silence must precede speech onset")
+        assertTrue(
+            AdaptiveAcousticGate.computeRms(openingWakeRegion) >= 1_800.0,
+            "Opening 120ms wake syllable immediately after 800ms pre-roll must survive unclipped, got ${AdaptiveAcousticGate.computeRms(openingWakeRegion)}",
+        )
+
+        // 3. Moderate-floor Linux/browser regression guard: ~159 RMS floor + ~346 RMS speech still triggers (ratio 2.0)
+        val moderateGate = AdaptiveAcousticGate()
+        assertTrue(moderateGate.feedPcm16k(synthPcm16k(durationMs = 4_000, amplitude = 227, freqHz = 110.0), nowMs = 1_000L).isEmpty())
+        val moderateSegs = moderateGate.feedPcm16k(
+            synthPcm16k(durationMs = 900, amplitude = 490, freqHz = 340.0) + synthPcm16k(durationMs = 900, amplitude = 227, freqHz = 110.0),
+            nowMs = 6_000L,
+        )
+        assertEquals(1, moderateSegs.size, "346 RMS speech over 159 RMS floor must not regress")
+
+        // 4. Active-frame normalization boosts quiet speech even with 1.5s silence + a 30ms loud desk tap
+        val quietLead = synthPcm16k(durationMs = 800, amplitude = 28, freqHz = 100.0)
+        val deskTap = synthPcm16k(durationMs = 30, amplitude = 28_000, freqHz = 1_200.0)
+        val quietVoice = synthPcm16k(durationMs = 1_000, amplitude = 180, freqHz = 310.0)
+        val quietTail = synthPcm16k(durationMs = 700, amplitude = 28, freqHz = 100.0)
+        val rawClip = quietLead + deskTap + quietVoice + quietTail
+        val normalized = AdaptiveAcousticGate.normalizePcm16(rawClip)
+        val voiceSliceStart = (830 + 100) * 32
+        val voiceSliceEnd = (830 + 900) * 32
+        val boostedRms = AdaptiveAcousticGate.computeRms(normalized.copyOfRange(voiceSliceStart, voiceSliceEnd))
+        assertTrue(boostedRms >= 1_800.0, "30ms loud desk tap must not starve voice gain, got boostedRms=$boostedRms")
+
+        // 5. Pure room hum (~35 RMS) and quiet-room sharp crash (40ms @ 12000) stay untouched (never boost silence)
+        val pureSilence = synthPcm16k(durationMs = 1_200, amplitude = 50, freqHz = 100.0)
+        assertTrue(AdaptiveAcousticGate.normalizePcm16(pureSilence).contentEquals(pureSilence))
+        val crashOnly = quietLead + synthPcm16k(durationMs = 40, amplitude = 12_000, freqHz = 1_400.0) + quietTail
+        assertTrue(AdaptiveAcousticGate.normalizePcm16(crashOnly).contentEquals(crashOnly))
+    }
 }

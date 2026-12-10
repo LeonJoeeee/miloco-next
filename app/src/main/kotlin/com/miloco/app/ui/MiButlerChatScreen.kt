@@ -98,7 +98,7 @@ private val tracePrettyJson = Json {
 private val chatSlashCommands = listOf(
     listOf("/clear") to "新会话",
     listOf("/compact") to "压缩历史",
-    listOf("/dreaming", "/整理记忆", "/做梦") to "立即触发夜间级 LLM 记忆整理，沉淀长期习惯与画像建议",
+    listOf("/dreaming", "/整理记忆", "/做梦") to "整理记忆",
     listOf("/init") to "家庭建档",
 )
 
@@ -708,9 +708,10 @@ fun MiButlerChatScreen(
                     ) {
                         if (draftInput.isEmpty()) {
                             Text(
-                                text = "向管家发消息（输入 / 可快捷清空或压缩）",
+                                text = "向管家发消息",
                                 fontSize = 16.sp,
                                 lineHeight = 24.sp,
+                                maxLines = 1,
                                 color = MiColors.TextMuted,
                             )
                         }

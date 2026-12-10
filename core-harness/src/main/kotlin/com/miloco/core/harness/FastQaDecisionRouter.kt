@@ -252,6 +252,7 @@ data class FastQaInputBundle(
     /** Optional compressed <=256px reference portraits `(memberId to memberName, jpegBytes)` — max 4 on demand! */
     val memberReferences: List<Triple<String, String, ByteArray>> = emptyList(),
     val audioPcm16k: ByteArray? = null,
+    val audioAlreadyNormalized: Boolean = false,
     val hasPhysicalHardAlarm: Boolean = false,
     val roomHasAuthorizedCamera: Boolean = false,
     val inFollowUpWindow: Boolean = false,
@@ -421,7 +422,7 @@ class FastQaDecisionRouter(
         val boundedRefs = if (canUseVision) input.memberReferences.take(MAX_MEMBER_REFERENCES) else emptyList()
         var currentImages = if (canUseVision) input.imageJpegs else emptyList()
         val effectiveAudio = if (canUseAudio && hasAudio) {
-            AdaptiveAcousticGate.normalizePcm16(input.audioPcm16k!!)
+            if (input.audioAlreadyNormalized) input.audioPcm16k!! else AdaptiveAcousticGate.normalizePcm16(input.audioPcm16k!!)
         } else {
             null
         }

@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.sqrt
+import kotlin.math.tanh
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -25,6 +26,7 @@ data class AcousticSegment(
     val noiseFloorRms: Double,
     val triggerKind: AcousticTriggerKind,
     val capturedAtMs: Long,
+    val audioNormalized: Boolean = false,
 )
 
 @Serializable
@@ -50,14 +52,14 @@ data class AcousticMeterSnapshot(
  * - Integrates with [HostSpeakerEchoGuard] and thermal/privacy cutoff policies.
  */
 class AdaptiveAcousticGate(
-    private val minRmsFloor: Double = 210.0,
+    private val minRmsFloor: Double = 65.0,
     private val speechRatioOverFloor: Double = 2.0,
     private val transientMinRms: Double = 4_200.0,
     private val transientRatioOverFloor: Double = 5.5,
-    private val onsetFrames: Int = 5, // 100ms sustained onset
-    private val preRollFrames: Int = 25, // 500ms pre-roll
+    private val onsetFrames: Int = 4, // 80ms sustained onset (catches crisp Chinese wake syllables at desk distance)
+    private val preRollFrames: Int = 40, // 800ms pre-roll (preserves initial "管家" even when onset fires mid-word)
     private val silenceHangoverFrames: Int = 35, // 700ms hangover
-    private val minSustainedActiveFrames: Int = 18, // 360ms (~350ms min duration)
+    private val minSustainedActiveFrames: Int = 14, // 280ms min active speech duration
     private val minTransientActiveFrames: Int = 2, // 40ms sharp impact / glass shatter / alarm burst
     private val maxSegmentFrames: Int = 600, // 12s ceiling
     private val overlapFramesOnCeiling: Int = 25, // 500ms overlap on ceiling split
@@ -70,7 +72,9 @@ class AdaptiveAcousticGate(
     private val pendingOnset = ArrayList<ByteArray>()
     private val segmentFrames = ArrayList<ByteArray>()
 
-    private var noiseFloorRms: Double = minRmsFloor
+    // Start safely above typical 80-90 RMS ambient hum, while rapid downward warmup locks onto ~20 RMS phone mics within ~100ms.
+    private var noiseFloorRms: Double = maxOf(minRmsFloor, 95.0)
+    private var warmupQuietFrames: Int = 0
     private var inSegment: Boolean = false
     private var silenceRun: Int = 0
     private var activeFrameCount: Int = 0
@@ -224,8 +228,15 @@ class AdaptiveAcousticGate(
                     segmentFrames.add(frame)
                     return null
                 }
-                // Adapt floor strictly on quiet non-active frames
-                noiseFloorRms = (noiseFloorRms * 0.96 + rms * 0.04).coerceIn(140.0, 2_500.0)
+                // Adapt floor strictly on quiet non-active frames; descend rapidly during the first 200ms
+                // so quiet Android VOICE_RECOGNITION mics (~20 RMS floor) never drop the very first utterance.
+                val alpha = if (rms < noiseFloorRms) {
+                    if (warmupQuietFrames < 10) 0.45 else 0.08
+                } else {
+                    0.04
+                }
+                if (warmupQuietFrames < 10) warmupQuietFrames += 1
+                noiseFloorRms = (noiseFloorRms * (1.0 - alpha) + rms * alpha).coerceIn(18.0, 2_500.0)
                 if (pendingOnset.isNotEmpty()) {
                     for (ps in pendingOnset) pushPreRoll(ps)
                     pendingOnset.clear()
@@ -305,7 +316,7 @@ class AdaptiveAcousticGate(
         val outSegment = if ((qualifiesSpeech || qualifiesTransient) && !throttleBlocked) {
             val rawOut = ByteArrayOutputStream(segmentFrames.size * frameBytes)
             for (f in segmentFrames) rawOut.write(f)
-            val pcm = rawOut.toByteArray()
+            val pcm = normalizePcm16(rawOut.toByteArray())
             val kind = if (!qualifiesSpeech && qualifiesTransient) {
                 AcousticTriggerKind.TRANSIENT_IMPULSE
             } else {
@@ -322,6 +333,7 @@ class AdaptiveAcousticGate(
                 noiseFloorRms = noiseFloorRms,
                 triggerKind = kind,
                 capturedAtMs = nowMs,
+                audioNormalized = true,
             )
         } else {
             null
@@ -428,34 +440,65 @@ class AdaptiveAcousticGate(
         }
 
         /**
-         * Gentle peak-safe gain normalization toward ~-18 dBFS (target RMS 3600) for quiet far-field audio.
+         * Active-speech gain normalization toward ~-19 dBFS (target active RMS 3600) for quiet far-field
+         * microphone captures:
+         * - Measures active 20ms speech frames rather than whole-clip RMS so 1.5s of pre-roll/hangover silence
+         *   never dilutes speech below the gain gate;
+         * - Bounds gain using the 90th-percentile active-frame RMS (4x speech crest headroom) + smooth tanh
+         *   soft-knee limiter above 26,000 so brief 20-60ms desk taps / phone thumps never starve voice gain
+         *   or hard-clip.
          */
         fun normalizePcm16(pcm16Le: ByteArray, targetRms: Double = 3_600.0): ByteArray {
             val samples = pcm16Le.size / 2
             if (samples < 160) return pcm16Le
-            var sumSq = 0.0
-            var maxAbs = 1
-            for (i in 0 until samples) {
-                val lo = pcm16Le[i * 2].toInt() and 0xFF
-                val hi = pcm16Le[i * 2 + 1].toInt()
-                val s = (hi shl 8) or lo
-                sumSq += s.toDouble() * s.toDouble()
-                val a = abs(s)
-                if (a > maxAbs) maxAbs = a
+            val frameSamples = 320 // 20ms @ 16kHz
+            val frameCount = (samples + frameSamples - 1) / frameSamples
+            val frameRms = DoubleArray(frameCount)
+            for (f in 0 until frameCount) {
+                val start = f * frameSamples
+                val end = minOf(samples, start + frameSamples)
+                var sumSq = 0.0
+                for (i in start until end) {
+                    val lo = pcm16Le[i * 2].toInt() and 0xFF
+                    val hi = pcm16Le[i * 2 + 1].toInt()
+                    val s = (hi shl 8) or lo
+                    sumSq += s.toDouble() * s.toDouble()
+                }
+                frameRms[f] = sqrt(sumSq / (end - start).coerceAtLeast(1))
             }
-            val rms = sqrt(sumSq / samples)
-            if (rms < 150.0) return pcm16Le
-            val desiredGain = (targetRms / rms).coerceIn(1.0, 6.0)
-            val safePeakGain = (30_000.0 / maxAbs.toDouble()).coerceAtLeast(1.0)
-            val gain = minOf(desiredGain, safePeakGain)
+            val sortedFrames = frameRms.sortedArray()
+            val quietP20 = sortedFrames[(frameCount * 20 / 100).coerceIn(0, frameCount - 1)]
+            val activeCutoff = maxOf(45.0, quietP20 * 2.0)
+            val activeFrames = sortedFrames.filter { it >= activeCutoff }
+            val speechPool = when {
+                activeFrames.isNotEmpty() -> activeFrames
+                // Tight-trimmed speech with no quiet margins still exceeds steady room floor
+                quietP20 >= 60.0 -> sortedFrames.asList()
+                else -> return pcm16Le
+            }
+            val activeRms = speechPool[(speechPool.size * 70 / 100).coerceIn(0, speechPool.lastIndex)]
+            if (activeRms < 45.0) return pcm16Le
+
+            val p90FrameRms = speechPool[(speechPool.size * 90 / 100).coerceIn(0, speechPool.lastIndex)]
+            val desiredGain = (targetRms / activeRms).coerceIn(1.0, 20.0)
+            val peakSafeGain = (26_000.0 / (p90FrameRms * 4.0).coerceAtLeast(1.0)).coerceAtLeast(1.0)
+            val gain = minOf(desiredGain, peakSafeGain)
             if (gain <= 1.05) return pcm16Le
 
+            val knee = 26_000.0
+            val headroom = 6_767.0
             val out = ByteArray(pcm16Le.size)
             for (i in 0 until samples) {
                 val lo = pcm16Le[i * 2].toInt() and 0xFF
                 val hi = pcm16Le[i * 2 + 1].toInt()
                 val s = (hi shl 8) or lo
-                val scaled = (s * gain).toInt().coerceIn(-32_767, 32_767)
+                val amplified = s * gain
+                val limited = when {
+                    amplified > knee -> knee + headroom * tanh((amplified - knee) / headroom)
+                    amplified < -knee -> -(knee + headroom * tanh((-amplified - knee) / headroom))
+                    else -> amplified
+                }
+                val scaled = limited.toInt().coerceIn(-32_767, 32_767)
                 out[i * 2] = (scaled and 0xFF).toByte()
                 out[i * 2 + 1] = ((scaled ushr 8) and 0xFF).toByte()
             }

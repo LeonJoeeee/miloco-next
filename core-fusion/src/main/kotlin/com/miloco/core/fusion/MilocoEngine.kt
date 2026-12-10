@@ -297,6 +297,7 @@ class MilocoEngine private constructor(
         val pcm16LeBytes: ByteArray,
         val durationMs: Long,
         val capturedAtMs: Long,
+        val audioNormalized: Boolean = false,
         @Volatile var ingestSeq: Long = 0L,
     )
 
@@ -323,6 +324,7 @@ class MilocoEngine private constructor(
         val latestAudioSeq: Long? = null,
         val latestAudioCapturedAtMs: Long? = null,
         val latestAudioDurationMs: Long? = null,
+        val latestAudioNormalized: Boolean = false,
     )
 
     @Volatile
@@ -847,6 +849,7 @@ class MilocoEngine private constructor(
                 pcm16LeBytes = segment.pcm16LeBytes,
                 durationMs = segment.durationMs,
                 capturedAtMs = nowMs,
+                audioNormalized = segment.audioNormalized,
             )
             inMemoryAudioOrder.addLast(segId)
         }
@@ -1065,6 +1068,7 @@ class MilocoEngine private constructor(
                 latestAudioSeq = latestAudioEv?.ingestSeq,
                 latestAudioCapturedAtMs = audioEntry?.capturedAtMs ?: latestAudioEv?.eventTimeMs,
                 latestAudioDurationMs = audioEntry?.durationMs,
+                latestAudioNormalized = audioEntry?.audioNormalized == true,
             )
         }
 

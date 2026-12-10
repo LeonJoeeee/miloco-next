@@ -1422,6 +1422,7 @@ class ButlerHarness(
                 imageJpegs = roomImages,
                 memberReferences = memberRefs,
                 audioPcm16k = bundle.latestAudioPcm16Le,
+                audioAlreadyNormalized = bundle.latestAudioNormalized,
                 hasPhysicalHardAlarm = bundle.hasPhysicalHardAlarm,
                 roomHasAuthorizedCamera = roomHasCamera,
                 inFollowUpWindow = inFollowUp,
