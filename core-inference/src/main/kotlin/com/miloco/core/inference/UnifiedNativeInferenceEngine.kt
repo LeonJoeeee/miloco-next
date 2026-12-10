@@ -31,6 +31,7 @@ data class FastQaEvaluationResult(
     val mediaCount: Int = 0,
     val prefillMs: Long = 0L,
     val fastQaMs: Long = 0L,
+    val parallelProbesMax: Int = 1,
     val accelerator: String = "",
     val answers: Map<String, FastQaAnswer> = emptyMap(),
 ) {

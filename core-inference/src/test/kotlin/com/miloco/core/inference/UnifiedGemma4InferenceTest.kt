@@ -809,6 +809,12 @@ class UnifiedGemma4InferenceTest {
         )
         assertNotNull(preQa)
         assertTrue(preQa.ok && preQa.kvRollbackOk)
+        if (System.getenv("MILOCO_SERIAL_FASTQA") != "1") {
+            assertTrue(
+                preQa.parallelProbesMax >= 2,
+                "Expected parallel multi-sequence FastQA batching (>=2 probes/wave), got parallelProbesMax=${preQa.parallelProbesMax}",
+            )
+        }
 
         val cachedComp = engine.completeFromCached(
             expectedCacheEpochId = preQa.cacheEpochId,

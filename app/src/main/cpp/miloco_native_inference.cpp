@@ -2645,37 +2645,9 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     std::ostringstream ans_js;
     ans_js << "{";
     bool first_q = true;
+    const bool debug_fastqa = (std::getenv("MILOCO_DEBUG_FASTQA") != nullptr && std::getenv("MILOCO_DEBUG_FASTQA")[0] == '1');
 
-    for (size_t qi = 0; qi < questions.size(); ++qi) {
-        const auto & q = questions[qi];
-        if (!kv_rollback_ok) {
-            // Safe fallback if backend/ISWA ever refused tail seq_rm: re-evaluate base prefix
-            std::string retry_err;
-            if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, retry_err)) {
-                g_state.cached_valid = false;
-                std::string res = "{\"ok\":false,\"error\":\"fallback_prefix_eval_failed\"}";
-                return std_to_jstring(env, res);
-            }
-        }
-
-        std::string suffix_text = build_turn_suffix_text(vocab, q.prompt);
-        std::vector<llama_token> probe_toks;
-        if (!tokenize_string(vocab, suffix_text, false, true, probe_toks) || probe_toks.empty()) {
-            continue;
-        }
-        llama_pos probe_end = base_pos;
-        if (!eval_tokens_chunked(g_state.ctx, probe_toks, base_pos, true, probe_end)) {
-            g_state.cached_valid = false;
-            std::string res = "{\"ok\":false,\"error\":\"probe_eval_failed\"}";
-            return std_to_jstring(env, res);
-        }
-
-        const float * logits = llama_get_logits_ith(g_state.ctx, -1);
-        if (!logits) {
-            g_state.cached_valid = false;
-            return env->NewStringUTF("{\"ok\":false,\"error\":\"probe_logits_null\"}");
-        }
-
+    auto emit_probe_json = [&](const FastQaQuestion & q, const std::vector<llama_token> & probe_toks, const float * logits) {
         // Collect disjoint candidate first-tokens per option
         std::vector<std::vector<llama_token>> opt_cands(q.options.size());
         for (size_t k = 0; k < q.options.size(); ++k) {
@@ -2705,7 +2677,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
             z_max = std::max(z_max, z[k]);
         }
 
-        if (const char * dbg = std::getenv("MILOCO_DEBUG_FASTQA"); dbg && dbg[0] == '1') {
+        if (debug_fastqa) {
             int32_t nv = llama_vocab_n_tokens(vocab);
             std::vector<std::pair<float, llama_token>> top;
             top.reserve(6);
@@ -2716,6 +2688,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
                     if (top.size() > 5) top.pop_back();
                 }
             }
+            const llama_pos probe_end = base_pos + static_cast<llama_pos>(probe_toks.size());
             fprintf(stderr, "[FastQA DBG] q=%s base_pos=%d probe_end=%d tail_toks=[", q.id.c_str(), (int)base_pos, (int)probe_end);
             size_t tstart = probe_toks.size() > 8 ? probe_toks.size() - 8 : 0;
             for (size_t ti = tstart; ti < probe_toks.size(); ++ti) {
@@ -2764,12 +2737,164 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
             ans_js << "\"" << json_escape(q.options[k]) << "\":" << pbuf;
         }
         ans_js << "}}";
+    };
+
+    struct PreparedProbe {
+        size_t q_idx = 0;
+        std::vector<llama_token> toks;
+    };
+    std::vector<PreparedProbe> prepared;
+    prepared.reserve(questions.size());
+    for (size_t qi = 0; qi < questions.size(); ++qi) {
+        std::string suffix_text = build_turn_suffix_text(vocab, questions[qi].prompt);
+        std::vector<llama_token> probe_toks;
+        if (!tokenize_string(vocab, suffix_text, false, true, probe_toks) || probe_toks.empty()) {
+            continue;
+        }
+        PreparedProbe pp;
+        pp.q_idx = qi;
+        pp.toks = std::move(probe_toks);
+        prepared.push_back(std::move(pp));
+    }
+
+    // Parallel multi-sequence FastQA using idle unified-KV slots seq_id = 2..(n_seq_max-1).
+    // Strictly preserves seq_id=0 (FastQA shared prefix, untouched without rollback) and seq_id=1 (pinned chat prefix).
+    const char * env_ser = std::getenv("MILOCO_SERIAL_FASTQA");
+    const bool force_serial = (env_ser != nullptr && env_ser[0] == '1');
+    const uint32_t ubatch_cap = std::max<uint32_t>(1u, std::min<uint32_t>(llama_n_ubatch(g_state.ctx), llama_n_batch(g_state.ctx)));
+    const uint32_t max_parallel_seqs = (!force_serial && mem != nullptr && g_state.loaded_n_seq_max >= 3u)
+        ? std::min<uint32_t>(g_state.loaded_n_seq_max - 2u, 8u)
+        : 0u;
+    const int64_t max_ctx = static_cast<int64_t>(llama_n_ctx(g_state.ctx));
+    const int64_t pinned_extra_cells = g_state.seq0_shares_pinned_prefix
+        ? 0
+        : static_cast<int64_t>(chat_end_pos(g_state.pinned_prefix_segments));
+
+    struct FastQaSeqGuard {
+        llama_memory_t m;
+        std::vector<llama_seq_id> sids;
+        void cleanup() {
+            if (m) {
+                for (llama_seq_id sid : sids) {
+                    llama_memory_seq_rm(m, sid, -1, -1);
+                }
+            }
+            sids.clear();
+        }
+        ~FastQaSeqGuard() { cleanup(); }
+    };
+
+    llama_batch_ext_ptr parallel_batch(max_parallel_seqs > 0u ? llama_batch_ext_init(g_state.ctx) : nullptr);
+    bool parallel_allowed = (max_parallel_seqs > 0u && parallel_batch != nullptr);
+    size_t max_parallel_probes_used = 1;
+
+    size_t cursor = 0;
+    while (cursor < prepared.size()) {
+        size_t wave_count = 0;
+        size_t wave_tokens = 0;
+        if (parallel_allowed && kv_rollback_ok) {
+            while (cursor + wave_count < prepared.size() && wave_count < max_parallel_seqs) {
+                const size_t tlen = prepared[cursor + wave_count].toks.size();
+                if (wave_tokens + tlen > ubatch_cap) break;
+                if (static_cast<int64_t>(base_pos) + pinned_extra_cells + static_cast<int64_t>(wave_tokens + tlen) + 16 > max_ctx) break;
+                wave_tokens += tlen;
+                wave_count += 1;
+            }
+        }
+
+        if (wave_count >= 1) {
+            FastQaSeqGuard seq_guard{mem, {}};
+            seq_guard.sids.reserve(wave_count);
+            llama_batch_ext_clear(parallel_batch.get());
+            std::vector<int32_t> last_batch_idx(wave_count, -1);
+            bool batch_ok = true;
+
+            for (size_t j = 0; j < wave_count; ++j) {
+                const llama_seq_id sid = static_cast<llama_seq_id>(2 + j);
+                // Ensure target slot is clean before zero-copy prefix sharing from seq_id=0
+                llama_memory_seq_rm(mem, sid, -1, -1);
+                llama_memory_seq_cp(mem, 0, sid, -1, -1);
+                seq_guard.sids.push_back(sid);
+
+                const auto & toks = prepared[cursor + j].toks;
+                for (size_t ti = 0; ti < toks.size(); ++ti) {
+                    const int32_t idx = llama_batch_ext_add_token(parallel_batch.get(), sid, toks[ti]);
+                    if (idx < 0) { batch_ok = false; break; }
+                    const llama_pos p = base_pos + static_cast<llama_pos>(ti);
+                    llama_batch_ext_set_pos(parallel_batch.get(), idx, &p);
+                    const bool is_last = (ti + 1 == toks.size());
+                    llama_batch_ext_set_output_logits(parallel_batch.get(), idx, is_last);
+                    if (is_last) last_batch_idx[j] = idx;
+                }
+                if (!batch_ok) break;
+            }
+
+            if (batch_ok && llama_process(g_state.ctx, LLAMA_PROCESS_TYPE_DECODE, parallel_batch.get()) == 0) {
+                std::vector<const float *> wave_logits(wave_count, nullptr);
+                bool all_logits_ok = true;
+                for (size_t j = 0; j < wave_count; ++j) {
+                    wave_logits[j] = (last_batch_idx[j] >= 0) ? llama_get_logits_ith(g_state.ctx, last_batch_idx[j]) : nullptr;
+                    if (!wave_logits[j]) { all_logits_ok = false; break; }
+                }
+                if (all_logits_ok) {
+                    max_parallel_probes_used = std::max(max_parallel_probes_used, wave_count);
+                    for (size_t j = 0; j < wave_count; ++j) {
+                        const auto & pp = prepared[cursor + j];
+                        emit_probe_json(questions[pp.q_idx], pp.toks, wave_logits[j]);
+                    }
+                    seq_guard.cleanup();
+                    cursor += wave_count;
+                    continue;
+                }
+            }
+
+            // Parallel wave failed on this backend/state: clean up extra seqs and fall back cleanly to serial
+            seq_guard.cleanup();
+            LOGW("Parallel FastQA wave (%zu probes, %zu toks) failed; falling back to serial evaluation", wave_count, wave_tokens);
+            parallel_allowed = false;
+            if (!trim_resumable_seq(mem, 0, base_pos)) {
+                kv_rollback_ok = false;
+                g_state.cached_valid = false;
+            }
+        }
+
+        // Serial evaluation path (single-slot low-RAM fallback, oversized probe, or MILOCO_SERIAL_FASTQA=1)
+        const auto & pp = prepared[cursor];
+        const auto & q = questions[pp.q_idx];
+        if (!kv_rollback_ok) {
+            // Safe fallback if backend/ISWA ever refused tail seq_rm: re-evaluate base prefix
+            std::string retry_err;
+            if (!eval_multimodal_prefix_locked(prefix_text, bitmaps.items, base_pos, retry_err)) {
+                g_state.cached_valid = false;
+                std::string res = "{\"ok\":false,\"error\":\"fallback_prefix_eval_failed\"}";
+                return std_to_jstring(env, res);
+            }
+            kv_rollback_ok = true;
+            g_state.cached_base_pos = base_pos;
+            g_state.cached_valid = true;
+        }
+
+        llama_pos probe_end = base_pos;
+        if (!eval_tokens_chunked(g_state.ctx, pp.toks, base_pos, true, probe_end)) {
+            g_state.cached_valid = false;
+            std::string res = "{\"ok\":false,\"error\":\"probe_eval_failed\"}";
+            return std_to_jstring(env, res);
+        }
+
+        const float * logits = llama_get_logits_ith(g_state.ctx, -1);
+        if (!logits) {
+            g_state.cached_valid = false;
+            return env->NewStringUTF("{\"ok\":false,\"error\":\"probe_logits_null\"}");
+        }
+
+        emit_probe_json(q, pp.toks, logits);
 
         // Roll back probe suffix so KV cache returns cleanly to `base_pos`
         if (!trim_resumable_seq(mem, 0, base_pos)) {
             kv_rollback_ok = false;
             g_state.cached_valid = false;
         }
+        cursor += 1;
     }
     ans_js << "}";
 
@@ -2786,6 +2911,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     out << "\"mediaCount\":" << bitmaps.items.size() << ",";
     out << "\"prefillMs\":" << prefill_ms << ",";
     out << "\"fastQaMs\":" << fast_qa_ms << ",";
+    out << "\"parallelProbesMax\":" << max_parallel_probes_used << ",";
     out << "\"accelerator\":\"" << json_escape(g_state.active_accelerator) << "\",";
     out << "\"answers\":" << ans_js.str();
     out << "}";
