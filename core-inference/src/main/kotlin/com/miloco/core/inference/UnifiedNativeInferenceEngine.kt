@@ -360,12 +360,19 @@ class UnifiedNativeInferenceEngine(
         return out
     }
 
+    override fun requestBackgroundCancel(cancel: Boolean) {
+        if (nativeReady) {
+            runCatching { nativeRequestBackgroundCancel(cancel) }
+        }
+    }
+
     override fun completeLocalMultimodalOrdered(
         prompt: String,
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage,
         maxTokens: Int,
+        isBackground: Boolean,
     ): String? {
         if (!nativeReady || prompt.isBlank() || thermalStage == ThermalStage.CRITICAL) return null
         val out = try {
@@ -377,6 +384,7 @@ class UnifiedNativeInferenceEngine(
                 pinPrefixUtf8Bytes,
                 thermalStage == ThermalStage.THROTTLED,
                 maxTokens,
+                isBackground,
             )
         } catch (_: UnsatisfiedLinkError) {
             // A host may still have the older JNI library installed.
@@ -482,6 +490,8 @@ class UnifiedNativeInferenceEngine(
         throttled: Boolean,
     ): String?
 
+    private external fun nativeRequestBackgroundCancel(cancel: Boolean)
+
     private external fun nativeCompleteLocalMultimodalOrdered(
         prompt: String,
         payloads: Array<ByteArray>?,
@@ -490,6 +500,7 @@ class UnifiedNativeInferenceEngine(
         pinPrefixUtf8Bytes: Int,
         throttled: Boolean,
         maxTokens: Int,
+        isBackground: Boolean,
     ): String?
 
     private external fun nativeClearChatKvCache()
@@ -710,6 +721,7 @@ class UnifiedLocalChatBackend(
     override val backendName: String = "local:unified-native-gguf"
     override val isLocalOnDevice: Boolean = true
     override val prefersLocalInference: Boolean = true
+    fun hardwareProfile(): NativeHardwareProfile = engine.hardwareProfile()
     override val supportsVision: Boolean
         get() {
             val hw = engine.hardwareProfile()
@@ -756,7 +768,7 @@ class UnifiedLocalChatBackend(
         )
         val formattedPrompt = formatted.prompt
         val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            formatted.complete(engine, curThermal, request.maxTokens)
+            formatted.complete(engine, curThermal, request.maxTokens, request.isBackgroundPreemptible)
         } ?: throw java.io.IOException("Local native completion failed")
         val isPostToolStep = request.messages.lastOrNull()?.role == com.miloco.core.domain.ChatRole.TOOL
         if (raw.isBlank() && !isPostToolStep) {

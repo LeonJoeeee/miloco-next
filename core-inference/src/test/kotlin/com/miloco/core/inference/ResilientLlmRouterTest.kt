@@ -16,6 +16,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -223,6 +225,49 @@ class ResilientLlmRouterTest {
             assertEquals(com.miloco.core.domain.LlmHealthState.HEALTHY, router.currentHealthStatus().state)
             assertTrue(transitions.contains(com.miloco.core.domain.LlmHealthState.CONFIG_ERROR))
             assertTrue(transitions.contains(com.miloco.core.domain.LlmHealthState.HEALTHY))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun cloudRouterSerializesAllChronologicalOrderedAudiosForPreWakeHandoff() = runTest {
+        var capturedRequestBody = ""
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/chat/completions") { ex ->
+            capturedRequestBody = ex.requestBody.readBytes().decodeToString()
+            val bytes = """{"model":"gemini-3-flash-preview","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}/v1"
+            val router = ResilientLlmRouter(
+                config = LlmGatewayConfig(baseUrl = base, apiKey = "sk-test", primaryModel = "gemini-3-flash-preview", fallbackModels = emptyList()),
+            )
+            val pre1 = ChatAudioAttachment(format = "wav", base64Data = "U0VHMTE=", durationMs = 2000L, localOnly = false)
+            val localOnlySeg = ChatAudioAttachment(format = "wav", base64Data = "TE9DQUw=", durationMs = 1500L, localOnly = true)
+            val wake = ChatAudioAttachment(format = "wav", base64Data = "V0FLRTE=", durationMs = 1800L, localOnly = false)
+            val req = ChatCompletionRequest(
+                messages = listOf(
+                    ChatMessage(
+                        role = ChatRole.USER,
+                        content = "请结合前序讨论理解最后 1 段需求",
+                        audio = wake,
+                        orderedAudios = listOf(pre1, localOnlySeg, wake),
+                    ),
+                ),
+                egressPolicy = EgressPolicy(zeroEgress = false, allowTextStateEgress = true, allowAudioAsrEgress = true),
+            )
+            router.complete(req)
+            val bodyJson = Json.parseToJsonElement(capturedRequestBody).jsonObject
+            val contentParts = bodyJson["messages"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
+            val audioParts = contentParts.filter { it.jsonObject["type"]?.jsonPrimitive?.content == "input_audio" }
+            assertEquals(2, audioParts.size, "Must serialize all non-localOnly orderedAudios chronologically while excluding localOnly clips")
+            assertEquals("U0VHMTE=", audioParts[0].jsonObject["input_audio"]!!.jsonObject["data"]!!.jsonPrimitive.content)
+            assertEquals("V0FLRTE=", audioParts[1].jsonObject["input_audio"]!!.jsonObject["data"]!!.jsonPrimitive.content)
         } finally {
             server.stop(0)
         }

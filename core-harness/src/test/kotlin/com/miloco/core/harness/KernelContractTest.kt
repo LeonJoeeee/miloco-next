@@ -311,7 +311,7 @@ class KernelContractTest {
             allowCloudProbe = true,
         )
         assertEquals(
-            listOf("p_need_react", "p_danger", "p_need_think", "p_need_ambient_ctx", "p_need_cloud"),
+            listOf("p_wake_word", "p_need_react", "p_danger", "p_need_think", "p_need_ambient_ctx", "p_need_cloud"),
             audioQs.map { it.id },
         )
         assertTrue(audioQs.all { q -> q.options.all { opt -> opt in q.prompt } }, "Every probe option must match its prompt wording: $audioQs")

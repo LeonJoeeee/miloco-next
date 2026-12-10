@@ -106,13 +106,16 @@ class AndroidNativeInferenceEngine(
         thermalStage = thermalStage,
     )
 
+    override fun requestBackgroundCancel(cancel: Boolean) = delegate.requestBackgroundCancel(cancel)
+
     override fun completeLocalMultimodalOrdered(
         prompt: String,
         mediaItems: List<OrderedMediaItem>,
         pinPrefixUtf8Bytes: Int,
         thermalStage: ThermalStage,
         maxTokens: Int,
-    ): String? = delegate.completeLocalMultimodalOrdered(prompt, mediaItems, pinPrefixUtf8Bytes, thermalStage, maxTokens)
+        isBackground: Boolean,
+    ): String? = delegate.completeLocalMultimodalOrdered(prompt, mediaItems, pinPrefixUtf8Bytes, thermalStage, maxTokens, isBackground)
 
     override fun clearChatKvCache() = delegate.clearChatKvCache()
 

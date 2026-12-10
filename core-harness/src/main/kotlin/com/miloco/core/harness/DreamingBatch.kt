@@ -118,7 +118,12 @@ internal class DreamingBatch(memories: List<MemoryEntry>, val profile: Household
         return DreamingBatch(selected, profile)
     }
 
-    fun request(nowMs: Long, policy: EgressPolicy, reviewIds: List<String>): ChatCompletionRequest {
+    fun request(
+        nowMs: Long,
+        policy: EgressPolicy,
+        reviewIds: List<String>,
+        isBackgroundPreemptible: Boolean = false,
+    ): ChatCompletionRequest {
         val today = dreamingDate(nowMs, zone)
         val input = buildString {
             appendLine("今天是 ${today}（周${"一二三四五六日"[today.dayOfWeek.value - 1]}），时区 ${zone.id}。")
@@ -149,6 +154,7 @@ internal class DreamingBatch(memories: List<MemoryEntry>, val profile: Household
             messages = listOf(ChatMessage(ChatRole.SYSTEM, SYSTEM), ChatMessage(ChatRole.USER, input)),
             tools = emptyList(), profile = InferenceCallProfile.DREAMING_BATCH, reasoningEffort = "low",
             maxTokens = 4096, persistentPrefixEndMessageIndex = -1, egressPolicy = policy,
+            isBackgroundPreemptible = isBackgroundPreemptible,
         )
     }
 

@@ -44,6 +44,7 @@ import com.miloco.core.domain.WakeReason
 import com.miloco.core.domain.WorldSummaryView
 import com.miloco.core.domain.booleanOrNullCompat
 import com.miloco.core.domain.classifyActuationRisk
+import com.miloco.core.storage.AmbientAudioRingBuffer
 import com.miloco.core.storage.HomeSnapshot
 import com.miloco.core.storage.HomeSnapshotPayload
 import com.miloco.core.storage.MilocoStore
@@ -251,6 +252,7 @@ class MilocoEngine private constructor(
     private val snapshotImportedListeners = CopyOnWriteArrayList<suspend () -> Unit>()
     private val perceptionPausedListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
     private val sessionAudioCaches = CopyOnWriteArrayList<VolatileSessionAudioCache>()
+    private val ambientAudioRingBuffers = CopyOnWriteArrayList<AmbientAudioRingBuffer>()
     private val sessionKvResetters = CopyOnWriteArrayList<suspend () -> Unit>()
     private val lastButlerSceneTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val butlerSceneCooldownMs = 15_000L
@@ -377,6 +379,10 @@ class MilocoEngine private constructor(
         registerSessionKvResetter(resetKv)
     }
 
+    fun registerAmbientAudioRingBuffer(ringBuffer: AmbientAudioRingBuffer) {
+        ambientAudioRingBuffers.addIfAbsent(ringBuffer)
+    }
+
     fun registerSessionKvResetter(resetKv: suspend () -> Unit) {
         sessionKvResetters.addIfAbsent(resetKv)
     }
@@ -384,6 +390,7 @@ class MilocoEngine private constructor(
     private fun purgeSessionPcm() {
         clearInMemoryAudio()
         sessionAudioCaches.forEach { it.bumpGenerationAndPurgeAll() }
+        ambientAudioRingBuffers.forEach { it.purgeAll() }
     }
 
     suspend fun clearLiveSessionContext(

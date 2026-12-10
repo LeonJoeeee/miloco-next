@@ -7,6 +7,7 @@ import com.miloco.core.domain.DecisionRoute
 import com.miloco.core.domain.DecisionTrace
 import com.miloco.core.domain.DecisionVector
 import com.miloco.core.domain.EgressPolicy
+import com.miloco.core.domain.InferenceBackend
 import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.ThermalStage
 import com.miloco.core.domain.TimestampedCameraFrame
@@ -103,6 +104,37 @@ interface FastQaExecutor {
     suspend fun completeLocal(request: ChatCompletionRequest): ChatCompletionResponse?
 }
 
+/**
+ * Exposes the local on-device [FastQaExecutor] (Gemma 4 E4B) as a standard [InferenceBackend]
+ * so background ambient distillation and local Dreaming fallback remain available even when
+ * the host's primary System-2 brain is configured to Cloud (`ResilientLlmRouter`).
+ */
+class FastQaLocalInferenceBackend(
+    private val executor: FastQaExecutor,
+) : InferenceBackend {
+    override val backendName: String = "local:fastqa-executor"
+    override val isLocalOnDevice: Boolean = true
+    override val prefersLocalInference: Boolean = true
+    override val supportsVision: Boolean
+        get() {
+            val hw = executor.hardwareProfile() ?: return false
+            val modelName = hw.loadedButlerModelFile ?: hw.loadedJevModelFile
+            return hw.nativeLibraryLoaded && hw.mtmdVisionReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelName)
+        }
+    override val supportsAudio: Boolean
+        get() {
+            val hw = executor.hardwareProfile() ?: return false
+            val modelName = hw.loadedButlerModelFile ?: hw.loadedJevModelFile
+            return hw.nativeLibraryLoaded && hw.mtmdAudioReady && SupervisorIsolatedInferenceClient.isGemma4ModelFile(modelName)
+        }
+
+    override suspend fun resetSessionKvCache() = executor.resetNativeCache()
+
+    override suspend fun complete(request: ChatCompletionRequest): ChatCompletionResponse =
+        executor.completeLocal(request)
+            ?: throw java.io.IOException("Local FastQA executor completion unavailable or preempted")
+}
+
 class DirectFastQaExecutor(
     private val engine: UnifiedNativeInferenceEngine,
     private val thermalStageProvider: () -> ThermalStage = { ThermalStage.NORMAL },
@@ -193,7 +225,7 @@ class DirectFastQaExecutor(
             )
         }.getOrNull() ?: return@withContext null
         val prompt = formatted.prompt
-        val raw = formatted.complete(engine, stage, request.maxTokens) ?: return@withContext null
+        val raw = formatted.complete(engine, stage, request.maxTokens, request.isBackgroundPreemptible) ?: return@withContext null
         val hwAfter = engine.hardwareProfile()
         val think = SupervisorIsolatedInferenceClient.extractThinkBlock(raw)
         val (cleaned, tools) = SupervisorIsolatedInferenceClient.parseLocalToolOutput(raw)
@@ -606,7 +638,14 @@ class FastQaDecisionRouter(
         var pass2DiagnosticNote: String? = null
 
         val hasFramePuller = onDemandTimestampedFramePuller != null || onDemandFramePuller != null
-        val inAddresseeGrayZone = vector.pNeedReact in THRESHOLD_GRAY_ZONE_LOW..THRESHOLD_GRAY_ZONE_HIGH
+        val wakeWordProb = eval.answers["p_wake_word"]?.takeIf { it.valid }?.positiveProb
+        val rawCmdProb = eval.answers["p_need_react"]?.takeIf { it.valid }?.positiveProb ?: 0f
+        val corroboratedWake = wakeWordProb != null &&
+            (wakeWordProb >= THRESHOLD_NEED_REACT || (wakeWordProb >= THRESHOLD_WAKE_WORD_CORROBORATE && rawCmdProb >= 0.30f))
+        // Trigger Pass-2 addressee vision veto ONLY when audio would wake (`>= THRESHOLD_NEED_REACT`) without wake-word corroboration.
+        // Never allow Pass-2 vision to promote a below-threshold non-wake audio clip into a blind actuation!
+        val inAddresseeGrayZone = !corroboratedWake &&
+            vector.pNeedReact in THRESHOLD_NEED_REACT..THRESHOLD_GRAY_ZONE_HIGH
         val wantOnDemandVision = !input.isDirectUser &&
             effectiveAudio != null &&
             currentImages.isEmpty() &&
@@ -681,9 +720,14 @@ class FastQaDecisionRouter(
                             pulledFrame = pulled.jpegBytes
                             pulledFrameCapturedAtMs = pulled.capturedAtMs
                             pass2VisionVetoed = prevVec.pNeedReact >= THRESHOLD_NEED_REACT && nextVec.pNeedReact < THRESHOLD_NEED_REACT
+                            val mergedReact = if (prevVec.pNeedReact < THRESHOLD_NEED_REACT) {
+                                minOf(prevVec.pNeedReact, nextVec.pNeedReact)
+                            } else {
+                                nextVec.pNeedReact
+                            }
                             vector = prevVec.copy(
                                 pDanger = mergedDanger,
-                                pNeedReact = nextVec.pNeedReact,
+                                pNeedReact = mergedReact,
                             )
                         } else {
                             vector = prevVec.copy(pDanger = mergedDanger)
@@ -907,6 +951,8 @@ class FastQaDecisionRouter(
         const val THRESHOLD_NEED_VISION = 0.60f
         const val THRESHOLD_NEED_THINK = 0.50f
         const val THRESHOLD_NEED_AMBIENT_CTX = 0.35f
+        const val THRESHOLD_WAKE_WORD_CORROBORATE = 0.15f
+        const val THRESHOLD_NO_WAKE_WORD_DIRECT_CMD = 0.75f
 
         /** Unified single-source binary probe builder guaranteeing prompt option wording matches YES/NO candidate order. */
         fun binaryProbe(
@@ -922,7 +968,7 @@ class FastQaDecisionRouter(
             )
 
         private const val NEED_THINK_QUESTION_PROMPT_BODY =
-            "处理这句话是否需要多步推理或复杂核查？（简单查询或单步开关控家答 NO）"
+            "是否需要多步推理或复杂核查？（简单查询或单步控家答 NO）"
 
         const val NEED_THINK_QUESTION_PROMPT =
             "${NEED_THINK_QUESTION_PROMPT_BODY}只答 YES 或 NO。"
@@ -1024,7 +1070,7 @@ class FastQaDecisionRouter(
         fun buildGrayZoneVisionQuestions(): List<FastQaQuestionSpec> = listOf(
             binaryProbe(
                 "p_need_react",
-                "结合上方语音与实时画面：说话人是在直接对家庭管家说话吗？（叫管家或下达家居请求答 YES；若画面是人对着电脑口述代码、电视播放或家人互聊，答 NO）",
+                "结合上方语音与实时画面：说话人是在明确呼叫管家、对具体家电下达控制指令或查询室内温湿度吗？（若未叫管家且人正对着电脑工作口述、看电视、家人互聊或仅说未指明家电的模糊话语，答 NO）",
             ),
             binaryProbe(
                 "p_danger",
@@ -1042,20 +1088,33 @@ class FastQaDecisionRouter(
             allowCloudProbe: Boolean = false,
         ): List<FastQaQuestionSpec> = buildList {
             if (!isDirectUser) {
-                val reactQ = if (hasAudio) {
-                    "请听上方语音：是否有人正在呼叫管家、向管家提问或下达家居指令？（若只是对着电脑口述代码/技术讨论、影视剧台词或家人彼此闲聊，答 NO）"
-                } else {
-                    "这段输入中是否明确有人呼叫管家或发生需立即处理的家庭事件？（平静环境或常规传感心跳答 NO）"
+                if (hasAudio && !inFollowUpWindow) {
+                    // Factorized neural-KWS + smart-home command probes in ONE parallel wave (<= 248 tokens):
+                    // empirically calibrated on 26 real-world clips (9/9 real wakes, 0/17 banter/coding/TV/ambiguous FPs).
+                    add(binaryProbe("p_wake_word", "听清音频里有没有人说出“管家”或“米洛”这两个称呼？"))
+                }
+                val reactQ = when {
+                    hasAudio && !inFollowUpWindow ->
+                        "是否明确下达具体智能家电开关调节或室内温湿度查询？（未指明具体家电的模糊话语、聊天、技术口述或影视答 NO）"
+                    hasAudio ->
+                        "说话人是否在回应刚才管家的话、继续追问或补充家居指令？（旁人互聊、技术口述或影视答 NO）"
+                    else ->
+                        "这段输入中是否明确有人呼叫管家或发生需立即处理的家庭事件？（平静环境或常规传感心跳答 NO）"
                 }
                 add(binaryProbe("p_need_react", reactQ))
             }
-            add(binaryProbe("p_danger", "综合以上信息，是否存在真实跌倒、呼救、烟火、燃气或漏水险情？（影视台词与普通控家答 NO）"))
+            add(binaryProbe("p_danger", "是否存在真实跌倒、呼救、烟火、燃气或漏水险情？（影视台词与普通控家答 NO）"))
             add(binaryProbe("p_need_think", NEED_THINK_QUESTION_PROMPT_BODY))
             if (hasAudio && !isDirectUser) {
-                add(binaryProbe("p_need_ambient_ctx", "这句话是否依赖或指代刚才房间里的聊天前文？"))
+                add(
+                    binaryProbe(
+                        "p_need_ambient_ctx",
+                        "回答这句话是否需要参考房间刚才聊过的话题或偏好（例如追问前文，或提出推荐、查找、预订却未指明具体偏好）？",
+                    ),
+                )
             }
             if (allowCloudProbe) {
-                add(binaryProbe("p_need_cloud", "处理这件事是否需要联网查询或云端复杂分析？（本地控家或室内状态问答答 NO）"))
+                add(binaryProbe("p_need_cloud", "是否需要联网查询或云端复杂分析？（本地控家或室内问答答 NO）"))
             }
             if (!isDirectUser && !hasAudio) {
                 add(binaryProbe("p_memorize", "其中是否包含值得记录的家庭日程、偏好或重要变化？（常规传感心跳答 NO）"))
@@ -1087,8 +1146,17 @@ class FastQaDecisionRouter(
             }
             val pcAns = eval.answers["people_count"]?.takeIf { it.valid }
             val rawDanger = eval.positiveProb("p_danger", 0f)
+            val rawReact = eval.answers["p_need_react"]?.takeIf { it.valid }?.positiveProb ?: 0f
+            val wakeWordAns = eval.answers["p_wake_word"]?.takeIf { it.valid }
+            // Probabilistic disjunction P(wake_word U direct_cmd) = 1 - (1 - p_kws)(1 - p_cmd)
+            // cleanly combines corroborated wake-word + command evidence while keeping false wakes (p_kws ~ 0.02) low!
+            val effectiveReact = when {
+                isDirectUser -> 1.0f
+                wakeWordAns == null -> rawReact
+                else -> (1f - (1f - rawReact.coerceIn(0f, 1f)) * (1f - wakeWordAns.positiveProb.coerceIn(0f, 1f)))
+            }
             return DecisionVector(
-                pNeedReact = if (isDirectUser) 1.0f else (eval.answers["p_need_react"]?.takeIf { it.valid }?.positiveProb ?: 0f),
+                pNeedReact = effectiveReact,
                 pDanger = if (hasPhysicalHardAlarm) 1.0f else rawDanger,
                 pMemorize = eval.positiveProb("p_memorize", 0f),
                 pSensitive = eval.positiveProb("p_sensitive", 0f),
@@ -1103,6 +1171,7 @@ class FastQaDecisionRouter(
                 pContinuation = null,
                 pNeedThink = eval.answers["p_need_think"]?.takeIf { it.valid }?.positiveProb,
                 pNeedAmbientCtx = eval.answers["p_need_ambient_ctx"]?.takeIf { it.valid }?.positiveProb,
+                pWakeWord = eval.answers["p_wake_word"]?.takeIf { it.valid }?.positiveProb,
                 physicalHardAlarm = hasPhysicalHardAlarm,
             )
         }

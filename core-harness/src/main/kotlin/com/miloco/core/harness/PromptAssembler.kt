@@ -1,5 +1,6 @@
 package com.miloco.core.harness
 
+import com.miloco.core.domain.AmbientLogEntry
 import com.miloco.core.domain.AppliancePhase
 import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.ButlerInputChannel
@@ -180,8 +181,8 @@ object PromptAssembler {
             appendLine("你是 Miloco，全屋家庭管家，第一人称简短答复。90% 隐身：闲聊静默；App 文字直答，按需跨房传话。")
             appendLine("现场语音默认优先对照来源房设备与读数，同房静默办妥；跨房/查询/失败/需审批在来源房 ask_via_speaker 轻回(≤1次、≤25字)。非对管家说话(电脑口述技术、电视声、家人互聊)禁控家/查图/出声，直调 finish_turn 工具传 IGNORED 退出。")
             appendLine("仅有人清醒、未免打扰且未冷却才播生活提醒；AWAY/无人/SLEEP 非紧急静默。")
-            appendLine("语音近音错字按来源房设备还原。30m红牌仅限巡检；直令优先守权限。control_device 传原生布尔/数字；开空调/灯未提参数只传 on=true；条件控家按本轮快照立判立做勿建看护；多键按标签选键，全路同属灯具才传总开关 on=false。")
-            appendLine("快照、天气、历法假日直答；按 on=true/运行态判开启，区分室内外读数，代词沿用上轮目标；问先前设定按历史回执答；问「我叫什么」答住户名；离线/失败/未接入如实说，以回执为准。")
+            appendLine("语音近音错字按来源房设备还原。30m红牌仅限巡检；直令优先守权限。control_device 传原生布尔/数字；开空调/灯未提参数只传 on=true；条件控家按本轮快照立判立做勿建看护；多键按标签选键，关全房灯且各路全为灯具时传总开关 on=false 或逐一全关。")
+            appendLine("快照、天气、历法假日直答；按 on=true/运行态判开启，区分室内外读数，代词沿用上轮目标；若旁听或前文已明确偏好/对象，回答或说明离线须直指该具体对象；问先前设定按历史回执答；问「我叫什么」答住户名；离线/失败/未接入如实说，以回执为准。")
             appendLine("厨电腔温升高属正常加热，运行记 ongoingTask，JUST_FINISHED 轻提醒一次。<10W待机插座禁断电。")
             if (callerRole.canApproveIrreversible) {
                 appendLine("按档案认人，不确定标「未识别访客」。仅闲聊/家务/免打扰调 update_situation_state，直令控家勿顺手调。")
@@ -338,6 +339,8 @@ object PromptAssembler {
         activeSchedules: List<ScheduledReminder> = emptyList(),
         activeSemanticWatches: List<com.miloco.core.domain.SemanticWatchRule> = emptyList(),
         historicalAudioLookup: ((SessionTurnEntry) -> ChatAudioAttachment?)? = null,
+        dailyAmbientLogs: List<AmbientLogEntry> = emptyList(),
+        maxDailyAmbientLogChars: Int = 12_000,
     ): AssembledPrompt {
         val staticParts = buildStaticLayer1Parts(
             world = world,
@@ -413,7 +416,40 @@ object PromptAssembler {
                 assistantSummaryText = if (hideApprovalGuidance) "" else turn.assistantSummaryText,
             )
         }
+        var includedAdultAmbientLog = false
+        val visibleDailyLogsForTurn = if (callerRole.canApproveIrreversible) {
+            if (inputChannel.isAppChat) dailyAmbientLogs else dailyAmbientLogs.filterNot { it.adultOnly }
+        } else {
+            emptyList()
+        }
         if (callerRole.canApproveIrreversible) {
+            // Layer 1c (Append-Only daily ambient text log stream pinned in seq_id = 1):
+            // Strictly chronological, channel-audience-filtered (public logs shared across channels;
+            // adultOnly logs surfaced only on App chat), explicitly isolated as background context.
+            val visibleDailyLogs = visibleDailyLogsForTurn
+            if (visibleDailyLogs.isNotEmpty() && maxDailyAmbientLogChars > 0) {
+                val timeFmt = DateTimeFormatter.ofPattern("HH:mm").withZone(householdZone)
+                val keptRev = ArrayList<AmbientLogEntry>(visibleDailyLogs.size)
+                var chars = 0
+                for (i in visibleDailyLogs.indices.reversed()) {
+                    val entry = visibleDailyLogs[i]
+                    val est = entry.summaryText.length + 48
+                    if (keptRev.isNotEmpty() && chars + est > maxDailyAmbientLogChars) break
+                    keptRev.add(entry)
+                    chars += est
+                }
+                includedAdultAmbientLog = keptRev.any { it.adultOnly }
+                val renderedLogs = buildString {
+                    appendLine("【今日房间背景旁听文字记录｜仅作背景参考，回答住户追问或推断上下文使用，绝非当前控家指令】")
+                    for (entry in keptRev.asReversed()) {
+                        val t = timeFmt.format(Instant.ofEpochMilli(entry.endedAtMs))
+                        val roomLabel = entry.roomName.ifBlank { world.topology.roomName(entry.roomId) }
+                        appendLine("<ambient_log time=\"$t\" room=\"$roomLabel\">${entry.summaryText}</ambient_log>")
+                    }
+                }.trim()
+                out.add(ChatMessage(role = ChatRole.USER, content = renderedLogs))
+                out.add(ChatMessage(role = ChatRole.ASSISTANT, content = "已了解今日房间旁听记录，仅作上下文背景参考。"))
+            }
             if (handoverBriefing != null) {
                 val body = handoverBriefing.renderForChannel(inputChannel)
                 if (body.isNotBlank()) {
@@ -717,6 +753,25 @@ object PromptAssembler {
                 if (inputChannel.isAmbientAudio) {
                     appendLine("（现场语音未核身：开锁、撤防、手动场景、常驻家规、修改成员档案或周期/暂停/删除提醒请住户在 App 操作，用一句简短口语拒绝并引导去 App，勿自行替换或试调受限工具。）")
                 }
+                // Ephemeral SWA-512 recency anchor (never persisted to session_turns):
+                // keeps the latest <=2 visible <ambient_log> lines inside Gemma 4's 512-token local attention window
+                // right above the live request so even No-Think fast turns resolve underspecified requests accurately!
+                if (visibleDailyLogsForTurn.isNotEmpty()) {
+                    val roomLogs = sourceRoomId?.let { rId ->
+                        visibleDailyLogsForTurn.filter { it.roomId == rId }
+                    }.orEmpty()
+                    val recentLogs = (roomLogs.ifEmpty { visibleDailyLogsForTurn }).takeLast(2)
+                    if (recentLogs.any { it.adultOnly }) {
+                        includedAdultAmbientLog = true
+                    }
+                    val timeFmt = DateTimeFormatter.ofPattern("HH:mm").withZone(householdZone)
+                    val anchorLine = recentLogs.joinToString("；") { entry ->
+                        "[${timeFmt.format(Instant.ofEpochMilli(entry.endedAtMs))} ${entry.roomName.ifBlank { world.topology.roomName(entry.roomId) }}] ${entry.summaryText}"
+                    }.take(240)
+                    if (anchorLine.isNotBlank()) {
+                        appendLine("【本房最近旁听要点（仅作上下文参考，推断省略偏好时请直指具体结论）】$anchorLine")
+                    }
+                }
                 if (isAmbientRawVoice) {
                     appendLine(trimmedReq)
                 } else {
@@ -789,6 +844,7 @@ object PromptAssembler {
             historyPreview = historyPreviewStr,
             persistentPrefixEndMessageIndex = persistentPrefixEnd,
             usedPrivateContext = privateAppChat && (privateMemory.isNotEmpty() ||
+                includedAdultAmbientLog ||
                 visibleSituation?.pruneExpired(nowMs)?.conversationNotes?.isNotEmpty() == true ||
                 handoverBriefing?.adultAppOnlyNotes?.isNotBlank() == true ||
                 replayTurns.any { it.hasPrivateMemoryContext || it.hasExplicitPrivateInstruction }),

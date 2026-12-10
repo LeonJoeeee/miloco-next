@@ -8,6 +8,7 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -181,9 +182,29 @@ struct EngineState {
     std::string loaded_asr_onnx_path;
     std::string loaded_asr_tokens_path;
     std::string loaded_asr_filename;
+    bool current_call_is_background = false;
 };
 
 EngineState g_state;
+
+static std::atomic<int> g_live_waiters{0};
+static std::atomic<bool> g_cancel_background_requested{false};
+
+struct ScopedLiveWaiter {
+    ScopedLiveWaiter() { g_live_waiters.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedLiveWaiter() { g_live_waiters.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+struct ScopedBackgroundCall {
+    explicit ScopedBackgroundCall(bool active) { g_state.current_call_is_background = active; }
+    ~ScopedBackgroundCall() { g_state.current_call_is_background = false; }
+};
+
+static inline bool should_abort_background() {
+    return g_state.current_call_is_background &&
+        (g_live_waiters.load(std::memory_order_acquire) > 0 ||
+         g_cancel_background_requested.load(std::memory_order_acquire));
+}
 
 static long read_sysfs_long(const std::string & path, long fallback) {
     std::ifstream f(path);
@@ -1367,6 +1388,7 @@ static bool eval_tokens_chunked(
     int32_t off = 0;
     llama_pos pos = start_pos;
     while (off < n_toks) {
+        if (should_abort_background()) return false;
         int32_t chunk = std::min(n_batch_cap, n_toks - off);
         bool is_last = (off + chunk >= n_toks);
         if (!batch_fill_tokens(batch.get(), tokens + off, chunk, pos, want_last_logits && is_last) ||
@@ -1916,6 +1938,10 @@ static GenerationOutcome run_greedy_generation_locked(
     const bool dbg_mtp = (std::getenv("MILOCO_DEBUG_FASTQA") != nullptr && std::getenv("MILOCO_DEBUG_FASTQA")[0] == '1');
 
     while (out.generated_tokens < max_gen && pos + 1 < max_ctx) {
+        if (should_abort_background()) {
+            out.kv_consistent = false;
+            break;
+        }
         const int rem_gen = max_gen - out.generated_tokens;
         const int avail_ctx = max_ctx - static_cast<int>(pos) - pinned_extra_cells - 2;
         // Scale leaf budget at very long contexts to keep llama_memory_seq_cp O(pos * leaves) metadata scan < ~2ms
@@ -3063,6 +3089,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     jstring jQuestionsJson,
     jboolean jThrottled
 ) {
+    ScopedLiveWaiter live_waiter;
     std::lock_guard<std::mutex> lock(g_state.mu);
     if (!g_state.model || !g_state.ctx) {
         return env->NewStringUTF("{\"ok\":false,\"error\":\"model_not_loaded\"}");
@@ -3105,6 +3132,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeEvaluateFastQa
     jstring jQuestionsJson,
     jboolean jThrottled
 ) {
+    ScopedLiveWaiter live_waiter;
     std::lock_guard<std::mutex> lock(g_state.mu);
     if (!g_state.model || !g_state.ctx) {
         return env->NewStringUTF("{\"ok\":false,\"error\":\"model_not_loaded\"}");
@@ -3520,7 +3548,10 @@ static bool measure_ordered_prompt(JNIEnv * env, jobjectArray payloads, const st
 
 static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & prompt, jobjectArray payloads,
                                             std::vector<OrderedMedia> & media, jint pin_bytes, bool throttled,
-                                            jint requested_max_tokens) {
+                                            jint requested_max_tokens, bool is_background) {
+    ScopedBackgroundCall bg_guard(is_background);
+    if (is_background) pin_bytes = -1;
+    if (should_abort_background()) return nullptr;
     llama_memory_t mem = llama_get_memory(g_state.ctx);
     if (!mem || prompt.empty() || prompt.size() > INT32_MAX - 16) return nullptr;
     if (pin_bytes < -1) pin_bytes = 0;
@@ -3632,7 +3663,10 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
     int reused_media = 0, audio = 0, prefix_audio = 0;
     index = 0;
     for (const auto & segment : segments) {
-        if (!ok) break;
+        if (!ok || should_abort_background()) {
+            ok = false;
+            break;
+        }
         const bool want_logits = segment.end_pos == prompt_pos;
         if (segment.type == ChatSegmentType::TEXT) {
             if (pos >= segment.end_pos) continue;
@@ -3674,13 +3708,19 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
         clear_seq0_only_locked();
         return nullptr;
     }
-    if (!result.committed_kv_tokens.empty()) {
-        const auto end = pos + static_cast<llama_pos>(result.committed_kv_tokens.size());
-        segments.push_back({ChatSegmentType::TEXT, std::move(result.committed_kv_tokens), {}, pos, end});
+    if (is_background) {
+        // Atomically scrub ephemeral background KV (Dreaming/Digest) from seq_id = 0 under g_state.mu
+        // while keeping pinned live session prefix (seq_id = 1) hot and never racing with preempting FastQA!
+        clear_seq0_only_locked();
+    } else {
+        if (!result.committed_kv_tokens.empty()) {
+            const auto end = pos + static_cast<llama_pos>(result.committed_kv_tokens.size());
+            segments.push_back({ChatSegmentType::TEXT, std::move(result.committed_kv_tokens), {}, pos, end});
+        }
+        g_state.active_seq0_segments = std::move(segments);
+        g_state.active_chat_kv_toks = leading_chat_tokens(g_state.active_seq0_segments);
+        g_state.seq0_is_chat = true;
     }
-    g_state.active_seq0_segments = std::move(segments);
-    g_state.active_chat_kv_toks = leading_chat_tokens(g_state.active_seq0_segments);
-    g_state.seq0_is_chat = true;
     g_state.last_chat_prompt_tokens = prompt_pos;
     g_state.last_chat_cached_tokens = cached_pos;
     g_state.last_chat_cache_source_seq = cached_pos > 0 ? (use_live ? 0 : 1) : -1;
@@ -3700,11 +3740,23 @@ static jstring complete_ordered_chat_locked(JNIEnv * env, const std::string & pr
 
 } // namespace
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeRequestBackgroundCancel(
+    JNIEnv *, jobject, jboolean jCancel
+) {
+    // Lock-free atomic preemption flag: interrupts an active background digest even while it holds g_state.mu!
+    g_cancel_background_requested.store(jCancel == JNI_TRUE, std::memory_order_release);
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocalMultimodalOrdered(
     JNIEnv * env, jobject, jstring jFormattedPrompt, jobjectArray jMediaPayloads, jintArray jMediaTypes,
-    jobjectArray jMediaHashes, jint jPinPrefixUtf8Bytes, jboolean jThrottled, jint jMaxTokens
+    jobjectArray jMediaHashes, jint jPinPrefixUtf8Bytes, jboolean jThrottled, jint jMaxTokens,
+    jboolean jIsBackground
 ) {
+    const bool is_bg = (jIsBackground == JNI_TRUE);
+    std::unique_ptr<ScopedLiveWaiter> live_waiter;
+    if (!is_bg) live_waiter = std::make_unique<ScopedLiveWaiter>();
     std::lock_guard<std::mutex> lock(g_state.mu);
     if (!g_state.model || !g_state.ctx || !jFormattedPrompt) return nullptr;
     try {
@@ -3712,7 +3764,9 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocalM
         if (env->ExceptionCheck()) return nullptr;
         std::vector<OrderedMedia> media;
         if (!read_ordered_media(env, jMediaPayloads, jMediaTypes, jMediaHashes, media)) return nullptr;
-        return complete_ordered_chat_locked(env, prompt, jMediaPayloads, media, jPinPrefixUtf8Bytes, jThrottled == JNI_TRUE, jMaxTokens);
+        return complete_ordered_chat_locked(
+            env, prompt, jMediaPayloads, media, jPinPrefixUtf8Bytes, jThrottled == JNI_TRUE, jMaxTokens, is_bg
+        );
     } catch (...) {
         // An allocation may have failed between a native KV mutation and updating its metadata.
         clear_all_kv_locked();
@@ -4133,6 +4187,7 @@ Java_com_miloco_core_inference_UnifiedNativeInferenceEngine_nativeCompleteLocal(
     jstring jFormattedPrompt,
     jboolean jThrottled
 ) {
+    ScopedLiveWaiter live_waiter;
     std::lock_guard<std::mutex> lock(g_state.mu);
     if (!g_state.model || !g_state.ctx || !jFormattedPrompt) return nullptr;
 

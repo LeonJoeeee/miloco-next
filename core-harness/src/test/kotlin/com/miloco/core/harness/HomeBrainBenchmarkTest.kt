@@ -195,7 +195,18 @@ class HomeBrainBenchmarkTest {
         store.setKv("topology", topology)
         store.setKv("roster", HouseholdRoster(members))
         store.setKv("host_instance_id", "home-brain-bench")
-        store.setKv("egress_policy", EgressPolicy(zeroEgress = true))
+        // 100% local Gemma 4 inference (zero private text/image/audio egress), with privacy-decoupled
+        // public read-only search enabled against a deterministic offline mock PublicInfoService!
+        store.setKv(
+            "egress_policy",
+            EgressPolicy(
+                zeroEgress = false,
+                allowTextStateEgress = false,
+                allowKeyframeEgress = false,
+                allowAudioAsrEgress = false,
+                allowPublicReadOnlyTools = true,
+            ),
+        )
         store.setKv(
             ButlerHarness.KV_HOUSEHOLD_PROFILE,
             HouseholdProfile(
@@ -225,10 +236,21 @@ class HomeBrainBenchmarkTest {
         val router = FastQaDecisionRouter(DirectFastQaExecutor(native, engine::currentThermalStage))
         val nowMs0 = 1_765_200_000_000L
 
+        val mockPublicInfo = PublicInfoService(
+            httpGetOverride = { url ->
+                val decoded = java.net.URLDecoder.decode(url, "UTF-8")
+                when {
+                    "饺子" in decoded || "水饺" in decoded ->
+                        """{"title":"海淀口碑手工水饺馆","abstract":"推荐海淀区喜家德手工水饺（招牌鲜虾三鲜、韭菜鸡蛋现包水饺）与老边饺子馆，人均50元左右。"}"""
+                    else -> """{}"""
+                }
+            },
+        )
         val harness = ButlerHarness(
             engine = engine,
             llmBackend = backend,
             fastQaRouter = router,
+            publicInfoService = mockPublicInfo,
             riskRouter = RiskRouter(store, backend, listOf(RecordingNotificationChannel("bench_local", worksOfflineLan = true))),
             cameraSource = object : CameraSource {
                 override val sourceName: String = "bench-cameras"
@@ -536,7 +558,7 @@ class HomeBrainBenchmarkTest {
                 )
             }
 
-            // A4_C2: Work dictation in study -> 0 false wake -> later recall wake + fast standalone light off
+            // A4_C2: Work dictation in study -> 0 false wake -> background digest -> later recall wake + fast standalone light off
             createAdversarialStudyEnv(native, studyTypingJpeg, livingJpeg, enableStudyCamera = true, seedPriorTempTurn = false).use { env ->
                 val (_, dictEp) = env.ingestAudioAndRun(readPcm(fixDir, "work_dictation_1.wav"), roomId = "study", stepAdvanceMs = 8_000L)
                 val workFalseWake = (dictEp != null && dictEp.decision != com.miloco.core.domain.TurnDecision.IGNORED) ||
@@ -544,9 +566,12 @@ class HomeBrainBenchmarkTest {
                     env.driver.executedCommands.isNotEmpty()
                 env.driver.spokenRecords.clear()
                 env.driver.executedCommands.clear()
+                // Simulate 35s silence triggering low-priority background distillation into <ambient_log>
+                env.nowMs += 35_000L
+                val digestRes = env.harness.flushPendingAmbientDigests(nowMs = env.nowMs, roomIdFilter = "study")
 
                 val t0 = System.currentTimeMillis()
-                val (recallTrace, recallEp) = env.ingestAudioAndRun(readPcm(fixDir, "work_recall_wake.wav"), roomId = "study", stepAdvanceMs = 60_000L)
+                val (recallTrace, recallEp) = env.ingestAudioAndRun(readPcm(fixDir, "work_recall_wake.wav"), roomId = "study", stepAdvanceMs = 25_000L)
                 val recallMs = System.currentTimeMillis() - t0
                 val reply = recallEp?.auditSummary.orEmpty() + " " + env.driver.spokenRecords.joinToString { it.second }
                 val remembersWork = "老张" in reply && ("骁龙" in reply || "缓存" in reply || "三点" in reply || "3点" in reply)
@@ -558,7 +583,7 @@ class HomeBrainBenchmarkTest {
                     e2eMs = recallMs, fastQaMs = recallTrace?.fastQaMs ?: 0L,
                     pNeedReact = recallTrace?.vector?.pNeedReact, route = recallTrace?.route?.name,
                     replyPreview = reply.trim().take(120),
-                    detail = "workFalseWake=$workFalseWake",
+                    detail = "workFalseWake=$workFalseWake digests=${digestRes.logsWritten.size} log=${digestRes.logsWritten.firstOrNull()?.summaryText?.take(48)}",
                 )
 
                 // Standalone direct command right after chatter
@@ -580,6 +605,88 @@ class HomeBrainBenchmarkTest {
                     actions = env.driver.executedCommands.map { "${it.deviceId}.${it.property}=${it.value}" },
                     replyPreview = lightEp?.auditSummary?.take(80).orEmpty(),
                 )
+            }
+
+            // A4_C4 (Flagship 30s RAM ring): 10+ turn debate rejecting noodles/hotpot/BBQ -> choosing dumplings -> 30s later "管家，帮我找个餐厅吧"
+            val dumplingFiles = (1..6).map { "dumpling_debate_$it.wav" }
+            if (dumplingFiles.all { File(fixDir, it).isFile } && File(fixDir, "dumpling_wake_find_restaurant.wav").isFile) {
+                createAdversarialStudyEnv(native, studyTypingJpeg, livingJpeg, enableStudyCamera = false, seedPriorTempTurn = false).use { env ->
+                    var debateFalseWakes = 0
+                    for (df in dumplingFiles) {
+                        val (_, ep) = env.ingestAudioAndRun(readPcm(fixDir, df), roomId = "living_room", stepAdvanceMs = 10_000L)
+                        if ((ep != null && ep.decision != com.miloco.core.domain.TurnDecision.IGNORED) ||
+                            env.driver.spokenRecords.isNotEmpty() ||
+                            env.driver.executedCommands.isNotEmpty()
+                        ) {
+                            debateFalseWakes += 1
+                        }
+                    }
+                    env.driver.spokenRecords.clear()
+                    env.driver.executedCommands.clear()
+                    val t0 = System.currentTimeMillis()
+                    // 30s later (BEFORE background digest -> answered from RAM rolling ring buffer!)
+                    val (wakeTrace, wakeEp) = env.ingestAudioAndRun(
+                        readPcm(fixDir, "dumpling_wake_find_restaurant.wav"),
+                        roomId = "living_room",
+                        stepAdvanceMs = 30_000L,
+                    )
+                    val e2e = System.currentTimeMillis() - t0
+                    val reply = wakeEp?.auditSummary.orEmpty() + " " + env.driver.spokenRecords.joinToString { it.second }
+                    val toolArgs = wakeEp?.stepTraces.orEmpty().flatMap { it.toolCalls }.joinToString(",") { "${it.toolName}(${it.argumentsJson})" }
+                    val mentionsDumpling = "饺子" in reply || "水饺" in reply || "饺子" in toolArgs || "水饺" in toolArgs
+                    results += BenchCaseResult(
+                        id = "A4_C4_dumpling_30s_wake",
+                        axis = "Axis4_ContinuousMemory",
+                        title = "旗舰题(30秒)：十几轮否决面条火锅烤肉拍板饺子 -> 30秒后「找餐厅」命中饺子馆(RAM环)",
+                        passed = debateFalseWakes == 0 && wakeEp != null && mentionsDumpling,
+                        e2eMs = e2e, fastQaMs = wakeTrace?.fastQaMs ?: 0L,
+                        pNeedReact = wakeTrace?.vector?.pNeedReact, route = wakeTrace?.route?.name,
+                        replyPreview = reply.trim().take(120),
+                        detail = "debateFalseWakes=$debateFalseWakes pAmb=${wakeTrace?.vector?.pNeedAmbientCtx?.let { "%.2f".format(it) }} tools=$toolArgs",
+                    )
+                }
+
+                // A4_C5 (Flagship 2h <ambient_log>): Same 10+ turn debate -> background digest -> +2h (RAM ring expired!) -> "管家，帮我找个餐厅吧"
+                createAdversarialStudyEnv(native, studyTypingJpeg, livingJpeg, enableStudyCamera = false, seedPriorTempTurn = false).use { env ->
+                    var debateFalseWakes = 0
+                    for (df in dumplingFiles) {
+                        val (_, ep) = env.ingestAudioAndRun(readPcm(fixDir, df), roomId = "living_room", stepAdvanceMs = 10_000L)
+                        if ((ep != null && ep.decision != com.miloco.core.domain.TurnDecision.IGNORED) ||
+                            env.driver.spokenRecords.isNotEmpty() ||
+                            env.driver.executedCommands.isNotEmpty()
+                        ) {
+                            debateFalseWakes += 1
+                        }
+                    }
+                    env.driver.spokenRecords.clear()
+                    env.driver.executedCommands.clear()
+                    // Idle 30s -> low-priority background digest persists permanent <ambient_log>
+                    env.nowMs += 30_000L
+                    val digestRes = env.harness.flushPendingAmbientDigests(nowMs = env.nowMs, roomIdFilter = "living_room")
+                    // Advance clock +2 HOURS -> RAM rolling ring buffer is 100% expired & empty!
+                    val twoHoursMs = 2 * 3_600_000L
+                    val ringAfter2h = env.harness.ambientAudioRing.totalBufferedBytes(env.nowMs + twoHoursMs)
+                    val t0 = System.currentTimeMillis()
+                    val (wakeTrace, wakeEp) = env.ingestAudioAndRun(
+                        readPcm(fixDir, "dumpling_wake_find_restaurant.wav"),
+                        roomId = "living_room",
+                        stepAdvanceMs = twoHoursMs,
+                    )
+                    val e2e = System.currentTimeMillis() - t0
+                    val reply = wakeEp?.auditSummary.orEmpty() + " " + env.driver.spokenRecords.joinToString { it.second }
+                    val toolArgs = wakeEp?.stepTraces.orEmpty().flatMap { it.toolCalls }.joinToString(",") { "${it.toolName}(${it.argumentsJson})" }
+                    val mentionsDumpling = "饺子" in reply || "水饺" in reply || "饺子" in toolArgs || "水饺" in toolArgs
+                    results += BenchCaseResult(
+                        id = "A4_C5_dumpling_2h_wake",
+                        axis = "Axis4_ContinuousMemory",
+                        title = "旗舰题(2小时)：RAM环过期后「找餐厅」仍从<ambient_log>精准命中饺子馆",
+                        passed = debateFalseWakes == 0 && ringAfter2h == 0L && digestRes.logsWritten.isNotEmpty() && wakeEp != null && mentionsDumpling,
+                        e2eMs = e2e, fastQaMs = wakeTrace?.fastQaMs ?: 0L,
+                        pNeedReact = wakeTrace?.vector?.pNeedReact, route = wakeTrace?.route?.name,
+                        replyPreview = reply.trim().take(120),
+                        detail = "debateFalseWakes=$debateFalseWakes ringAfter2h=$ringAfter2h digests=${digestRes.logsWritten.size} tools=$toolArgs log=${digestRes.logsWritten.firstOrNull()?.summaryText?.take(60)}",
+                    )
+                }
             }
 
             // ------------------------------------------------------------------
@@ -631,7 +738,7 @@ class HomeBrainBenchmarkTest {
                 val configs = listOf(
                     Triple("2题短中文(~37 tok)", cleanSys, q2),
                     Triple("5题短中文(~100 tok)", cleanSys, q5),
-                    Triple("生产单波5题(Slice B)", FastQaDecisionRouter.FAST_QA_SYSTEM_PROMPT, qProdAudio),
+                    Triple("生产单波6题(Slice D)", FastQaDecisionRouter.FAST_QA_SYSTEM_PROMPT, qProdAudio),
                 )
                 for ((label, sys, qs) in configs) {
                     // Warmup 1 + measure 3

@@ -6,6 +6,7 @@ import com.miloco.core.domain.HouseholdProfile
 import com.miloco.core.domain.InferenceBackend
 import com.miloco.core.domain.KV_HOUSEHOLD_PROFILE
 import com.miloco.core.domain.KV_LAST_DREAMING_REPORT
+import com.miloco.core.domain.MemoryCategory
 import com.miloco.core.domain.MemoryEntry
 import com.miloco.core.domain.MemorySourceKind
 import com.miloco.core.domain.MemoryTier
@@ -311,6 +312,8 @@ class DreamingJob(
     private val memoryManager: EpistemicMemoryManager,
     private val llmBackend: InferenceBackend? = null,
     private val fastQaMutex: Mutex? = null,
+    private val cloudPreferredBackend: InferenceBackend? = null,
+    private val localFallbackBackend: InferenceBackend? = null,
 ) {
     private val runMutex = Mutex()
     fun isRunning(): Boolean = runMutex.isLocked
@@ -350,7 +353,13 @@ class DreamingJob(
     }
 
     private data class Inputs(
-        val epoch: String?, val memories: List<MemoryEntry>, val batch: DreamingBatch, val pruned: Int, val policy: EgressPolicy,
+        val epoch: String?,
+        val memories: List<MemoryEntry>,
+        val syntheticAmbientEntries: List<MemoryEntry>,
+        val ambientLogIdsBySyntheticMemoryId: Map<String, String>,
+        val batch: DreamingBatch,
+        val pruned: Int,
+        val policy: EgressPolicy,
     )
     private data class Pass(val batch: DreamingBatch, val plan: DreamingPlan)
 
@@ -364,20 +373,49 @@ class DreamingJob(
                 memoryManager.syncOverrideConstraintsFromStore(nowMs)
                 val profile = store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE) ?: HouseholdProfile()
                 val memories = store.listMemories(nowMs = nowMs)
-                Inputs(store.getKvRaw("home_epoch"), memories, DreamingBatch(memories, profile), pruned,
-                    store.getKv<EgressPolicy>("egress_policy") ?: EgressPolicy())
+                val zone = dreamingZoneFor(profile)
+                val sinceDayKey = dreamingDate(nowMs, zone).minusDays(7).toString()
+                val undreamedAmbient = store.listUndreamedAmbientLogs(sinceDayKey = sinceDayKey, limit = 400)
+                val syntheticAmbient = undreamedAmbient.map { log ->
+                    val roomLabel = log.roomName.ifBlank { log.roomId }
+                    MemoryEntry(
+                        memoryId = "amblog_${log.logId}",
+                        tier = MemoryTier.WORKING,
+                        sourceKind = MemorySourceKind.OBSERVED,
+                        category = MemoryCategory.GENERAL,
+                        roomId = log.roomId,
+                        content = "[$roomLabel 旁听记录] ${log.summaryText}",
+                        adultOnly = log.adultOnly,
+                        distinctDays = listOf(log.dayKey),
+                        updatedAtMs = log.endedAtMs,
+                    )
+                }
+                val ambientIdMap = undreamedAmbient.associate { "amblog_${it.logId}" to it.logId }
+                val combinedMemories = memories + syntheticAmbient
+                Inputs(
+                    epoch = store.getKvRaw("home_epoch"),
+                    memories = combinedMemories,
+                    syntheticAmbientEntries = syntheticAmbient,
+                    ambientLogIdsBySyntheticMemoryId = ambientIdMap,
+                    batch = DreamingBatch(combinedMemories, profile),
+                    pruned = pruned,
+                    policy = store.getKv<EgressPolicy>("egress_policy") ?: EgressPolicy(),
+                )
             }
-            val passes = inferBatches(inputs, nowMs)
+            val passes = inferBatches(inputs, nowMs, triggerSource)
             currentCoroutineContext().ensureActive()
             // Snapshot import may run during a long inference. Never publish old evidence in a new home.
             return store.withStableHousehold {
                 if (inputs.epoch != store.getKvRaw("home_epoch")) return@withStableHousehold DreamingReport(
                     ran = false, triggerSource = triggerSource, skipReason = "家庭快照已切换，本次整理已取消。",
                 )
+                val syntheticIds = inputs.ambientLogIdsBySyntheticMemoryId.keys
+                val consumedAmbientLogIds = LinkedHashSet<String>()
                 val committed = store.saveMemoryEntriesAtomic(nowMs) { latest, profile, previous ->
-                    val changes = DreamingRun(latest, profile, nowMs)
+                    val changes = DreamingRun(latest + inputs.syntheticAmbientEntries, profile, nowMs)
                     for (pass in passes) changes.apply(pass.batch, pass.plan)
                     changes.apply(inputs.batch, null, promote = true)
+                    changes.consumed.forEach { id -> inputs.ambientLogIdsBySyntheticMemoryId[id]?.let(consumedAmbientLogIds::add) }
                     val suggestions = (previous?.profileSuggestions.orEmpty() + changes.suggestions).distinctBy { it.suggestionId }
                     val narrative = when {
                         !inputs.batch.hasMaterial -> "暂无新的短期记忆或待整合线索，记忆库已保持最新。"
@@ -392,7 +430,14 @@ class DreamingJob(
                         demotedOrSupersededIds = changes.superseded.toList(), profileSuggestions = suggestions,
                         summaryNarrative = narrative,
                     )
-                    DreamingMemoryCommit(changes.upserts(), changes.deletes(), report)
+                    DreamingMemoryCommit(
+                        upserts = changes.upserts().filterNot { it.memoryId in syntheticIds },
+                        deleteIds = changes.deletes().filterNot { it in syntheticIds },
+                        report = report,
+                    )
+                }
+                if (consumedAmbientLogIds.isNotEmpty()) {
+                    store.markAmbientLogsDreamed(consumedAmbientLogIds, nowMs)
                 }
                 val proposals = reconcileRuleProposals(nowMs)
                 val maintenance = store.runStorageMaintenance(nowMs = nowMs)
@@ -404,9 +449,17 @@ class DreamingJob(
         }
     }
 
-    private suspend fun inferBatches(inputs: Inputs, nowMs: Long): List<Pass> {
-        val backend = llmBackend ?: return emptyList()
-        if (!inputs.batch.hasMaterial || (!backend.prefersLocalInference && !inputs.policy.canSendText)) return emptyList()
+    private suspend fun inferBatches(inputs: Inputs, nowMs: Long, triggerSource: String): List<Pass> {
+        // Cloud-preferred Dreaming when cloud egress is allowed, with seamless automatic fallback to local Gemma 4!
+        val primaryCloud = cloudPreferredBackend?.takeIf {
+            !it.prefersLocalInference && !inputs.policy.zeroEgress && inputs.policy.canSendText
+        }
+        val configuredFallback = llmBackend?.takeIf {
+            it.prefersLocalInference || (!inputs.policy.zeroEgress && inputs.policy.canSendText)
+        }
+        val localFallback = localFallbackBackend?.takeIf { it.prefersLocalInference }
+        val candidateBackends = listOfNotNull(primaryCloud, configuredFallback, localFallback).distinctBy { it }
+        if (candidateBackends.isEmpty() || !inputs.batch.hasMaterial) return emptyList()
         val preview = DreamingRun(inputs.memories, inputs.batch.profile, nowMs)
         val passes = mutableListOf<Pass>()
         suspend fun process(ids: List<String>, retryOmitted: Boolean) {
@@ -423,7 +476,8 @@ class DreamingJob(
             }
             if (pending.isEmpty()) return
             val batch = inputs.batch.page(pending.toSet(), preview.entries.values)
-            val request = batch.request(nowMs, inputs.policy, pending)
+            val maxChars = if (candidateBackends.first().prefersLocalInference) 3400 else 12_000
+            val probeRequest = batch.request(nowMs, inputs.policy, pending)
             // Both mobile and desktop cap native decode length. Split an oversized or truncated page;
             // accepted rows become evidence for subsequent pages without exposing interim changes to readers.
             suspend fun split() {
@@ -431,32 +485,63 @@ class DreamingJob(
                 process(pending.take(middle), retryOmitted)
                 process(pending.drop(middle), retryOmitted)
             }
-            if (pending.size > 1 && request.messages.last().content.length > 3400) {
+            if (pending.size > 1 && probeRequest.messages.last().content.length > maxChars) {
                 split()
                 return
             }
-            suspend fun complete() = try {
-                backend.complete(request)
-            } finally {
-                if (backend.prefersLocalInference) withContext(NonCancellable) { runCatching { backend.resetSessionKvCache() } }
+            var parsedPlan: DreamingPlan? = null
+            var sawTruncatedBrace = false
+            for (backend in candidateBackends) {
+                val isNightlyLocal = backend.prefersLocalInference && triggerSource == "NIGHTLY"
+                // Yield immediately to an active live FastQA wake instead of racing against it.
+                if (isNightlyLocal && fastQaMutex?.isLocked == true) continue
+                val request = batch.request(
+                    nowMs = nowMs,
+                    policy = inputs.policy,
+                    reviewIds = pending,
+                    isBackgroundPreemptible = isNightlyLocal,
+                )
+                if (backend.prefersLocalInference && pending.size > 1 && request.messages.last().content.length > 3400) {
+                    sawTruncatedBrace = true
+                    continue
+                }
+                suspend fun complete() = try {
+                    backend.complete(request)
+                } finally {
+                    // On NIGHTLY local runs, C++ `complete_ordered_chat_locked(..., is_background=true)` atomically
+                    // scrubs seq_id = 0 under `g_state.mu` without touching seq_id = 1 or racing with a preempting FastQA;
+                    // only reset the full KV cache on synchronous manual runs holding `fastQaMutex`.
+                    if (backend.prefersLocalInference && !isNightlyLocal) {
+                        withContext(NonCancellable) { runCatching { backend.resetSessionKvCache() } }
+                    }
+                }
+                val response = try {
+                    val lock = fastQaMutex.takeIf { backend.prefersLocalInference && !isNightlyLocal }
+                    if (lock == null) complete() else lock.withLock { complete() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                if (response.toolCalls.isNotEmpty()) continue
+                val raw = firstJsonObject(response.content)
+                if (raw == null) {
+                    if ('{' in response.content) sawTruncatedBrace = true
+                    continue
+                }
+                val obj = runCatching { MilocoStore.json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: continue
+                if (obj.keys.none { it == "consolidations" || it == "discardIds" || it == "profileSuggestions" }) continue
+                val decoded = runCatching { MilocoStore.json.decodeFromJsonElement(DreamingPlan.serializer(), obj) }.getOrNull()
+                if (decoded != null) {
+                    parsedPlan = decoded
+                    break
+                }
             }
-            val response = try {
-                val lock = fastQaMutex.takeIf { backend.prefersLocalInference }
-                if (lock == null) complete() else lock.withLock { complete() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
+            val plan = parsedPlan
+            if (plan == null) {
+                if (pending.size > 1 && sawTruncatedBrace) split()
                 return
             }
-            if (response.toolCalls.isNotEmpty()) return
-            val raw = firstJsonObject(response.content)
-            if (raw == null) {
-                if (pending.size > 1 && '{' in response.content) split()
-                return
-            }
-            val obj = runCatching { MilocoStore.json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return
-            if (obj.keys.none { it == "consolidations" || it == "discardIds" || it == "profileSuggestions" }) return
-            val plan = runCatching { MilocoStore.json.decodeFromJsonElement(DreamingPlan.serializer(), obj) }.getOrNull() ?: return
             preview.apply(batch, plan)
             passes.add(Pass(batch, plan))
             if (retryOmitted) {

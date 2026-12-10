@@ -6,6 +6,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import com.miloco.core.domain.ActionLedgerEntry
 import com.miloco.core.domain.ActionLedgerStatus
+import com.miloco.core.domain.AmbientLogEntry
 import com.miloco.core.domain.ApplianceState
 import com.miloco.core.domain.CooldownSummary
 import com.miloco.core.domain.DeviceInfo
@@ -536,6 +537,36 @@ class MilocoStore private constructor(
                 proposal_id TEXT PRIMARY KEY,
                 created_at_ms INTEGER NOT NULL,
                 record_json TEXT NOT NULL
+            );
+            """.trimIndent(),
+        )
+        connection.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS ambient_logs (
+                log_id TEXT PRIMARY KEY,
+                day_key TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                room_name TEXT NOT NULL DEFAULT '',
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms INTEGER NOT NULL,
+                summary_text TEXT NOT NULL,
+                adult_only INTEGER NOT NULL DEFAULT 0,
+                dreamed_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL
+            );
+            """.trimIndent(),
+        )
+        connection.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_ambient_logs_day_ended ON ambient_logs(day_key, ended_at_ms);",
+        )
+        connection.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS ambient_logs_fts USING fts5(
+                log_id UNINDEXED,
+                day_key UNINDEXED,
+                room_id,
+                summary_text UNINDEXED,
+                indexed_tokens
             );
             """.trimIndent(),
         )
@@ -1626,6 +1657,7 @@ class MilocoStore private constructor(
             connection.execSQL("DELETE FROM session_turns;")
             val cleared = queryChangesRaw()
             connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
+            upsertKvRaw("ambient_log_hot_cutoff_ms", nowMs.toString())
             if (situationKey != null) {
                 readKvRaw(situationKey)?.let { raw ->
                     val current = json.decodeFromString<LivingSituationState>(raw)
@@ -1636,6 +1668,200 @@ class MilocoStore private constructor(
             cleared
         }
     }
+
+    suspend fun getAmbientLogHotCutoffMs(): Long =
+        getKvRaw("ambient_log_hot_cutoff_ms")?.toLongOrNull() ?: 0L
+
+    suspend fun appendAmbientLog(entry: AmbientLogEntry) = dbMutex.withLock {
+        val clean = entry.summaryText.trim()
+        if (clean.isEmpty()) return@withLock
+        inTransaction {
+            appendAmbientLogRaw(entry, clean)
+        }
+    }
+
+    /**
+     * Atomically appends an [AmbientLogEntry] only if the household epoch and caller-supplied
+     * revocation guard (audio/perception generation, pause state) still match INSIDE `withStableHousehold`
+     * + `dbMutex`, preventing a revoked or pre-snapshot-import digest from leaking into another household's DB.
+     */
+    suspend fun appendAmbientLogIfUnchanged(
+        entry: AmbientLogEntry,
+        expectedHomeEpoch: String?,
+        guard: () -> Boolean = { true },
+    ): Boolean = withStableHousehold {
+        val clean = entry.summaryText.trim()
+        if (clean.isEmpty()) return@withStableHousehold false
+        dbMutex.withLock {
+            inTransaction {
+                if (readKvRaw("home_epoch") != expectedHomeEpoch || !guard()) {
+                    return@inTransaction false
+                }
+                appendAmbientLogRaw(entry, clean)
+                true
+            }
+        }
+    }
+
+    private fun appendAmbientLogRaw(entry: AmbientLogEntry, clean: String) {
+        connection.prepare(
+            """
+            INSERT INTO ambient_logs(
+                log_id, day_key, room_id, room_name, started_at_ms, ended_at_ms,
+                summary_text, adult_only, dreamed_at_ms, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(log_id) DO UPDATE SET
+                summary_text = excluded.summary_text,
+                adult_only = MAX(ambient_logs.adult_only, excluded.adult_only),
+                ended_at_ms = MAX(ambient_logs.ended_at_ms, excluded.ended_at_ms)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, entry.logId)
+            stmt.bindText(2, entry.dayKey)
+            stmt.bindText(3, entry.roomId)
+            stmt.bindText(4, entry.roomName)
+            stmt.bindLong(5, entry.startedAtMs)
+            stmt.bindLong(6, entry.endedAtMs)
+            stmt.bindText(7, clean)
+            stmt.bindLong(8, if (entry.adultOnly) 1L else 0L)
+            entry.dreamedAtMs?.let { stmt.bindLong(9, it) } ?: stmt.bindNull(9)
+            stmt.bindLong(10, entry.createdAtMs)
+            stmt.step()
+        }
+        connection.prepare("DELETE FROM ambient_logs_fts WHERE log_id = ?").use { stmt ->
+            stmt.bindText(1, entry.logId)
+            stmt.step()
+        }
+        connection.prepare(
+            "INSERT INTO ambient_logs_fts(log_id, day_key, room_id, summary_text, indexed_tokens) VALUES (?, ?, ?, ?, ?)",
+        ).use { stmt ->
+            stmt.bindText(1, entry.logId)
+            stmt.bindText(2, entry.dayKey)
+            stmt.bindText(3, entry.roomId)
+            stmt.bindText(4, clean)
+            stmt.bindText(5, segmentCjkForFtsIndex("${entry.roomName} $clean"))
+            stmt.step()
+        }
+    }
+
+    suspend fun listAmbientLogsForDay(
+        dayKey: String,
+        includeAdultOnly: Boolean = true,
+        afterEndedAtMs: Long = 0L,
+        limit: Int = 200,
+    ): List<AmbientLogEntry> = dbMutex.withLock {
+        connection.prepare(
+            """
+            SELECT log_id, day_key, room_id, room_name, started_at_ms, ended_at_ms,
+                   summary_text, adult_only, dreamed_at_ms, created_at_ms
+            FROM (
+                SELECT log_id, day_key, room_id, room_name, started_at_ms, ended_at_ms,
+                       summary_text, adult_only, dreamed_at_ms, created_at_ms
+                FROM ambient_logs
+                WHERE day_key = ?
+                  AND ended_at_ms > ?
+                  AND (? = 1 OR adult_only = 0)
+                ORDER BY ended_at_ms DESC, log_id DESC
+                LIMIT ?
+            )
+            ORDER BY ended_at_ms ASC, log_id ASC
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, dayKey)
+            stmt.bindLong(2, afterEndedAtMs)
+            stmt.bindLong(3, if (includeAdultOnly) 1L else 0L)
+            stmt.bindLong(4, limit.toLong())
+            val out = ArrayList<AmbientLogEntry>()
+            while (stmt.step()) out.add(readAmbientLogRow(stmt))
+            out
+        }
+    }
+
+    suspend fun listUndreamedAmbientLogs(
+        sinceDayKey: String,
+        includeAdultOnly: Boolean = true,
+        limit: Int = 400,
+    ): List<AmbientLogEntry> = dbMutex.withLock {
+        connection.prepare(
+            """
+            SELECT log_id, day_key, room_id, room_name, started_at_ms, ended_at_ms,
+                   summary_text, adult_only, dreamed_at_ms, created_at_ms
+            FROM ambient_logs
+            WHERE dreamed_at_ms IS NULL
+              AND day_key >= ?
+              AND (? = 1 OR adult_only = 0)
+            ORDER BY day_key ASC, ended_at_ms ASC, log_id ASC
+            LIMIT ?
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, sinceDayKey)
+            stmt.bindLong(2, if (includeAdultOnly) 1L else 0L)
+            stmt.bindLong(3, limit.toLong())
+            val out = ArrayList<AmbientLogEntry>()
+            while (stmt.step()) out.add(readAmbientLogRow(stmt))
+            out
+        }
+    }
+
+    suspend fun markAmbientLogsDreamed(logIds: Collection<String>, dreamedAtMs: Long) = dbMutex.withLock {
+        if (logIds.isEmpty()) return@withLock
+        inTransaction {
+            for (id in logIds) {
+                connection.prepare("UPDATE ambient_logs SET dreamed_at_ms = ? WHERE log_id = ? AND dreamed_at_ms IS NULL").use { stmt ->
+                    stmt.bindLong(1, dreamedAtMs)
+                    stmt.bindText(2, id)
+                    stmt.step()
+                }
+            }
+        }
+    }
+
+    suspend fun searchAmbientLogsFts(
+        query: String,
+        limit: Int = 8,
+        roomId: String? = null,
+        includeAdultOnly: Boolean = true,
+        afterEndedAtMs: Long = 0L,
+    ): List<AmbientLogEntry> = dbMutex.withLock {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return@withLock emptyList()
+        val normalizedQuery = transformCjkFtsQuery(cleanQuery)
+        connection.prepare(
+            """
+            SELECT a.log_id, a.day_key, a.room_id, a.room_name, a.started_at_ms, a.ended_at_ms,
+                   a.summary_text, a.adult_only, a.dreamed_at_ms, a.created_at_ms
+            FROM ambient_logs_fts f JOIN ambient_logs a ON a.log_id = f.log_id
+            WHERE ambient_logs_fts MATCH ?
+              AND a.ended_at_ms > ?
+              AND (? = 1 OR a.adult_only = 0)
+              AND (a.room_id = COALESCE(?, a.room_id))
+            ORDER BY a.ended_at_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, normalizedQuery)
+            stmt.bindLong(2, afterEndedAtMs)
+            stmt.bindLong(3, if (includeAdultOnly) 1L else 0L)
+            if (roomId.isNullOrBlank()) stmt.bindNull(4) else stmt.bindText(4, roomId)
+            stmt.bindLong(5, limit.toLong())
+            val out = ArrayList<AmbientLogEntry>()
+            while (stmt.step()) out.add(readAmbientLogRow(stmt))
+            out
+        }
+    }
+
+    private fun readAmbientLogRow(stmt: SQLiteStatement): AmbientLogEntry = AmbientLogEntry(
+        logId = stmt.getText(0),
+        dayKey = stmt.getText(1),
+        roomId = stmt.getText(2),
+        roomName = stmt.getText(3),
+        startedAtMs = stmt.getLong(4),
+        endedAtMs = stmt.getLong(5),
+        summaryText = stmt.getText(6),
+        adultOnly = stmt.getLong(7) != 0L,
+        dreamedAtMs = if (stmt.isNull(8)) null else stmt.getLong(8),
+        createdAtMs = stmt.getLong(9),
+    )
 
     suspend fun saveHandoverBriefing(briefing: HandoverBriefing) {
         setKv("handover_briefing", briefing)
@@ -1745,11 +1971,13 @@ class MilocoStore private constructor(
             connection.execSQL("DELETE FROM pending_emergencies;")
             connection.execSQL("DELETE FROM mihome_proposals;")
             connection.execSQL("DELETE FROM session_turns;")
+            connection.execSQL("DELETE FROM ambient_logs;")
+            connection.execSQL("DELETE FROM ambient_logs_fts;")
             connection.execSQL("DELETE FROM memories;")
             connection.execSQL("DELETE FROM memories_fts;")
             connection.execSQL("DELETE FROM scheduled_reminders;")
             connection.execSQL("DELETE FROM semantic_watches;")
-            connection.prepare("DELETE FROM kv_state WHERE key = 'handover_briefing'").use { it.step() }
+            connection.prepare("DELETE FROM kv_state WHERE key IN ('handover_briefing', 'ambient_log_hot_cutoff_ms')").use { it.step() }
 
             if (legacyMaskedCameraIds.isNotEmpty()) {
                 recordLegacyKeyframeEgressReset(payload.topology, legacyMaskedCameraIds, nowMs)

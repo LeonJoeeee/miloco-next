@@ -48,6 +48,8 @@ data class ChatMessage(
     val toolName: String? = null,
     val images: List<ChatImageAttachment> = emptyList(),
     val audio: ChatAudioAttachment? = null,
+    /** Chronological multi-audio attachments on a single USER turn (e.g. pre-wake ring chunks + wake audio, or <32K compaction). */
+    val orderedAudios: List<ChatAudioAttachment> = emptyList(),
     /** Assembly metadata for local prompt budgeting. Never inferred from resident-supplied text. */
     @Transient val isFewShot: Boolean = false,
     /** Static Layer-1b house context anchor placed after Few-Shots (pinned in KV cache, never evicted). */
@@ -56,7 +58,10 @@ data class ChatMessage(
     @Transient val isSyntheticTurn: Boolean = false,
     /** Intra-turn reasoning trace (`<|channel>thought`) preserved only within the active model turn per Gemma 4 template. */
     val reasoningContent: String? = null,
-)
+) {
+    fun allAudios(): List<ChatAudioAttachment> =
+        if (orderedAudios.isNotEmpty()) orderedAudios else listOfNotNull(audio)
+}
 
 @Serializable
 data class ChatToolSpec(
@@ -97,6 +102,8 @@ data class ChatCompletionRequest(
     val persistentPrefixEndMessageIndex: Int? = null,
     /** Original local SYSTEM tool declarations when a tool-loop step narrows the allowed [tools]. */
     val persistentPrefixTools: List<ChatToolSpec>? = null,
+    /** Low-priority background inference (e.g. ambient audio digest) that yields immediately when a live wake arrives. */
+    val isBackgroundPreemptible: Boolean = false,
 )
 
 @Serializable
@@ -227,6 +234,7 @@ data class DecisionVector(
     val pContinuation: Float? = null,
     val pNeedThink: Float? = null,
     val pNeedAmbientCtx: Float? = null,
+    val pWakeWord: Float? = null,
     val physicalHardAlarm: Boolean = false,
 ) {
     val voiceInterruptAllowed: Boolean
@@ -724,6 +732,20 @@ data class NotificationDelegationState(
     val mode: NotificationMode = NotificationMode.STANDALONE,
     val delegateEndpoint: String? = null,
     val lastChallengeVerifiedAtMs: Long? = null,
+)
+
+@Serializable
+data class AmbientLogEntry(
+    val logId: String,
+    val dayKey: String,
+    val roomId: String,
+    val roomName: String = "",
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val summaryText: String,
+    val adultOnly: Boolean = false,
+    val dreamedAtMs: Long? = null,
+    val createdAtMs: Long = endedAtMs,
 )
 
 @Serializable

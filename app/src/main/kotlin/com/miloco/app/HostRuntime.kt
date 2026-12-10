@@ -1780,6 +1780,14 @@ object HostRuntime {
                 localOfflineFallback = createdIsolatedClient,
                 egressPolicyProvider = { createdEngine.currentEgressPolicy() },
             )
+            val dreamingCloudBackend = if (llmBackend.prefersLocalInference) {
+                buildOptionalCloudDreamingBackend(
+                    selectedCloudModel = savedCloudModel(),
+                    egressPolicyProvider = { createdEngine.currentEgressPolicy() },
+                )
+            } else {
+                null
+            }
             val createdFastQaRouter = if (jevEnabled && createdIsolatedClient != null) {
                 FastQaDecisionRouter(
                     IsolatedFastQaExecutor(
@@ -1860,6 +1868,7 @@ object HostRuntime {
                     { jpg, label, q -> r.describeLocalImage(jpegBytes = jpg, cameraLabel = label, userQuestion = q) }
                 },
                 echoGuardProvider = { hostAcousticGate.echoGuard },
+                dreamingCloudBackend = dreamingCloudBackend,
             )
             butlerProgressForwardJob?.cancel()
             butlerProgressForwardJob = runtimeScope.launch {
@@ -2162,6 +2171,33 @@ object HostRuntime {
             peerHomeId = verifiedHomeId,
             peerEpoch = verifiedEpoch,
             peerInstanceId = verifiedInstanceId,
+        )
+    }
+
+    private fun buildOptionalCloudDreamingBackend(
+        selectedCloudModel: String,
+        egressPolicyProvider: () -> EgressPolicy,
+    ): InferenceBackend? {
+        val unsealedKey = unsealActiveGatewayKey()
+        val savedUrl = savedGatewayUrl()
+        val primary = selectedCloudModel.trim().ifEmpty { CuratedCloudModelCatalog.DEFAULT_MODEL_ID }
+        val fallbacks = listOf("mimo-v2.6-pro", "mimo-v2.6-flash", "deepseek-v4.1-flash", "gpt-6.1-terra")
+            .filter { it != primary }
+        val cfg = if (!unsealedKey.isNullOrEmpty()) {
+            LlmGatewayConfig(
+                baseUrl = LlmGatewayConfig.normalizeOpenAiV1Url(savedUrl),
+                apiKey = unsealedKey,
+                primaryModel = primary,
+                fallbackModels = fallbacks,
+                defaultReasoningEffort = "high",
+            )
+        } else {
+            LlmGatewayConfig.fromEnvOrDotenv()?.copy(primaryModel = primary, fallbackModels = fallbacks)
+        } ?: return null
+        return ResilientLlmRouter(
+            config = cfg,
+            localFallbackBackend = null,
+            liveEgressPolicyProvider = egressPolicyProvider,
         )
     }
 

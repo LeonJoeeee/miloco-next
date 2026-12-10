@@ -477,6 +477,7 @@ class UnifiedGemma4InferenceTest {
                     pinPrefixUtf8Bytes: Int,
                     thermalStage: ThermalStage,
                     maxTokens: Int,
+                    isBackground: Boolean,
                 ): String? {
                     capturedMmPrompt = prompt
                     capturedTypes = mediaItems.map { it.type }

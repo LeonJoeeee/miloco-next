@@ -78,6 +78,8 @@ import com.miloco.core.fusion.KernelSafetyGrant
 import com.miloco.core.fusion.MilocoEngine
 import com.miloco.core.fusion.WsEvent
 import com.miloco.core.inference.SupervisorIsolatedInferenceClient
+import com.miloco.core.inference.UnifiedLocalChatBackend
+import com.miloco.core.storage.AmbientAudioRingBuffer
 import com.miloco.core.storage.KeyframeDiskCache
 import com.miloco.core.storage.MilocoStore
 import com.miloco.core.storage.VolatileSessionAudioCache
@@ -310,12 +312,42 @@ class ButlerHarness(
     private val maxAgentSteps: Int = 8,
     private val maxDailyProactiveVisionFrames: Int = 180,
     private val volatileAudioCache: VolatileSessionAudioCache = VolatileSessionAudioCache(),
+    private val dreamingCloudBackend: InferenceBackend? = null,
 ) {
     val audioCache: VolatileSessionAudioCache get() = volatileAudioCache
+    val ambientAudioRing: AmbientAudioRingBuffer = AmbientAudioRingBuffer(
+        generationProvider = volatileAudioCache::currentGeneration,
+    )
     private val slowLaneMutex = Mutex()
     private val situationMutex = Mutex()
     private val fastQaMutex = Mutex()
-    val dreamingJob = dreamingJob ?: DreamingJob(engine.store, memoryManager, llmBackend, fastQaMutex)
+    private val localFastQaBackend: InferenceBackend? =
+        fastQaRouter?.let { FastQaLocalInferenceBackend(it.executor) }
+    val dreamingJob = dreamingJob ?: DreamingJob(
+        store = engine.store,
+        memoryManager = memoryManager,
+        llmBackend = llmBackend,
+        fastQaMutex = fastQaMutex,
+        cloudPreferredBackend = dreamingCloudBackend,
+        localFallbackBackend = localFastQaBackend.takeUnless { llmBackend.isLocalOnDevice },
+    )
+    val ambientDigestWorker: AmbientConversationDigestWorker = AmbientConversationDigestWorker(
+        store = engine.store,
+        ringBuffer = ambientAudioRing,
+        localBackendProvider = {
+            llmBackend.takeIf { it.isLocalOnDevice && it.supportsAudio }
+                ?: localFastQaBackend?.takeIf { it.supportsAudio }
+        },
+        roomNameResolver = { roomId -> engine.worldSummary().topology.roomName(roomId) },
+        zoneProvider = { cachedHouseholdZone },
+        thermalStageProvider = engine::currentThermalStage,
+        isPerceptionPaused = engine::isPerceptionPaused,
+        currentAudioGeneration = volatileAudioCache::currentGeneration,
+        currentPerceptionGeneration = engine::currentPerceptionGeneration,
+        fastQaMutex = fastQaMutex,
+    )
+    @Volatile
+    private var cachedHouseholdZone: ZoneId = ZoneId.of("Asia/Shanghai")
     private val submittedVisionFrameIds = LinkedHashMap<String, Long>(256, 0.75f, true)
     private var visionOutDayKey: String = ""
     private var visionOutCountToday: Int = 0
@@ -352,6 +384,7 @@ class ButlerHarness(
 
     init {
         engine.registerSessionAudio(volatileAudioCache, llmBackend::resetSessionKvCache)
+        engine.registerAmbientAudioRingBuffer(ambientAudioRing)
         fastQaRouter?.let { engine.registerSessionKvResetter(it::resetNativeCache) }
         // Wire live WebSocket alert emission so `companion_ws_push` delivers real WS events to clients & UI!
         riskRouter.addOrReplaceChannel(
@@ -454,6 +487,10 @@ class ButlerHarness(
                     dispatchReminderWithPresenceGate(dueReminder, now)
                 }
                 flushDeferredRemindersIfOccupied(now)
+                // Opportunistic low-priority ambient audio text distillation (live-wake preemptible, yields to FastQA).
+                launch(Dispatchers.IO) {
+                    runCatching { flushPendingAmbientDigests(nowMs = now) }
+                }
                 val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(now), householdZoneId())
                 val dayKey = "${zdt.year}-${zdt.dayOfYear}"
                 if (zdt.hour in 3..4 && dayKey != lastDreamDayKey.get() && nightlyDream?.isActive != true) {
@@ -660,8 +697,34 @@ class ButlerHarness(
         val raw = runCatching {
             engine.store.getKv<HouseholdProfile>(KV_HOUSEHOLD_PROFILE)?.locationTimezone?.trim()
         }.getOrNull()
-        return raw?.takeIf { it.isNotEmpty() }?.let { runCatching { ZoneId.of(it) }.getOrNull() }
-            ?: ZoneId.of("Asia/Shanghai")
+        return (raw?.takeIf { it.isNotEmpty() }?.let { runCatching { ZoneId.of(it) }.getOrNull() }
+            ?: ZoneId.of("Asia/Shanghai")).also { cachedHouseholdZone = it }
+    }
+
+    private fun localContextTokenLimit(): Int? =
+        fastQaRouter?.hardwareProfile()?.loadedContextTokens?.takeIf { it > 0 }
+            ?: (llmBackend as? SupervisorIsolatedInferenceClient)?.latestHardwareProfile()?.loadedContextTokens?.takeIf { it > 0 }
+            ?: (llmBackend as? UnifiedLocalChatBackend)?.hardwareProfile()?.loadedContextTokens?.takeIf { it > 0 }
+
+    /**
+     * Runs the low-priority, live-wake-preemptible ambient audio text distiller on any room whose
+     * RAM ring buffer has reached silence (`>= 25s`), active duration (`>= 45s`), or `forceFlush = true`.
+     */
+    suspend fun flushPendingAmbientDigests(
+        nowMs: Long = System.currentTimeMillis(),
+        roomIdFilter: String? = null,
+        silenceTriggerMs: Long = 25_000L,
+        activeDurationTriggerMs: Long = 45_000L,
+        forceFlush: Boolean = false,
+    ): AmbientConversationDigestWorker.FlushResult {
+        runCatching { householdZoneId() }
+        return ambientDigestWorker.flushReadyDigests(
+            nowMs = nowMs,
+            roomIdFilter = roomIdFilter,
+            silenceTriggerMs = silenceTriggerMs,
+            activeDurationTriggerMs = activeDurationTriggerMs,
+            forceFlush = forceFlush,
+        )
     }
 
     /** Public read-only weather query exposed both to the Butler `get_weather` tool and to `/mcp`. */
@@ -1138,6 +1201,7 @@ class ButlerHarness(
             llmBackend = llmBackend, audioLookup = compactionAudioLookup(nowMs),
             audioCache = volatileAudioCache,
             onCompacted = { volatileAudioCache.deleteAudios(it, nowMs) },
+            maxLocalContextTokens = localContextTokenLimit(),
         )
     }
 
@@ -1150,6 +1214,7 @@ class ButlerHarness(
             val perceptionGenBefore: Long,
             val nowMs: Long,
             val audioAttachment: ChatAudioAttachment? = null,
+            val preWakeAudioAttachments: List<ChatAudioAttachment> = emptyList(),
             val turnAudio: RetainedTurnAudio? = null,
             val reasoningEffort: String? = null,
             val preCapturedFrame: PreCapturedCameraFrame? = null,
@@ -1163,6 +1228,7 @@ class ButlerHarness(
             val prompt: String,
             val roomId: String,
             val wavAttachment: ChatAudioAttachment,
+            val preWakeAudioAttachments: List<ChatAudioAttachment> = emptyList(),
             val turnAudio: RetainedTurnAudio,
             val cacheEpochId: Long?,
             val renderedContextFallback: String,
@@ -1245,6 +1311,7 @@ class ButlerHarness(
                 inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                 sourceRoomId = plan.roomId,
                 audioAttachment = plan.audioAttachment,
+                preWakeAudioAttachments = plan.preWakeAudioAttachments,
                 turnAudio = plan.turnAudio,
                 reasoningEffortOverride = plan.reasoningEffort,
                 expectedPerceptionGen = plan.perceptionGenBefore,
@@ -1303,6 +1370,7 @@ class ButlerHarness(
                     inputChannel = ButlerInputChannel.AMBIENT_AUDIO,
                     sourceRoomId = plan.roomId,
                     audioAttachment = plan.wavAttachment,
+                    preWakeAudioAttachments = plan.preWakeAudioAttachments,
                     turnAudio = plan.turnAudio,
                     expectedPerceptionGen = plan.perceptionGenBefore,
                     decisionTraceOverride = plan.trace,
@@ -1567,6 +1635,49 @@ class ButlerHarness(
             bundle.latestAudioPcm16Le
         }
 
+        val segCapturedAtMs = bundle.latestAudioCapturedAtMs ?: nowMs
+        val segLocalOnly = bundle.latestAudioCapturedLocalOnly || !world.egressPolicy.canSendAudioAsr
+        fun recordAmbientRingSegment() {
+            val pcm = consumedPcm ?: return
+            if (pcm.size < 2 || engine.isPerceptionPaused() ||
+                volatileAudioCache.currentGeneration() != audioGen ||
+                engine.currentPerceptionGeneration() != perceptionGenBefore
+            ) return
+            ambientAudioRing.appendSegment(
+                roomId = roomId,
+                pcm16LeBytes = pcm,
+                capturedAtMs = segCapturedAtMs,
+                capturedLocalOnly = segLocalOnly,
+                expectedGeneration = audioGen,
+            )
+        }
+        fun snapshotPreWakeAudios(forCloudWav: Boolean): List<ChatAudioAttachment> {
+            val pAmb = vec.pNeedAmbientCtx ?: 0f
+            val pWake = vec.pWakeWord ?: 0f
+            val wantRecentContext = pAmb >= FastQaDecisionRouter.THRESHOLD_NEED_AMBIENT_CTX ||
+                (pWake >= FastQaDecisionRouter.THRESHOLD_NEED_REACT && pAmb >= 0.08f)
+            if (!trace.hasAudio || engine.isPerceptionPaused() || !wantRecentContext) return emptyList()
+            val ctxLimit = localContextTokenLimit()
+            val maxDurMs = if (!forCloudWav && ctxLimit != null && ctxLimit < 32_768) 20_000L else 90_000L
+            val chunks = ambientAudioRing.snapshotRecentWindow(
+                roomId = roomId,
+                nowMs = nowMs,
+                maxTotalDurationMs = maxDurMs,
+                excludeCapturedAtOrAfterMs = segCapturedAtMs,
+                includeDigested = false,
+                maxAgeMs = 120_000L,
+            )
+            if (chunks.isEmpty()) return emptyList()
+            return chunks.mapNotNull { chunk ->
+                if (forCloudWav) {
+                    if (chunk.capturedLocalOnly || !world.egressPolicy.canSendAudioAsr) null
+                    else FastQaDecisionRouter.buildCloudAudioAttachment(chunk.pcm16LeBytes).copy(localOnly = false)
+                } else {
+                    pcmAttachment(chunk.pcm16LeBytes, chunk.durationMs, localOnly = chunk.capturedLocalOnly || segLocalOnly)
+                }
+            }
+        }
+
         when (trace.route) {
             DecisionRoute.HARD_SAFETY_FAST_TRACK -> {
                 val alarmEv = bundle.events.lastOrNull { it.salience == Salience.SAFETY_ALERT }
@@ -1671,12 +1782,15 @@ class ButlerHarness(
             }
 
             DecisionRoute.SILENT_NO_OP -> {
+                // Retain non-wake room audio in RAM rolling ring buffer for 30s pre-wake continuity & background <ambient_log> distillation!
+                recordAmbientRingSegment()
                 // 0-Decode silent exit: advance ONLY gateSeq so events 1..5 stay anchored for event 6!
                 engine.commitGateOnlyCursor(bundle.toSeq)
                 return FastQaDispatchPlan.Done(trace)
             }
 
             DecisionRoute.SILENT_MEMORIZE -> {
+                recordAmbientRingSegment()
                 // Read-only PASSIVE_OBSERVER memory precipitation (ZERO device actuation!)
                 val eval = outcome.evaluation
                 val obs = if (eval != null && eval.kvRollbackOk) {
@@ -1737,9 +1851,15 @@ class ButlerHarness(
                     if (audio == null || engine.currentPerceptionGeneration() != perceptionGenBefore) {
                         return FastQaDispatchPlan.Done(trace)
                     }
+                    val preWakeAudios = snapshotPreWakeAudios(forCloudWav = false)
+                    val needsAmbientCrossRefThink = (vec.pNeedAmbientCtx ?: 0f) >= FastQaDecisionRouter.THRESHOLD_NEED_AMBIENT_CTX
                     val directTrace = trace.copy(
                         cloudAudioMode = "local_gemma4_native_audio_direct",
-                        note = "${trace.note} -> 现场原声直通本地 System-2",
+                        note = if (preWakeAudios.isNotEmpty()) {
+                            "${trace.note} -> 现场原声直通本地 System-2 (附带唤醒前 ${preWakeAudios.size} 段背景原声)"
+                        } else {
+                            "${trace.note} -> 现场原声直通本地 System-2"
+                        },
                     )
                     router.recordTrace(directTrace)
                     return FastQaDispatchPlan.HandoffToAskButler(
@@ -1749,10 +1869,11 @@ class ButlerHarness(
                         perceptionGenBefore = perceptionGenBefore,
                         nowMs = nowMs,
                         audioAttachment = pcmAttachment(consumedPcm, audio.durationMs, localOnly = audioCapturedLocalOnly),
+                        preWakeAudioAttachments = preWakeAudios,
                         turnAudio = audio,
-                        reasoningEffort = if (FastQaDecisionRouter.shouldEnableThinking(vec)) "medium" else "low",
+                        reasoningEffort = if (FastQaDecisionRouter.shouldEnableThinking(vec) || needsAmbientCrossRefThink) "medium" else "low",
                         preCapturedFrame = preCapturedPass2Frame,
-                        capturedLocalOnlyAudio = audioCapturedLocalOnly,
+                        capturedLocalOnlyAudio = audioCapturedLocalOnly || preWakeAudios.any { it.localOnly },
                         capturedLocalOnlyImage = preCapturedPass2Frame != null && !world.egressPolicy.canSendKeyframes,
                         ambientEnvelope = envelope,
                     )
@@ -1843,6 +1964,7 @@ class ButlerHarness(
                         transcriptHint = transcript,
                         openFollowUpPrompt = activeFollowUp?.spokenText,
                     )
+                    val preWakeLocalAudios = if (localAudioDirect) snapshotPreWakeAudios(forCloudWav = false) else emptyList()
                     return FastQaDispatchPlan.HandoffToAskButler(
                         trace = localOnlyTrace,
                         userRequest = transcript.orEmpty(),
@@ -1852,6 +1974,7 @@ class ButlerHarness(
                         audioAttachment = if (localAudioDirect) {
                             pcmAttachment(consumedPcm, audio.durationMs, localOnly = true)
                         } else null,
+                        preWakeAudioAttachments = preWakeLocalAudios,
                         turnAudio = audio.copy(transcriptHint = transcript),
                         preCapturedFrame = preCapturedPass2Frame,
                         capturedLocalOnlyAudio = true,
@@ -1863,6 +1986,7 @@ class ButlerHarness(
                     append("【来自").append(world.topology.roomName(roomId)).append("的环境原声请求，已由本地 FastQA 路由至云端原生音频】\n")
                     append(bundle.renderedContextText.take(1_200))
                 }
+                val preWakeCloudAudios = snapshotPreWakeAudios(forCloudWav = true)
                 engine.commitGateOnlyCursor(bundle.toSeq)
                 return FastQaDispatchPlan.HandoffToCloudNativeAudio(
                     router = router,
@@ -1870,6 +1994,7 @@ class ButlerHarness(
                     prompt = prompt,
                     roomId = roomId,
                     wavAttachment = FastQaDecisionRouter.buildCloudAudioAttachment(consumedPcm).copy(localOnly = false),
+                    preWakeAudioAttachments = preWakeCloudAudios,
                     turnAudio = audio,
                     cacheEpochId = outcome.evaluation?.takeIf { it.ok }?.cacheEpochId,
                     renderedContextFallback = bundle.renderedContextText.take(1_200),
@@ -2426,6 +2551,7 @@ class ButlerHarness(
         sourceRoomId: String? = null,
         clientRequestId: String? = null,
         audioAttachment: ChatAudioAttachment? = null,
+        preWakeAudioAttachments: List<ChatAudioAttachment> = emptyList(),
         turnAudio: RetainedTurnAudio? = null,
         expectedAudioGeneration: Long? = turnAudio?.generation,
         expectedPerceptionGen: Long? = null,
@@ -2473,6 +2599,7 @@ class ButlerHarness(
             sourceRoomId = sourceRoomId,
             clientRequestId = clientRequestId,
             audioAttachment = audioAttachment,
+            preWakeAudioAttachments = preWakeAudioAttachments,
             turnAudio = turnAudio,
             expectedAudioGeneration = expectedAudioGeneration,
             expectedPerceptionGen = expectedPerceptionGen,
@@ -2528,6 +2655,7 @@ class ButlerHarness(
         sourceRoomId: String? = null,
         clientRequestId: String? = null,
         audioAttachment: ChatAudioAttachment? = null,
+        preWakeAudioAttachments: List<ChatAudioAttachment> = emptyList(),
         turnAudio: RetainedTurnAudio? = null,
         expectedAudioGeneration: Long? = null,
         expectedPerceptionGen: Long? = null,
@@ -2643,7 +2771,21 @@ class ButlerHarness(
         }
         val activeSchedules = runCatching { engine.store.listScheduledReminders() }.getOrDefault(emptyList())
         val activeSemanticWatches = runCatching { engine.store.listSemanticWatches() }.getOrDefault(emptyList())
+        val todayDayKey = dreamingDate(nowMs, householdZoneId()).toString()
+        val ambientHotCutoffMs = runCatching { engine.store.getAmbientLogHotCutoffMs() }.getOrDefault(0L)
+        val dailyAmbientLogs = if (callerRole.canApproveIrreversible) {
+            runCatching {
+                engine.store.listAmbientLogsForDay(
+                    dayKey = todayDayKey,
+                    includeAdultOnly = inputChannel.isAppChat,
+                    afterEndedAtMs = ambientHotCutoffMs,
+                )
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
         val historicalAudioTurns = IdentityHashMap<ChatAudioAttachment, SessionTurnEntry>()
+        val preWakeAudioSet = IdentityHashMap<ChatAudioAttachment, Boolean>()
         val assembled = PromptAssembler.assembleContinuousSession(
             world = world,
             memories = memories,
@@ -2668,6 +2810,7 @@ class ButlerHarness(
             sourceRoomId = sourceRoomId,
             activeSchedules = activeSchedules,
             activeSemanticWatches = activeSemanticWatches,
+            dailyAmbientLogs = dailyAmbientLogs,
             historicalAudioLookup = if (canAttachAudioDirectlyToLlm) { turn ->
                 val id = turn.audioRefId
                 when {
@@ -2701,9 +2844,10 @@ class ButlerHarness(
         var forceNoCloudKeyframesForTurn = capturedLocalOnlyImage
         var forceNoCloudAudioForTurn = capturedLocalOnlyAudio ||
             (audioAttachment?.localOnly == true) ||
+            preWakeAudioAttachments.any { it.localOnly } ||
             (turnAudio?.capturedLocalOnly == true) ||
-            messages.any { it.audio?.localOnly == true } ||
-            (!world.egressPolicy.canSendAudioAsr && messages.any { it.audio != null })
+            messages.any { m -> m.allAudios().any { it.localOnly } } ||
+            (!world.egressPolicy.canSendAudioAsr && messages.any { it.allAudios().isNotEmpty() })
         var proactiveFramesAttachedToLlm = false
         if (canAttachImagesDirectlyToLlm &&
             preTurnEvidenceSnapshots.isNotEmpty() &&
@@ -2732,9 +2876,31 @@ class ButlerHarness(
                 content = messages.last().content + "\n【被动情景归并模式】$observerPrompt",
             )
         }
-        if (audioAttachment != null && canAttachAudioDirectlyToLlm && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
-            messages[messages.lastIndex] = messages.last().copy(audio = audioAttachment)
-            if (!world.egressPolicy.canSendAudioAsr) {
+        val validPreWakeAudios = if (canAttachAudioDirectlyToLlm && !engine.isPerceptionPaused() && callerRole.canApproveIrreversible) {
+            preWakeAudioAttachments.filter { att ->
+                llmBackend.isLocalOnDevice || (!att.localOnly && world.egressPolicy.canSendAudioAsr)
+            }
+        } else {
+            emptyList()
+        }
+        validPreWakeAudios.forEach { preWakeAudioSet[it] = true }
+        val finalOrderedAudios = buildList {
+            addAll(validPreWakeAudios)
+            if (audioAttachment != null && canAttachAudioDirectlyToLlm) add(audioAttachment)
+        }
+        if (finalOrderedAudios.isNotEmpty() && messages.isNotEmpty() && messages.last().role == ChatRole.USER) {
+            val preWakeNote = if (validPreWakeAudios.isNotEmpty()) {
+                val privacyGuard = if (inputChannel.isAmbientAudio) {
+                    "严禁通过房间音箱复述其中的密码、验证码、账号、财务数字或隐私病史；若被追问私密内容请拒答并引导在 App 操作。"
+                } else ""
+                "\n（已附带唤醒前同房间 ${validPreWakeAudios.size} 段按时间顺序的背景原声片段，最后 1 段为刚发出的直接唤醒原声；请结合前序讨论理解最后 1 段需求。$privacyGuard）"
+            } else ""
+            messages[messages.lastIndex] = messages.last().copy(
+                content = messages.last().content + preWakeNote,
+                audio = finalOrderedAudios.last(),
+                orderedAudios = if (finalOrderedAudios.size > 1) finalOrderedAudios else emptyList(),
+            )
+            if (!world.egressPolicy.canSendAudioAsr || finalOrderedAudios.any { it.localOnly }) {
                 forceNoCloudAudioForTurn = true
             }
         }
@@ -3121,37 +3287,18 @@ class ButlerHarness(
                 val sendAudio = !engine.isPerceptionPaused() && volatileAudioCache.currentGeneration() == sessionAudioGeneration &&
                     llmBackend.supportsAudio && (llmBackend.isLocalOnDevice || stepPolicy.canSendAudioAsr)
                 val stepNow = nowMs + (System.currentTimeMillis() - turnRealStartMs).coerceAtLeast(0L)
-                val sanitizedMessages = messages.map { m ->
-                    val audio = m.audio ?: return@map m
-                    val historical = historicalAudioTurns[audio]
-                    val ref = historical?.audioRefId ?: turnAudio?.refId
-                    if (sendAudio && (ref == null || volatileAudioCache.hasAudio(ref, stepNow))) m else {
-                        val hint = if (historical != null) historical.audioTranscriptHint else turnAudio?.transcriptHint
-                        m.copy(audio = null, content = m.content + "\n" + (hint ?: "【现场语音当前不可用】"))
-                    }
-                }
-                lastDispatchedRoles = sanitizedMessages.map { msg ->
-                    buildString {
-                        append(msg.role.name)
-                        if (msg.isFewShot) append(":fewshot")
-                        if (msg.isStaticContext) append(":static")
-                        if (msg.toolCalls.isNotEmpty()) append(":calls(${msg.toolCalls.joinToString(",") { it.name }})")
-                        if (msg.images.isNotEmpty()) append(":img(${msg.images.size})")
-                        if (msg.audio != null) append(":aud")
-                    }
-                }
-                lastDispatchedMediaManifest = buildList {
-                    for (m in sanitizedMessages) {
-                        for (img in m.images) {
-                            add("image:${img.cameraId}/${img.frameId}")
-                        }
-                        m.audio?.let { aud ->
-                            add("audio:${aud.format}(${aud.durationMs}ms)")
-                        }
-                    }
-                }
+                val sanitized = sanitizeStepMessagesAndManifest(
+                    messages = messages,
+                    sendAudio = sendAudio,
+                    stepNow = stepNow,
+                    preWakeAudioSet = preWakeAudioSet,
+                    historicalAudioTurns = historicalAudioTurns,
+                    turnAudio = turnAudio,
+                )
+                lastDispatchedRoles = sanitized.roles
+                lastDispatchedMediaManifest = sanitized.manifest
                 return ChatCompletionRequest(
-                    messages = sanitizedMessages,
+                    messages = sanitized.messages,
                     tools = stepTools,
                     reasoningEffort = effort,
                     maxTokens = tokenLimit,
@@ -3169,7 +3316,7 @@ class ButlerHarness(
                     return llmBackend.complete(request)
                 } finally {
                     // A native call queued before revocation can enter JNI just after the privacy reset.
-                    if (sessionAudioGeneration != volatileAudioCache.currentGeneration() && request.messages.any { it.audio != null }) {
+                    if (sessionAudioGeneration != volatileAudioCache.currentGeneration() && request.messages.any { it.allAudios().isNotEmpty() }) {
                         withContext(NonCancellable) { llmBackend.resetSessionKvCache() }
                     }
                 }
@@ -3944,64 +4091,183 @@ class ButlerHarness(
             engine.store.saveEpisode(record)
         }
 
-        if (finalDecision != TurnDecision.IGNORED) {
-            // Append turn into Layer-3 continuous Append-Only session stream (images slimmed to pure text,
-            // while preserving compact REAL structured tool calls + tool responses so local Gemma 4 & cloud models
-            // never suffer multi-turn tool-call imitation poisoning and always invoke real tools on follow-up turns!).
-            val turnToolExchanges = ArrayList<SessionToolExchange>()
-            var exSeq = 0
-            for (st in stepTraces) {
-                for (tc in st.toolCalls) {
-                    if (tc.toolName == "finish_turn") continue
-                    if (tc.resultText.startsWith("ALREADY_") || tc.resultText.startsWith("DEDUPLICATED_") || tc.resultText == "SKIPPED") continue
-                    exSeq += 1
-                    val validArgs = compactValidJsonArguments(tc.argumentsJson)
-                    turnToolExchanges.add(
-                        SessionToolExchange(
-                            callId = "hist_${episodeId.takeLast(8)}_$exSeq",
-                            toolName = tc.toolName,
-                            argumentsJson = validArgs,
-                            resultSummary = tc.resultText.trim().take(220),
-                            stepIndex = st.stepIndex,
-                        ),
-                    )
-                }
-            }
-            val assistantSlimText = buildString {
-                append(record.auditSummary)
-                if (record.state == EpisodeState.WATCHING && record.goal != null) {
-                    append("（已挂起追踪：${record.goal}）")
-                }
-            }
-            val toolEstTokens = turnToolExchanges.sumOf {
-                PromptAssembler.estimateTokens(it.argumentsJson) + PromptAssembler.estimateTokens(it.resultSummary) + 12
-            }
-            val estTurnTokens = PromptAssembler.estimateTokens(assembled.persistedTurnUserDelta) +
-                PromptAssembler.estimateTokens(assistantSlimText) +
-                toolEstTokens
-            val turnAudioLocalOnly = capturedLocalOnlyAudio ||
-                (audioAttachment?.localOnly == true) ||
-                (turnAudio?.capturedLocalOnly ?: true)
-            engine.store.appendSessionTurn(
-                episodeId = episodeId,
-                createdAtMs = nowMs,
-                estimatedTokens = estTurnTokens,
-                userDeltaText = assembled.persistedTurnUserDelta,
-                usedPrivateContext = turnLoopState.privateMemoryContext,
-                assistantSummaryText = assistantSlimText,
-                toolExchanges = turnToolExchanges,
-                audioRefId = turnAudio?.refId,
-                audioDurationMs = turnAudio?.durationMs ?: 0L,
-                audioTranscriptHint = turnAudio?.transcriptHint,
-                inputChannel = inputChannel.name,
-                sourceRoomId = sourceRoomId,
-                capturedLocalOnlyAudio = turnAudioLocalOnly,
-            )
-            val updatedWorld = engine.worldSummary()
-            val updatedOv = engine.overview(nowMs)
-            compactIfOverBudget(updatedWorld, updatedOv.activeCooldowns, nowMs)
-        }
+        persistSessionTurnAndHandleIgnored(
+            episodeId = episodeId,
+            finalDecision = finalDecision,
+            record = record,
+            assembled = assembled,
+            stepTraces = stepTraces,
+            inputChannel = inputChannel,
+            sourceRoomId = sourceRoomId,
+            turnAudio = turnAudio,
+            audioAttachment = audioAttachment,
+            capturedLocalOnlyAudio = capturedLocalOnlyAudio,
+            sessionAudioGeneration = sessionAudioGeneration,
+            privateMemoryContext = turnLoopState.privateMemoryContext,
+            nowMs = nowMs,
+        )
         return record
+    }
+
+    private data class SanitizedStepPayload(
+        val messages: List<ChatMessage>,
+        val roles: List<String>,
+        val manifest: List<String>,
+    )
+
+    private fun sanitizeStepMessagesAndManifest(
+        messages: List<ChatMessage>,
+        sendAudio: Boolean,
+        stepNow: Long,
+        preWakeAudioSet: IdentityHashMap<ChatAudioAttachment, Boolean>,
+        historicalAudioTurns: IdentityHashMap<ChatAudioAttachment, SessionTurnEntry>,
+        turnAudio: RetainedTurnAudio?,
+    ): SanitizedStepPayload {
+        val sanitizedMessages = messages.map { m ->
+            val allAudios = m.allAudios()
+            if (allAudios.isEmpty()) return@map m
+            val kept = ArrayList<ChatAudioAttachment>(allAudios.size)
+            var droppedHistorical: SessionTurnEntry? = null
+            var droppedCurrent = false
+            for (aud in allAudios) {
+                val isPreWake = preWakeAudioSet.containsKey(aud)
+                val historical = historicalAudioTurns[aud]
+                val ref = historical?.audioRefId ?: if (isPreWake) null else turnAudio?.refId
+                val available = sendAudio && (isPreWake || ref == null || volatileAudioCache.hasAudio(ref, stepNow))
+                if (available) {
+                    kept.add(aud)
+                } else if (historical != null) {
+                    droppedHistorical = historical
+                } else if (!isPreWake) {
+                    droppedCurrent = true
+                }
+            }
+            if (kept.size == allAudios.size) {
+                m
+            } else {
+                val fallbackHint = when {
+                    droppedHistorical != null -> droppedHistorical.audioTranscriptHint ?: "【现场语音当前不可用】"
+                    droppedCurrent -> turnAudio?.transcriptHint ?: "【现场语音当前不可用】"
+                    else -> null
+                }
+                m.copy(
+                    audio = kept.lastOrNull(),
+                    orderedAudios = if (kept.size > 1) kept else emptyList(),
+                    content = if (fallbackHint != null) m.content + "\n" + fallbackHint else m.content,
+                )
+            }
+        }
+        val roles = sanitizedMessages.map { msg ->
+            buildString {
+                append(msg.role.name)
+                if (msg.isFewShot) append(":fewshot")
+                if (msg.isStaticContext) append(":static")
+                if (msg.toolCalls.isNotEmpty()) append(":calls(${msg.toolCalls.joinToString(",") { it.name }})")
+                if (msg.images.isNotEmpty()) append(":img(${msg.images.size})")
+                val audCount = msg.allAudios().size
+                if (audCount == 1) append(":aud")
+                else if (audCount > 1) append(":aud($audCount)")
+            }
+        }
+        val manifest = buildList {
+            for (m in sanitizedMessages) {
+                for (img in m.images) {
+                    add("image:${img.cameraId}/${img.frameId}")
+                }
+                for (aud in m.allAudios()) {
+                    add("audio:${aud.format}(${aud.durationMs}ms)")
+                }
+            }
+        }
+        return SanitizedStepPayload(sanitizedMessages, roles, manifest)
+    }
+
+    private suspend fun persistSessionTurnAndHandleIgnored(
+        episodeId: String,
+        finalDecision: TurnDecision,
+        record: EpisodeRecord,
+        assembled: AssembledPrompt,
+        stepTraces: List<HarnessStepTrace>,
+        inputChannel: ButlerInputChannel,
+        sourceRoomId: String?,
+        turnAudio: RetainedTurnAudio?,
+        audioAttachment: ChatAudioAttachment?,
+        capturedLocalOnlyAudio: Boolean,
+        sessionAudioGeneration: Long,
+        privateMemoryContext: Boolean,
+        nowMs: Long,
+    ) {
+        if (finalDecision == TurnDecision.IGNORED && inputChannel.isAmbientAudio &&
+            !engine.isPerceptionPaused() && volatileAudioCache.currentGeneration() == sessionAudioGeneration
+        ) {
+            // Even when System-2 cleanly rejects a borderline ambient false wake as IGNORED, retain its PCM
+            // inside the RAM rolling ring buffer so genuine background family/work speech is never dropped!
+            val ignoredPcm = turnAudio?.refId?.let { volatileAudioCache.readAudioPcm(it, nowMs) }
+                ?: audioAttachment?.let { SupervisorIsolatedInferenceClient.decodeAudioAttachmentToPcm16k(it) }
+            if (ignoredPcm != null && ignoredPcm.size >= 2) {
+                ambientAudioRing.appendSegment(
+                    roomId = sourceRoomId ?: "living_room",
+                    pcm16LeBytes = ignoredPcm,
+                    capturedAtMs = nowMs,
+                    capturedLocalOnly = capturedLocalOnlyAudio || (audioAttachment?.localOnly != false),
+                    expectedGeneration = sessionAudioGeneration,
+                )
+            }
+            return
+        }
+        if (finalDecision == TurnDecision.IGNORED) return
+        val turnToolExchanges = ArrayList<SessionToolExchange>()
+        var exSeq = 0
+        for (st in stepTraces) {
+            for (tc in st.toolCalls) {
+                if (tc.toolName == "finish_turn") continue
+                if (tc.resultText.startsWith("ALREADY_") || tc.resultText.startsWith("DEDUPLICATED_") || tc.resultText == "SKIPPED") continue
+                exSeq += 1
+                val validArgs = compactValidJsonArguments(tc.argumentsJson)
+                turnToolExchanges.add(
+                    SessionToolExchange(
+                        callId = "hist_${episodeId.takeLast(8)}_$exSeq",
+                        toolName = tc.toolName,
+                        argumentsJson = validArgs,
+                        resultSummary = tc.resultText.trim().take(220),
+                        stepIndex = st.stepIndex,
+                    ),
+                )
+            }
+        }
+        val assistantSlimText = buildString {
+            append(record.auditSummary)
+            if (record.state == EpisodeState.WATCHING && record.goal != null) {
+                append("（已挂起追踪：${record.goal}）")
+            }
+        }
+        val toolEstTokens = turnToolExchanges.sumOf {
+            PromptAssembler.estimateTokens(it.argumentsJson) + PromptAssembler.estimateTokens(it.resultSummary) + 12
+        }
+        val estTurnTokens = PromptAssembler.estimateTokens(assembled.persistedTurnUserDelta) +
+            PromptAssembler.estimateTokens(assistantSlimText) +
+            toolEstTokens
+        val turnAudioLocalOnly = capturedLocalOnlyAudio ||
+            (audioAttachment?.localOnly == true) ||
+            (turnAudio?.capturedLocalOnly ?: true)
+        engine.store.appendSessionTurn(
+            episodeId = episodeId,
+            createdAtMs = nowMs,
+            estimatedTokens = estTurnTokens,
+            userDeltaText = assembled.persistedTurnUserDelta,
+            usedPrivateContext = privateMemoryContext,
+            assistantSummaryText = assistantSlimText,
+            toolExchanges = turnToolExchanges,
+            audioRefId = turnAudio?.refId,
+            audioDurationMs = turnAudio?.durationMs ?: 0L,
+            audioTranscriptHint = turnAudio?.transcriptHint,
+            inputChannel = inputChannel.name,
+            sourceRoomId = sourceRoomId,
+            capturedLocalOnlyAudio = turnAudioLocalOnly,
+        )
+        val updatedWorld = engine.worldSummary()
+        val updatedOv = engine.overview(nowMs)
+        compactIfOverBudget(updatedWorld, updatedOv.activeCooldowns, nowMs)
     }
 
     private suspend fun executeReadOnlyTool(
@@ -4237,13 +4503,33 @@ class ButlerHarness(
                             includeWorking = allowAdultPrivate, includeEpisodeArchives = false, includeConsumedWorking = false,
                         )
                     }.getOrDefault(emptyList())
-                    if (hits.isEmpty()) {
+                    val ambientHits = if (callerRole.canApproveIrreversible) {
+                        runCatching {
+                            engine.store.searchAmbientLogsFts(
+                                query = q,
+                                limit = 6,
+                                roomId = room,
+                                includeAdultOnly = allowAdultPrivate,
+                            )
+                        }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    if (hits.isEmpty() && ambientHits.isEmpty()) {
                         "NO_MEMORY_MATCH"
                     } else {
-                        val privateRecall = hits.any { it.adultOnly || it.tier == com.miloco.core.domain.MemoryTier.WORKING.name }
-                        hits.joinToString("\n", prefix = if (privateRecall) "$APP_PRIVATE_MEMORY_RECEIPT\n" else "") {
-                            "- [${it.tier} ${it.memoryId}] ${it.content}"
+                        val privateRecall = hits.any { it.adultOnly || it.tier == com.miloco.core.domain.MemoryTier.WORKING.name } ||
+                            ambientHits.any { it.adultOnly }
+                        val lines = buildList {
+                            hits.forEach { add("- [${it.tier} ${it.memoryId}] ${it.content}") }
+                            val topology = if (ambientHits.any { it.roomName.isBlank() }) engine.worldSummary().topology else null
+                            ambientHits.forEach { log ->
+                                val rLabel = log.roomName.ifBlank { topology?.roomName(log.roomId) ?: log.roomId }
+                                add("- [AMBIENT_LOG ${log.dayKey} $rLabel] ${log.summaryText}")
+                            }
                         }
+                        val prefix = if (privateRecall) "$APP_PRIVATE_MEMORY_RECEIPT\n" else ""
+                        prefix + lines.joinToString("\n")
                     }
                 }
             })
@@ -5348,8 +5634,10 @@ class ButlerHarness(
         return "SITUATION_UPDATED(home=${saved.homeScopeId}, room=${resolvedRoomId ?: "home"}, rooms=${saved.roomSituations.size}, notes=${saved.conversationNotes.size})$dndReceipt"
     }
 
-    suspend fun runManualDreaming(triggerSource: String = "MANUAL_API"): DreamingReport =
-        dreamingJob.runConsolidationNow(triggerSource = triggerSource)
+    suspend fun runManualDreaming(triggerSource: String = "MANUAL_API", nowMs: Long = System.currentTimeMillis()): DreamingReport {
+        runCatching { flushPendingAmbientDigests(nowMs = nowMs, forceFlush = true) }
+        return dreamingJob.runConsolidationNow(nowMs = nowMs, triggerSource = triggerSource)
+    }
 
     suspend fun resolveDreamingSuggestion(suggestionId: String, action: String): DreamingReport? =
         dreamingJob.resolveSuggestion(suggestionId, action)
@@ -5376,6 +5664,7 @@ class ButlerHarness(
         val (decision, reply, actionTag) = if (isDreaming && (callerRole != MemberRole.ADMIN || !inputChannel.isAppChat)) {
             Triple(TurnDecision.NO_OP, "仅管理员可在交互对话中整理记忆。", "RBAC_DENIED:slash:/dreaming")
         } else if (isDreaming) {
+            runCatching { flushPendingAmbientDigests(nowMs = nowMs, forceFlush = true) }
             val report = dreamingJob.runConsolidationNow(nowMs, "MANUAL_SLASH")
             if (!report.ran) {
                 Triple(TurnDecision.NO_OP, report.skipReason.orEmpty(), "session:dreaming(skipped)")
@@ -5432,8 +5721,9 @@ class ButlerHarness(
                 llmBackend = llmBackend,
                 audioLookup = compactionAudioLookup(nowMs),
                 audioCache = volatileAudioCache,
-                onCompacted = { releasedAudio = volatileAudioCache.deleteAudios(it, nowMs) },
+                onCompacted = { releasedAudio += volatileAudioCache.deleteAudios(it, nowMs) },
                 nowMs = nowMs,
+                maxLocalContextTokens = localContextTokenLimit(),
             )
             if (outcome == null) {
                 Triple(

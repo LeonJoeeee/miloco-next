@@ -308,9 +308,9 @@ object ProviderDialects {
             out.add(
                 buildJsonObject {
                     put("role", roleStr)
-                    val msgAudio = msg.audio
+                    val msgAudios = if (includeAudio) msg.allAudios().filterNot { it.localOnly } else emptyList()
                     val hasImgParts = includeImages && msg.images.isNotEmpty()
-                    val hasAudioPart = includeAudio && msgAudio != null && !msgAudio.localOnly
+                    val hasAudioPart = msgAudios.isNotEmpty()
                     if (msg.role == ChatRole.USER && (hasImgParts || hasAudioPart)) {
                         put(
                             "content",
@@ -339,19 +339,20 @@ object ProviderDialects {
                                     }
                                 }
                                 if (hasAudioPart) {
-                                    val aud = msg.audio!!
-                                    add(
-                                        buildJsonObject {
-                                            put("type", "input_audio")
-                                            put(
-                                                "input_audio",
-                                                buildJsonObject {
-                                                    put("data", aud.base64Data)
-                                                    put("format", aud.format)
-                                                },
-                                            )
-                                        },
-                                    )
+                                    for (aud in msgAudios) {
+                                        add(
+                                            buildJsonObject {
+                                                put("type", "input_audio")
+                                                put(
+                                                    "input_audio",
+                                                    buildJsonObject {
+                                                        put("data", aud.base64Data)
+                                                        put("format", aud.format)
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
                             },
                         )
